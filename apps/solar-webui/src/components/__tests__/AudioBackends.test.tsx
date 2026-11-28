@@ -308,6 +308,24 @@ describe('BackendConfigFields audio surfaces', () => {
     alertSpy.mockRestore();
   });
 
+  // The add form renders the same NeMo fields through BackendConfigFields, so it
+  // owes the same diarizer check the intent form and the edit modal apply.
+  it('refuses a diarize create with no diarizer instead of submitting', async () => {
+    const onCreate = vi.fn().mockResolvedValue(undefined);
+    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
+    render(<AddInstanceModal hostId="h1" hostName="host" onClose={vi.fn()} onCreate={onCreate} />);
+
+    await userEvent.click(nemoButton());
+    await userEvent.type(screen.getByPlaceholderText('/path/to/decoder.gguf'), '/models/decoder.gguf');
+    await userEvent.type(screen.getByPlaceholderText('nemotron-stream-en:3502'), 'nemotron-stream-en');
+    await userEvent.click(screen.getByLabelText(/Speaker diarization/));
+    await userEvent.click(screen.getByRole('button', { name: /Create NeMo-Speech\.cpp Instance/ }));
+
+    await waitFor(() => expect(alertSpy).toHaveBeenCalledWith('a diarizer model is required for diarization'));
+    expect(onCreate).not.toHaveBeenCalled();
+    alertSpy.mockRestore();
+  });
+
   it('hides the intent-only file filter row on an instance form', () => {
     render(
       <BackendConfigFields
@@ -618,6 +636,41 @@ describe('EditInstanceModal audio submit', () => {
     await waitFor(() => expect(onUpdate).toHaveBeenCalledTimes(1));
     expect(alertSpy).not.toHaveBeenCalled();
     expect(onUpdate).toHaveBeenCalledWith('h1', 'i1', expected);
+    alertSpy.mockRestore();
+  });
+
+  // The host's check_diarizer rejects diarization without a diarizer, and
+  // stripEmptyOptionalFields would drop the empty path before the request, so the
+  // edit form says it instead of letting the server answer 422 — the same rule
+  // the intent form applies.
+  it('refuses a diarize edit with no diarizer instead of submitting', async () => {
+    const onUpdate = vi.fn().mockResolvedValue(undefined);
+    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
+    render(
+      <EditInstanceModal
+        instance={
+          instance('n1', {
+            backend_type: 'nemospeech',
+            model: '/models/decoder.gguf',
+            alias: 'nemotron-stream-en',
+            host: '0.0.0.0',
+            encoder: '',
+            diar_model: '',
+            language: 'en',
+            diarize: true,
+            device: 'auto',
+          }) as never
+        }
+        hostId="h1"
+        onClose={vi.fn()}
+        onUpdate={onUpdate}
+      />,
+    );
+
+    await userEvent.click(screen.getByRole('button', { name: /Save Changes/ }));
+
+    await waitFor(() => expect(alertSpy).toHaveBeenCalledWith('a diarizer model is required for diarization'));
+    expect(onUpdate).not.toHaveBeenCalled();
     alertSpy.mockRestore();
   });
 

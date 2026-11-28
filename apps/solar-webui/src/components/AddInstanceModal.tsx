@@ -127,6 +127,13 @@ export function AddInstanceModal({
         alert('Decoder GGUF and Alias are required');
         return;
       }
+      // Same rule the edit modal and the intent form apply: the host's
+      // check_diarizer refuses diarization without a diarizer, and the empty
+      // path would be stripped before the request.
+      if (config.diarize && !(config.diar_model ?? '').trim()) {
+        alert('a diarizer model is required for diarization');
+        return;
+      }
     } else {
       const config = formData as Partial<
         HuggingFaceCausalConfig | HuggingFaceClassificationConfig | HuggingFaceAudioConfig

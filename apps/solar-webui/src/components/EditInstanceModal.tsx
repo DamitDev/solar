@@ -130,6 +130,14 @@ export function EditInstanceModal({ instance, hostId, onClose, onUpdate }: EditI
         alert('Decoder GGUF and Alias are required');
         return;
       }
+      // The host's check_diarizer rejects diarization without a diarizer, and
+      // stripEmptyOptionalFields drops the empty path before the request, so say
+      // it here instead of letting the server answer 422 — the intent form's rule.
+      const nemoConfig = formData as NemoSpeechConfig;
+      if (nemoConfig.diarize && !(nemoConfig.diar_model ?? '').trim()) {
+        alert('a diarizer model is required for diarization');
+        return;
+      }
     } else {
       if (!(formData as HuggingFaceCausalConfig).model_id || !formData.alias) {
         alert('Model ID and Alias are required');
