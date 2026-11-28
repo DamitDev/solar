@@ -631,6 +631,10 @@ def _forward_fields(
             # An empty language is absent, not an explicit choice: a one-entry
             # languages hint below supplies the runtime's language instead.
             continue
+        if name == "prompt" and not value.strip():
+            # A blank prompt carries no biasing text, so it is absent rather than
+            # an explicit choice: the keyword prompt below may supply one.
+            continue
         if name == "temperature" and state.model_type == "nemospeech":
             # The shim accepts temperature=0 as a no-op for NeMo-Speech.cpp and
             # refuses anything else; the runtime has no temperature, so the field
@@ -682,13 +686,13 @@ def _forward_fields(
 
     # keywords are decoder biasing, which every runtime already takes as a
     # prompt: whisper.cpp and HuggingFace read `prompt`, NeMo-Speech.cpp reads
-    # `speech_contexts`. An explicit prompt (or explicit speech_contexts on
-    # NeMo) always wins.
+    # `speech_contexts`. An explicit non-blank prompt (or explicit
+    # speech_contexts on NeMo) always wins.
     keyword_parts = [
         value for name, value in fields if name in ("keywords", "keywords[]")
     ]
     keyword_prompt = keywords_prompt(keyword_parts)
-    if keyword_prompt is not None and "prompt" not in values:
+    if keyword_prompt is not None and not values.get("prompt", "").strip():
         if state.model_type == "nemospeech":
             if "speech_contexts" not in values:
                 forwarded.append(

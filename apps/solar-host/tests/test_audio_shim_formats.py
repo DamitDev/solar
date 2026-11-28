@@ -439,6 +439,25 @@ def test_an_explicit_prompt_wins_over_keywords(client, monkeypatch):
     assert [name for name, _ in captured["fields"]].count("prompt") == 1
 
 
+def test_a_blank_prompt_falls_through_to_the_keyword_prompt(client, monkeypatch):
+    """A blank prompt carries no biasing text, so the keywords must still apply."""
+    captured = _forward_stub(monkeypatch)
+    response = _post(client, prompt="", keywords='["Kowalczyk"]')
+
+    assert response.status_code == 200
+    forwarded = dict(captured["fields"])
+    assert forwarded["prompt"] == "Kowalczyk"
+    assert [name for name, _ in captured["fields"]].count("prompt") == 1
+
+
+def test_a_blank_prompt_without_keywords_forwards_no_prompt(client, monkeypatch):
+    captured = _forward_stub(monkeypatch)
+    response = _post(client, prompt="")
+
+    assert response.status_code == 200
+    assert "prompt" not in [name for name, _ in captured["fields"]]
+
+
 def test_nemo_keywords_become_speech_contexts(nemo, monkeypatch):
     captured = _forward_stub(monkeypatch)
     response = _post(nemo, keywords='["Kowalczyk", "Iris"]')
@@ -480,6 +499,29 @@ def test_nemo_an_explicit_prompt_wins_over_keywords(nemo, monkeypatch):
     forwarded = dict(captured["fields"])
     assert forwarded["prompt"] == "Existing prompt"
     assert "speech_contexts" not in forwarded
+
+
+def test_nemo_a_blank_prompt_falls_through_to_the_keyword_prompt(nemo, monkeypatch):
+    """A blank prompt carries no biasing text, so the keywords must still apply."""
+    captured = _forward_stub(monkeypatch)
+    response = _post(nemo, prompt="", keywords='["Kowalczyk"]')
+
+    assert response.status_code == 200
+    forwarded = dict(captured["fields"])
+    assert json.loads(forwarded["speech_contexts"]) == [
+        {"phrases": ["Kowalczyk"], "boost": 10.0}
+    ]
+    assert "prompt" not in [name for name, _ in captured["fields"]]
+
+
+def test_nemo_a_blank_prompt_without_keywords_forwards_no_prompt(nemo, monkeypatch):
+    captured = _forward_stub(monkeypatch)
+    response = _post(nemo, prompt="")
+
+    assert response.status_code == 200
+    names = [name for name, _ in captured["fields"]]
+    assert "prompt" not in names
+    assert "speech_contexts" not in names
 
 
 def test_a_missing_file_is_a_400(client):

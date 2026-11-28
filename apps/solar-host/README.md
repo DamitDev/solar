@@ -331,7 +331,7 @@ optional request fields are handled as follows:
 
 | Field | Handling |
 |---|---|
-| `keywords` | Honoured as decoder biasing through the prompt path every runtime already has: `prompt` on whisper.cpp and HuggingFace, `speech_contexts` (`[{"phrases": [...], "boost": 10.0}]`) on NeMo-Speech.cpp. An explicit `prompt` in the request wins, as does an explicit `speech_contexts` on NeMo-Speech.cpp. |
+| `keywords` | Honoured as decoder biasing through the prompt path every runtime already has: `prompt` on whisper.cpp and HuggingFace, `speech_contexts` (`[{"phrases": [...], "boost": 10.0}]`) on NeMo-Speech.cpp. An explicit non-blank `prompt` in the request wins, as does an explicit `speech_contexts` on NeMo-Speech.cpp. |
 | `languages` | Honoured only when it carries exactly one entry: forwarded as `language`, because every runtime takes one language. An explicit `language` wins; a set of two or more is dropped. |
 | `chunking_strategy` | Accepted and dropped; no runtime implements chunked transcription. |
 | `include[]` | Accepted and dropped; no runtime returns logprobs. |

@@ -784,6 +784,31 @@ async def test_an_explicit_prompt_wins_over_keywords():
 
 
 @pytest.mark.anyio
+async def test_a_blank_prompt_falls_through_to_the_keyword_prompt():
+    """A blank prompt carries no biasing text, so the keywords must still apply."""
+    tokenizer = _RecordingTokenizer()
+    hf.state.tokenizer = tokenizer
+
+    await _call(_form(model="whisper-hu", prompt="", keywords=["Kowalczyk", "Iris"]))
+
+    assert tokenizer.prompts == ["Kowalczyk, Iris"]
+    assert hf.state.pipeline is not None
+    assert hf.state.pipeline.calls[0]["generate_kwargs"]["prompt_ids"] == [[1, 2, 3]]
+
+
+@pytest.mark.anyio
+async def test_a_blank_prompt_without_keywords_forwards_no_prompt():
+    tokenizer = _RecordingTokenizer()
+    hf.state.tokenizer = tokenizer
+
+    await _call(_form(model="whisper-hu", prompt=""))
+
+    assert tokenizer.prompts == []
+    assert hf.state.pipeline is not None
+    assert "prompt_ids" not in hf.state.pipeline.calls[0]["generate_kwargs"]
+
+
+@pytest.mark.anyio
 async def test_a_one_element_languages_set_becomes_language():
     await _call(_form(model="whisper-hu", languages=["hu"]))
 

@@ -1449,7 +1449,10 @@ async def audio_transcriptions(
     if temperature_value is not None and temperature_value > 0:
         generate_kwargs["temperature"] = temperature_value
         generate_kwargs["do_sample"] = True
-    prompt = values["prompt"] if "prompt" in values else keywords_prompt(keyword_parts)
+    prompt = values.get("prompt")
+    if prompt is None or not prompt.strip():
+        # A blank prompt carries no biasing text, so the keyword prompt applies.
+        prompt = keywords_prompt(keyword_parts)
     if prompt:
         get_prompt_ids = getattr(state.tokenizer, "get_prompt_ids", None)
         if get_prompt_ids is None or pipeline_type != "seq2seq_whisper":
