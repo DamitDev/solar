@@ -53,7 +53,7 @@ ENV HOST=0.0.0.0
 ENV PORT=8000
 
 HEALTHCHECK --interval=30s --timeout=30s --start-period=5s --retries=3 \
-    CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:${PORT}/health')" || exit 1
+    CMD python -c "import os, ssl, urllib.request; port=os.getenv('PORT','8000'); url=f'https://localhost:{port}/health' if os.getenv('TLS_CERT_FILE') else f'http://localhost:{port}/health'; ctx=ssl.create_default_context(cafile=os.getenv('TLS_CERT_FILE')) if os.getenv('TLS_CERT_FILE') else None; urllib.request.urlopen(url, context=ctx)" || exit 1
 
 ENTRYPOINT ["./entrypoint.sh"]
 CMD ["sh", "-c", "uvicorn app.main:sio_asgi_app --host $HOST --port $PORT --forwarded-allow-ips=127.0.0.1"]

@@ -2,6 +2,16 @@
 
 A coordinator for multiple solar-host instances with OpenAI-compatible API gateway. Supports multiple backend types including llama.cpp and HuggingFace models.
 
+## In-cluster TLS
+
+A klaszteren belül a szolgáltatás HTTPS-t szolgál ki a chart által mountolt
+`Certificate` titkával (`UVICORN_SSL_CERTFILE` / `UVICORN_SSL_KEYFILE`).
+A régi HTTP listener addig marad, amíg minden kliens át nem állt. A kliens
+oldal `SSL_CERT_FILE` / `REQUESTS_CA_BUNDLE` változókkal a combined
+bundle-t bízza; a Docker healthcheck a `TLS_CERT_FILE` jelenlétéhez igazodik.
+A tanúsítványok a klaszter `cluster-ca-issuer`-jétől jönnek, nem a céges
+`.damit.hu` CA-tól.
+
 ## Features
 
 - **Stateless, multi-replica ready** - Host connection state and endpoint auth cache in Redis; no in-process state
