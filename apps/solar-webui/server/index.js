@@ -12,6 +12,10 @@ import { fileURLToPath } from 'url';
 dotenv.config();
 
 const PORT = Number.parseInt(process.env.PORT || process.env.SOLAR_WEBUI_PORT || '8080', 10);
+// The chart mounts the TLS secret and sets these when in-cluster TLS is
+// enabled; unset keeps the server plaintext.
+const TLS_CERT_FILE = process.env.TLS_CERT_FILE || '';
+const TLS_KEY_FILE = process.env.TLS_KEY_FILE || '';
 const CONTROL_URL = process.env.SOLAR_CONTROL_URL || 'http://localhost:8000';
 const CONTROL_API_KEY = process.env.SOLAR_CONTROL_API_KEY || '';
 const WEBUI_AUTH_KEY = process.env.SOLAR_WEBUI_AUTH_KEY || '';
@@ -402,7 +406,17 @@ if (fs.existsSync(DIST_DIR)) {
 // still streaming after five minutes — fatal for multi-GB artifact uploads
 // at WAN speeds, which arrive far slower than the backend can consume them.
 // Raise it to match the proxy chain's ceiling (the ingress already allows 1 h).
-const server = http.createServer({ requestTimeout: PROXY_TIMEOUT_MS }, app);
+const server =
+  TLS_CERT_FILE && TLS_KEY_FILE
+    ? https.createServer(
+        {
+          requestTimeout: PROXY_TIMEOUT_MS,
+          cert: fs.readFileSync(TLS_CERT_FILE),
+          key: fs.readFileSync(TLS_KEY_FILE),
+        },
+        app,
+      )
+    : http.createServer({ requestTimeout: PROXY_TIMEOUT_MS }, app);
 
 server.on('upgrade', (req, socket, head) => {
   if (!req.url?.startsWith('/api/control')) {
