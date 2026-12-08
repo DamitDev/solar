@@ -50,6 +50,8 @@ async def test_request_start_stores_identity_and_arms_the_heartbeat():
     assert kwargs["api_key_id"] == "k1"
     assert kwargs["api_key_name"] == "team-alpha"
     assert kwargs["ttl"] == gateway._request_ttl_s()
+    # The ceiling the heartbeat and the snapshot builder both honour.
+    assert kwargs["deadline"]
     assert "r1" in gateway._request_heartbeats
 
     gateway._stop_request_heartbeat("r1")
@@ -317,3 +319,34 @@ def test_liveness_invariant_rejects_a_stale_window_below_two_beats():
         active_request_max_age_s=2100.0,
     )
     assert healthy.liveness_invariant_error() is None
+
+
+@pytest.mark.anyio
+async def test_cancellation_before_placement_cleans_up_the_entry():
+    """The window between the start broadcast and the first placement step: the
+    entry exists and its heartbeat is beating, so a cancellation there used to
+    leave a phantom that only the 35-minute ceiling would reap."""
+    gateway = OpenAIGateway()
+    schedule = MagicMock()
+
+    async def _fake_broadcast(self, event, **_kwargs):
+        if event["type"] == WSMessageType.REQUEST_START:
+            # The real path starts the heartbeat right after create_request; a
+            # finished task is enough for the guard under test.
+            task = asyncio.get_running_loop().create_task(asyncio.sleep(0))
+            self._request_heartbeats[event["data"]["request_id"]] = task
+
+    with (
+        patch.object(OpenAIGateway, "_broadcast_routing_event", _fake_broadcast),
+        patch.object(
+            OpenAIGateway,
+            "_ensure_session",
+            AsyncMock(side_effect=asyncio.CancelledError),
+        ),
+        patch.object(OpenAIGateway, "_schedule_abandoned_request", schedule),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        await gateway.route_request("qwen-7b", "/v1/chat/completions", {})
+
+    schedule.assert_called_once()
+    assert schedule.call_args.kwargs["reason"] == "Client disconnected"
