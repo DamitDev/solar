@@ -481,9 +481,10 @@ async def test_model_user_counts_follow_the_resolved_model():
 
 
 @_cm
-async def test_stale_heartbeat_entry_is_dropped_and_deleted():
-    """A request whose replica stopped beating must leave the live view and be
-    reaped, not linger until the Redis TTL."""
+async def test_stale_heartbeat_entry_leaves_the_view_without_being_deleted():
+    """A silent replica's entry must leave the live view, but the builder must
+    not delete it: the judgement compares two replicas' clocks, and a delete is
+    irreversible for the replica that still owns the request."""
     now = datetime.now(timezone.utc)
     requests = [
         _active_request(request_id="live", last_seen_at=now.isoformat()),
@@ -505,7 +506,8 @@ async def test_stale_heartbeat_entry_is_dropped_and_deleted():
     assert [r.request_id for r in snap.active_requests] == ["live"]
     assert snap.aggregates.processing == 1
     assert snap.aggregates.by_model == {"qwen-7b": 1}
-    delete.assert_awaited_once_with("ghost")
+    # The TTL reaps it; the builder only declines to publish it.
+    delete.assert_not_awaited()
 
 
 @_cm
@@ -530,13 +532,18 @@ async def test_entry_without_heartbeat_is_treated_as_live():
 
 
 @_cm
-async def test_snapshot_advertises_the_instance_state_freshness_window():
+async def test_snapshot_advertises_the_instance_state_freshness_window(monkeypatch):
     """The client ages local deltas with this number, so it must travel in the
-    payload rather than being duplicated client-side."""
+    payload rather than being duplicated client-side.
+
+    Patched to a non-default value on purpose: comparing the field to the setting
+    when both are 60.0 passes even if the builder stops copying it over.
+    """
+    monkeypatch.setattr(settings, "instance_state_stale_after_s", 42.0)
     with _patched():
         snap = await build_routing_snapshot()
 
-    assert snap.instance_state_stale_after_s == settings.instance_state_stale_after_s
+    assert snap.instance_state_stale_after_s == 42.0
 
 
 @pytest.mark.anyio
@@ -563,4 +570,47 @@ async def test_entry_past_its_deadline_is_dropped_even_with_a_fresh_heartbeat():
 
     assert snap.active_requests == []
     assert snap.aggregates.processing == 0
-    delete.assert_awaited_once_with("leaked")
+    delete.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_long_generation_with_a_live_heartbeat_is_still_published():
+    """The point of the heartbeat: a request running for longer than the old
+    300 s TTL must stay in the live view while it keeps beating."""
+    now = datetime.now(timezone.utc)
+    request = _active_request(
+        request_id="long-stream",
+        last_seen_at=now.isoformat(),
+    )
+    request["timestamp"] = (now - timedelta(minutes=12)).isoformat()
+    overrides = {
+        "app.services.routing_snapshot_builder.routing_store.list_requests": AsyncMock(
+            return_value=[request]
+        ),
+        "app.services.routing_snapshot_builder.routing_store.delete_request": AsyncMock(),
+    }
+    with _patched(**overrides):
+        snap = await build_routing_snapshot()
+
+    assert [r.request_id for r in snap.active_requests] == ["long-stream"]
+
+
+@_cm
+async def test_entry_stamped_ahead_of_the_builder_is_still_published():
+    """The skew that matters: entries are stamped by the replica serving the
+    request, so a builder whose clock lags must not hide them."""
+    now = datetime.now(timezone.utc)
+    request = _active_request(
+        request_id="ahead",
+        last_seen_at=(now + timedelta(seconds=120)).isoformat(),
+    )
+    overrides = {
+        "app.services.routing_snapshot_builder.routing_store.list_requests": AsyncMock(
+            return_value=[request]
+        ),
+        "app.services.routing_snapshot_builder.routing_store.delete_request": AsyncMock(),
+    }
+    with _patched(**overrides):
+        snap = await build_routing_snapshot()
+
+    assert [r.request_id for r in snap.active_requests] == ["ahead"]

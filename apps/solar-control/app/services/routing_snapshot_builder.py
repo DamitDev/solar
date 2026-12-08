@@ -11,7 +11,6 @@ queued/processing/errored totals) previously lived client-side in
 runs here so the Routing page reconciles correctly after a reconnect.
 """
 
-import asyncio
 import logging
 from collections import Counter
 from datetime import datetime, timezone
@@ -171,22 +170,23 @@ def _is_live(entry: dict[str, Any], now: datetime, stale_after_s: float) -> bool
 
 def live_entries(
     entries: list[dict[str, Any]], *, now: datetime | None = None
-) -> tuple[list[dict[str, Any]], list[str]]:
-    """Split registry entries into the live ones and ids that went stale.
+) -> list[dict[str, Any]]:
+    """The registry entries whose heartbeat is recent enough to publish.
 
     Shared by the snapshot builder and the live concurrency event so both apply
-    exactly the same liveness rule.
+    exactly the same liveness rule. Filtering only: the key's TTL is the reaper.
+
+    Nothing here deletes, on purpose. ``now`` comes from whichever replica
+    happens to be building, while ``last_seen_at`` was stamped by the replica
+    serving the request, so a clock step on either side makes a live entry look
+    stale. Deleting on that judgement is irreversible — the owner's next
+    heartbeat gets 0 back, stops, and the request is invisible for the rest of
+    its life — and it buys nothing, because the TTL is the same three-heartbeat
+    window.
     """
     moment = now or datetime.now(timezone.utc)
     stale_after = settings.active_request_stale_after_s
-    live: list[dict[str, Any]] = []
-    stale: list[str] = []
-    for entry in entries:
-        if _is_live(entry, moment, stale_after):
-            live.append(entry)
-        elif entry.get("request_id"):
-            stale.append(entry["request_id"])
-    return live, stale
+    return [entry for entry in entries if _is_live(entry, moment, stale_after)]
 
 
 def build_model_user_counts(
@@ -238,15 +238,7 @@ async def _build_active_requests_and_aggregates() -> (
     the API path, because that is what the graph's endpoint nodes are keyed by).
     """
     entries = await routing_store.list_requests()
-
-    live, stale_ids = live_entries(entries)
-    if stale_ids:
-        # Self-heal: the heartbeat already stopped, so drop the entry now rather
-        # than leaving every client to keep filtering it until the TTL.
-        await asyncio.gather(
-            *(routing_store.delete_request(request_id) for request_id in stale_ids),
-            return_exceptions=True,
-        )
+    live = live_entries(entries)
 
     by_instance: dict[str, int] = {}
     by_host: dict[str, int] = {}
@@ -310,8 +302,13 @@ async def _build_active_requests_and_aggregates() -> (
     return requests, aggregates
 
 
-async def _build_endpoints() -> list[dict[str, Any]]:
-    """Compose endpoint records in the ``endpoints_update`` shape."""
+async def _build_endpoints() -> list[dict[str, Any]] | None:
+    """Compose endpoint records in the ``endpoints_update`` shape.
+
+    Returns ``None`` when the endpoint table cannot be read, which the snapshot
+    publishes as ``null`` so a client keeps its endpoint list instead of
+    replacing it with an empty one on a transient database error.
+    """
     try:
         endpoints = await endpoint_db.get_all_endpoints()
         # JSON mode: ApiEndpoint carries datetime fields and the snapshot is
@@ -319,7 +316,7 @@ async def _build_endpoints() -> list[dict[str, Any]]:
         return [ep.model_dump(mode="json") for ep in endpoints]
     except Exception:
         logger.warning("Failed to load endpoints for snapshot", exc_info=True)
-        return []
+        return None
 
 
 async def build_routing_snapshot() -> RoutingSnapshot:

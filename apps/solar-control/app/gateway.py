@@ -1614,12 +1614,12 @@ class OpenAIGateway:
         if event_type == WSMessageType.REQUEST_START:
             # Identity on the start payload lets a connected client label the
             # request immediately instead of waiting for the next snapshot.
-            # Management traffic (no API key) stays unlabelled and renders as
-            # "management key" client-side.
-            if api_key_id is not None:
-                data["api_key_id"] = api_key_id
-            if api_key_name is not None:
-                data["api_key_name"] = api_key_name
+            # Written unconditionally, null included: the client distinguishes
+            # "management traffic" (null) from "this control plane did not
+            # report an identity" (field absent), and those must not render the
+            # same.
+            data["api_key_id"] = api_key_id
+            data["api_key_name"] = api_key_name
 
         try:
             summary = await gateway_logger.log_event(
@@ -1887,7 +1887,7 @@ class OpenAIGateway:
         delay = max(0.0, settings.routing_concurrency_debounce_ms) / 1000.0
         await asyncio.sleep(delay)
         try:
-            entries, _stale = live_entries(await routing_store.list_requests())
+            entries = live_entries(await routing_store.list_requests())
             counts = build_model_user_counts(entries)
             await broadcast_routing_concurrency(
                 {
