@@ -19,6 +19,7 @@ The ``v2`` prefix deliberately leaves pre-heartbeat string entries behind: they
 expire on their own TTL and are never read as hashes.
 """
 
+import json
 from datetime import datetime, timezone
 from typing import Any
 
@@ -41,6 +42,22 @@ REQ_TTL_S = 90
 _TOUCH_SCRIPT = """
 if redis.call('exists', KEYS[1]) == 1 then
     redis.call('hset', KEYS[1], 'last_seen_at', ARGV[1])
+    redis.call('expire', KEYS[1], ARGV[2])
+    return 1
+end
+return 0
+"""
+
+# Same guard for a routed/rerouted merge: a check-then-write pair here can
+# interleave with a terminal delete on another replica and re-create a hash that
+# has no model, timestamp or last_seen_at — a ghost the builder would publish as
+# a processing request with no model attached.
+_UPDATE_SCRIPT = """
+if redis.call('exists', KEYS[1]) == 1 then
+    local fields = cjson.decode(ARGV[1])
+    for field, value in pairs(fields) do
+        redis.call('hset', KEYS[1], field, value)
+    end
     redis.call('expire', KEYS[1], ARGV[2])
     return 1
 end
@@ -148,7 +165,11 @@ class RoutingStore:
 
     @classmethod
     def request_key(cls, request_id: str) -> str:
-        """Public form of the registry key, for tooling and tests."""
+        """Public form of the registry key.
+
+        Used by out-of-repo tooling (the demo/seed scripts) that needs to read or
+        age an entry directly; nothing in this package calls it.
+        """
         return cls._req_key(request_id)
 
     @staticmethod
@@ -224,23 +245,38 @@ class RoutingStore:
         ttl: int | None = None,
     ) -> dict[str, Any] | None:
         """Merge routing details (host/instance/resolved_model/attempt) into an
-        in-flight request (``request_routed`` / ``request_reroute``)."""
+        in-flight request (``request_routed`` / ``request_reroute``).
+
+        The merge is a Lua script rather than exists-then-write, because the
+        terminal delete can land between the two and leave a hash with only the
+        routed fields — no model, no timestamp, no heartbeat — which the snapshot
+        would then publish as a processing request with no model.
+        """
         r = redis_client()
         key = self._req_key(request_id)
-        if not await r.exists(key):
-            return None
-        await self._req_write(
-            request_id,
-            {
+        fields = {
+            field: str(value)
+            for field, value in {
                 "host_id": host_id,
                 "host_name": host_name,
                 "instance_id": instance_id,
                 "resolved_model": resolved_model,
                 "attempt": attempt,
                 "endpoint_id": endpoint_id,
-            },
-            ttl=ttl,
+            }.items()
+            if value is not None
+        }
+        if not fields:
+            return await self.get_request(request_id)
+        merged = await r.eval(
+            _UPDATE_SCRIPT,
+            1,
+            key,
+            json.dumps(fields),
+            ttl or REQ_TTL_S,
         )
+        if not merged:
+            return None
         return await self.get_request(request_id)
 
     async def touch_request(self, request_id: str, *, ttl: int | None = None) -> bool:
