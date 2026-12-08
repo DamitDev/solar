@@ -11,7 +11,8 @@ import {
   HostWithInstances,
   Instance,
   InstanceStatus,
-  GatewayEventDTO,
+  DEFAULT_INSTANCE_STATE_STALE_MS,
+  ModelUserCount,
   getModelCategory,
   RoutingState,
   RoutingStateAggregates,
@@ -22,18 +23,52 @@ import { InstanceStateData, RequestState } from '@/hooks/eventStream/useEventStr
 const ACTIVE_STATUSES: ReadonlySet<RequestState['status']> = new Set(['pending', 'routed', 'processing']);
 
 /**
- * How long a state the fleet stopped reporting keeps rendering as current.
- * Hosts push changes only, so a mid-generation state whose drain transition
- * was lost (control restart, socket drop) never gets corrected by an event;
- * the routing view must age it out on its own. Generous next to the server's
- * instance_state_stale_after_s (60 s): the server cut applies when a snapshot
- * is built, this one ages out states the view already holds.
+ * Display label for the API key that started a request.
+ *
+ * The registry stores the identity the gateway authenticated. `null` is
+ * management traffic — no key, a real bucket — while `undefined` means the
+ * value never arrived (a WebUI newer than its control plane, or a request
+ * seeded before the field existed). Rendering the second case as "management
+ * key" states the opposite of the truth, so it gets its own label.
  */
-export const INSTANCE_STATE_STALE_MS = 90_000;
+export function apiKeyLabel(apiKeyId?: string | null, apiKeyName?: string | null): string {
+  if (apiKeyName) return apiKeyName;
+  if (apiKeyId) return apiKeyId.slice(0, 8);
+  if (apiKeyId === null || apiKeyName === null) return 'management key';
+  return 'unknown key';
+}
 
-export function isCurrentState(state: InstanceStateData | null | undefined, now: number = Date.now()): boolean {
-  if (!state?.received_at) return true;
-  return now - state.received_at <= INSTANCE_STATE_STALE_MS;
+/**
+ * Per-model, per-user in-flight counts, straight from the server's snapshot.
+ *
+ * The browser never tallies its own request Map for this: that Map only holds
+ * the requests this tab has seen, while the count is cluster-wide and comes
+ * from the shared registry.
+ */
+export function modelUsers(
+  concurrency: Record<string, ModelUserCount[]> | null | undefined,
+  alias: string,
+): ModelUserCount[] {
+  return concurrency?.[alias] ?? [];
+}
+
+/**
+ * Whether an instance state reported by the fleet is still current.
+ *
+ * Aged from the state's own `timestamp` when the fleet reported one, because
+ * that is what the server measures too; `received_at` only covers payloads
+ * without a timestamp. Ageing from receipt instead would restart the window on
+ * every snapshot, so a state could live almost twice the advertised cut.
+ */
+export function isCurrentState(
+  state: InstanceStateData | null | undefined,
+  now: number = Date.now(),
+  staleMs: number = DEFAULT_INSTANCE_STATE_STALE_MS,
+): boolean {
+  const reported = state?.reported_at ? Date.parse(state.reported_at) : Number.NaN;
+  const stamped = Number.isFinite(reported) ? reported : state?.received_at;
+  if (!stamped) return true;
+  return now - stamped <= staleMs;
 }
 
 export function isActiveRequest(request: RequestState): boolean {
@@ -133,7 +168,6 @@ export interface FlowTotals {
   endpoints: number;
   pending: number;
   processing: number;
-  errored: number;
   hostsOnline: number;
   hostsTotal: number;
   instancesRunning: number;
@@ -146,7 +180,7 @@ export function summarizeFlow(
   endpointCount: number,
   aggregates: RoutingStateAggregates,
 ): FlowTotals {
-  const { queued, processing, errored } = aggregates;
+  const { queued, processing } = aggregates;
   let instancesRunning = 0;
   let instancesTotal = 0;
   for (const host of hosts) {
@@ -160,7 +194,6 @@ export function summarizeFlow(
     endpoints: endpointCount,
     pending: queued,
     processing,
-    errored,
     hostsOnline: hosts.filter((h) => h.status === 'online').length,
     hostsTotal: hosts.length,
     instancesRunning,
@@ -169,51 +202,17 @@ export function summarizeFlow(
 }
 
 /**
- * Newest first, capped: under load the request map turns over faster than
- * anyone can read, so an unbounded list is just a scroll bar. The trailing
- * terminal-history entries (from `terminalRequests`) are passed in the same
- * iterable the caller builds, so the finished-and-failed rows show next to the
- * snapshot's live active requests.
+ * In-flight requests, newest first, capped.
+ *
+ * Traffic, not topology: under load the map turns over faster than anyone can
+ * read, so the list is bounded. Failures are not this page's business — they
+ * live on /gateway's Errors & Reroutes panel — so only live work is listed.
  */
 export function tickerRequests(requests: Iterable<RequestState>, limit = 40): RequestState[] {
   return [...requests]
-    .filter((r) => isActiveRequest(r) || r.status === 'error')
+    .filter((r) => isActiveRequest(r))
     .sort((a, b) => (b.timestamp ?? '').localeCompare(a.timestamp ?? ''))
     .slice(0, limit);
-}
-
-/**
- * Maps recent gateway terminal events onto the ticker's request shape.
- *
- * The authoritative snapshot only carries in-flight requests, so right after a
- * (re)connect the ticker would be blank until the first new event flows. Recent
- * `request_error` events backfill that terminal history so recent failures show
- * immediately. Only terminal error events are kept; active work comes from the
- * snapshot's active-request aggregates via `tickerRequests`.
- */
-export function terminalRequests(events: GatewayEventDTO[], limit = 40): RequestState[] {
-  const terminal: RequestState[] = [];
-  for (const event of events) {
-    if (event.type !== 'request_error') continue;
-    const data = (event.data ?? {}) as Record<string, unknown>;
-    const timestamp = (typeof data.timestamp === 'string' ? data.timestamp : event.timestamp) ?? '';
-    const requestId = typeof data.request_id === 'string' ? data.request_id : undefined;
-    if (!requestId) continue;
-    terminal.push({
-      request_id: requestId,
-      model: typeof data.model === 'string' ? data.model : undefined,
-      resolved_model: typeof data.resolved_model === 'string' ? data.resolved_model : undefined,
-      host_id: typeof data.host_id === 'string' ? data.host_id : undefined,
-      host_name: typeof data.host_name === 'string' ? data.host_name : undefined,
-      instance_id: typeof data.instance_id === 'string' ? data.instance_id : undefined,
-      error_message: typeof data.error_message === 'string' ? data.error_message : undefined,
-      duration: typeof data.duration === 'number' ? data.duration : undefined,
-      status: 'error',
-      timestamp,
-    });
-    if (terminal.length >= limit) break;
-  }
-  return terminal;
 }
 
 /**
@@ -231,9 +230,13 @@ export function snapshotRequests(snapshot: RoutingState | null): Map<string, Req
       request_id: r.request_id,
       model: r.model ?? undefined,
       resolved_model: r.resolved_model ?? undefined,
+      endpoint: r.endpoint ?? undefined,
+      endpoint_id: r.endpoint_id ?? undefined,
       host_id: r.host_id ?? undefined,
       host_name: r.host_name ?? undefined,
       instance_id: r.instance_id ?? undefined,
+      api_key_id: r.api_key_id ?? undefined,
+      api_key_name: r.api_key_name ?? undefined,
       timestamp: r.timestamp ?? new Date().toISOString(),
       status: r.status === 'queued' ? 'pending' : 'processing',
     });
@@ -246,7 +249,11 @@ export function snapshotInstanceStates(snapshot: RoutingState | null): Map<strin
   if (!snapshot) return new Map();
   const receivedAt = Date.now();
   return (snapshot.instance_states ?? []).reduce((acc, s) => {
-    acc.set(`${s.host_id}:${s.instance_id}`, { ...s.data, received_at: receivedAt });
+    acc.set(`${s.host_id}:${s.instance_id}`, {
+      ...s.data,
+      reported_at: s.timestamp ?? undefined,
+      received_at: receivedAt,
+    });
     return acc;
   }, new Map<string, InstanceStateData>());
 }

@@ -22,8 +22,24 @@ export interface LayoutResult {
   height: number;
 }
 
-/** Gap between columns. */
-const RANK_SEP = 88;
+/**
+ * Horizontal gaps, measured from the right edge of one column to the left edge
+ * of the next.
+ *
+ * Every gap is at least wide enough for the curve to bend and land on a
+ * straight run before the arrowhead; below roughly 90px the last segment is
+ * shorter than the head, and the edge reads as a blob with a triangle stuck on
+ * it. `HOST_GAP` used to be 36 for grouping, which is exactly where that
+ * happened.
+ */
+/** Gap between the endpoint column and the gateway. */
+const ENDPOINT_GAP = 110;
+/** Gap between the gateway and the model column. Wider: the trunk edges fan there. */
+const GATEWAY_GAP = 150;
+/** Gap between a model and its host fan-out. */
+const HOST_GAP = 104;
+/** Gap between wrapped host columns. */
+const HOST_COLUMN_GAP = 48;
 /** Gap between two boxes in the same column. */
 const NODE_SEP = 14;
 /** Gap between two models and everything hanging off them. */
@@ -41,14 +57,15 @@ export function layoutGraph(graph: FlowGraph): LayoutResult {
   const childrenOf = groupChildren(graph, byId);
 
   const xEndpoint = MARGIN;
-  const xGateway = xEndpoint + NODE_SIZE.endpoint.width + RANK_SEP;
-  const xModel = xGateway + NODE_SIZE.gateway.width + RANK_SEP;
-  const xFanOut = xModel + NODE_SIZE.model.width + RANK_SEP;
+  const xGateway = xEndpoint + NODE_SIZE.endpoint.width + ENDPOINT_GAP;
+  const xModel = xGateway + NODE_SIZE.gateway.width + GATEWAY_GAP;
+  const xFanOut = xModel + NODE_SIZE.model.width + HOST_GAP;
 
   // Each model owns a horizontal band containing its own fan-out, so blocks
   // can never reach into one another.
   let cursor = MARGIN;
   let widest = xModel + NODE_SIZE.model.width;
+  const blockCenters: number[] = [];
 
   for (const model of models) {
     const children = childrenOf.get(model.id) ?? [];
@@ -61,19 +78,22 @@ export function layoutGraph(graph: FlowGraph): LayoutResult {
       // fills first, which keeps the edges short.
       const column = Math.floor(index / GRID_ROWS);
       const row = index % GRID_ROWS;
-      const x = xFanOut + column * (NODE_SIZE.host.width + NODE_SEP);
+      const x = xFanOut + column * (NODE_SIZE.host.width + HOST_COLUMN_GAP);
       positions.set(child.id, { x, y: cursor + row * rowHeight });
       widest = Math.max(widest, x + child.width);
     });
 
     positions.set(model.id, { x: xModel, y: cursor + (blockHeight - model.height) / 2 });
+    blockCenters.push(cursor + blockHeight / 2);
     cursor += blockHeight + BLOCK_SEP;
   }
 
   const contentHeight = models.length > 0 ? cursor - BLOCK_SEP - MARGIN : 0;
 
-  // The gateway and the endpoints face the middle of everything they feed.
-  const middle = MARGIN + contentHeight / 2;
+  // The gateway faces the median model block, not the middle of the content:
+  // one tall block at either end would otherwise drag the trunk edges across
+  // every other model's lines.
+  const middle = blockCenters.length > 0 ? median(blockCenters) : MARGIN + contentHeight / 2;
   positions.set(GATEWAY_NODE_ID, { x: xGateway, y: middle - NODE_SIZE.gateway.height / 2 });
 
   const endpointsHeight = endpoints.length * (NODE_SIZE.endpoint.height + NODE_SEP) - NODE_SEP;
@@ -136,6 +156,13 @@ export function atLeast(bounds: Bounds, viewport: { width: number; height: numbe
     width,
     height,
   };
+}
+
+/** Middle value; the average of the two middles for an even-length list. */
+function median(values: number[]): number {
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid];
 }
 
 /** Fan-out nodes per model, in graph order. */

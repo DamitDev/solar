@@ -2,12 +2,13 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import ReactFlow, {
   Background,
   BackgroundVariant,
+  BaseEdge,
   Controls,
-  Edge,
-  MarkerType,
+  EdgeProps,
   MiniMap,
   Node,
   ReactFlowProvider,
+  getBezierPath,
   type ReactFlowState,
   useReactFlow,
   useStore,
@@ -26,18 +27,92 @@ import { RequestTicker } from './routing/RequestTicker';
 import { SummaryBar } from './routing/SummaryBar';
 import { FlowGraph, ModelNodeData, aliasOfRequest, buildFlowGraph, traceRequest, traceThrough } from './routing/graph';
 import { Bounds, LayoutResult, atLeast, boundsOf, layoutGraph } from './routing/layout';
+import { RoutingEdgeData, toFlowEdges } from './routing/flowEdges';
 import { EndpointNode, GatewayNode, HostNode, ModelNode, OverflowNode } from './routing/nodes';
 import {
-  INSTANCE_STATE_STALE_MS,
   isCurrentState,
   snapshotInstanceStates,
   snapshotRequests,
   summarizeFlow,
-  terminalRequests,
   tickerRequests,
 } from './routing/workload';
 
-const EDGE_COLORS = { idle: '#434C5E', ready: '#4C566A', active: '#88C0D0', error: '#BF616A' } as const;
+/**
+ * Length of the straight run that ends every edge.
+ *
+ * Every edge into a box lands on the same centred port, so this is what makes
+ * the bundle arrive as one horizontal line rather than as five curves fanning
+ * into the border at their own angle.
+ */
+const EDGE_LANDING = 20;
+
+/**
+ * One bezier per edge, ending on a short horizontal run, with the arrowhead
+ * drawn as a polygon sized by the traffic entering the target box.
+ *
+ * A box that several edges flow into gets its head drawn once per edge at the
+ * same point: they coincide pixel-for-pixel, so it reads as a single head that
+ * grows with the bundle instead of as a row of small ones.
+ */
+function RoutingEdge({
+  id,
+  sourceX,
+  sourceY,
+  targetX,
+  targetY,
+  sourcePosition,
+  targetPosition,
+  style,
+  label,
+  data,
+}: EdgeProps<RoutingEdgeData>) {
+  const { headSize = 0, headColor, dimmed = false } = data ?? ({} as RoutingEdgeData);
+  const span = Math.max(0, targetX - sourceX);
+  // Never let the head swallow the gap it is arriving across.
+  const head = headSize > 0 ? Math.min(headSize, Math.max(6, span * 0.35)) : 0;
+  // Stop the stroke inside the head rather than at its tip: a stroke drawn to
+  // the point shows through the antialiased edges of the triangle and makes the
+  // tip look blunt.
+  const stop = targetX - head * 0.55;
+  const landing = Math.min(EDGE_LANDING, Math.max(0, (stop - sourceX) / 2));
+  const [curve, labelX, labelY] = getBezierPath({
+    sourceX,
+    sourceY,
+    sourcePosition,
+    targetX: stop - landing,
+    targetY,
+    targetPosition,
+  });
+  const half = head * 0.55;
+  return (
+    <>
+      <BaseEdge
+        id={id}
+        path={`${curve} L ${stop},${targetY}`}
+        style={style}
+        interactionWidth={12}
+        labelX={labelX}
+        labelY={labelY}
+        label={label}
+        labelStyle={{ fill: '#D8DEE9', fontSize: 10 }}
+        labelShowBg
+        labelBgStyle={{ fill: '#2E3440' }}
+        labelBgPadding={[4, 2]}
+        labelBgBorderRadius={3}
+      />
+      {head > 0 && (
+        <polygon
+          points={`${targetX},${targetY} ${targetX - head},${targetY - half} ${targetX - head},${targetY + half}`}
+          fill={headColor}
+          opacity={dimmed ? 0.1 : 1}
+          className="pointer-events-none"
+        />
+      )}
+    </>
+  );
+}
+
+const EDGE_TYPES = { routing: RoutingEdge };
 
 /** Framing a couple of boxes should not blow them up to fill the canvas. */
 const MAX_ZOOM = 1;
@@ -91,13 +166,14 @@ export function RoutingFlow() {
 }
 
 function RoutingFlowCanvas() {
+  const { requests: wsRequests, aggregates: wsAggregates } = useRoutingEventsContext();
   const {
-    requests: wsRequests,
-    removeRequest,
-    registerRoutingSnapshotHandler,
-    aggregates: wsAggregates,
-  } = useRoutingEventsContext();
-  const { getInstanceState, endpoints: eventEndpoints, isConnected } = useEventStreamContext();
+    getInstanceState,
+    endpoints: eventEndpoints,
+    isConnected,
+    concurrency: wsConcurrency,
+    instanceStateStaleMs,
+  } = useEventStreamContext();
   const { hosts, loading } = useInstances();
   const { fitBounds } = useReactFlow();
   const canvas = { width: useStore(canvasWidth), height: useStore(canvasHeight) };
@@ -123,25 +199,11 @@ function RoutingFlowCanvas() {
     { enabled: !isConnected, intervalMs: 10000 },
   );
 
-  // The authoritative snapshot only carries in-flight requests, so right after
-  // a (re)connect the ticker would sit empty until the first delta flows. Each
-  // fresh snapshot backfills the recent terminal history so finished-and-failed
-  // requests show immediately, alongside the snapshot's live aggregates.
-  const [recentTerminal, setRecentTerminal] = useState<RequestState[]>([]);
-  const backfillTerminal = useCallback(() => {
-    solarClient
-      .getRecentGatewayEvents({ to: new Date().toISOString(), limit: 40, types: 'request_error' })
-      .then((res) => setRecentTerminal(terminalRequests(res.items ?? [])))
-      .catch((err) => console.error('Failed to backfill recent events:', err));
-  }, []);
-
-  // Connected: refill on every authoritative WS snapshot applied.
-  useEffect(() => registerRoutingSnapshotHandler(backfillTerminal), [registerRoutingSnapshotHandler, backfillTerminal]);
-  // Disconnected: the fallback poll applies a new snapshot each tick, so keep
-  // the terminal history in step with it too.
-  useEffect(() => {
-    if (!isConnected && fallback) backfillTerminal();
-  }, [isConnected, fallback, backfillTerminal]);
+  // The authoritative snapshot only carries in-flight requests, so the ticker
+  // is fed straight from the request Map: a finished request leaves as soon as
+  // its terminal event lands, and a missed one is dropped by the next
+  // reconciliation snapshot. No client-side error history lives here — that
+  // surface is /gateway's Errors & Reroutes panel.
 
   const requests = useMemo(
     () => (isConnected ? wsRequests : snapshotRequests(fallback)),
@@ -163,6 +225,12 @@ function RoutingFlowCanvas() {
     [isConnected, wsAggregates, fallback],
   );
   const graphAggregates = useMemo(() => aggregates ?? createEmptyAggregates(), [aggregates]);
+  // Connected mode reads the live per-user counts off the socket; the REST
+  // fallback carries the same numbers inside its snapshot aggregates.
+  const concurrency = useMemo(
+    () => (isConnected ? wsConcurrency : (fallback?.aggregates?.by_model_user ?? {})),
+    [isConnected, wsConcurrency, fallback],
+  );
 
   const fallbackStates = useMemo(() => snapshotInstanceStates(fallback), [fallback]);
 
@@ -171,20 +239,20 @@ function RoutingFlowCanvas() {
   // so re-evaluate on a slow clock instead of waiting for traffic.
   const [, tickClock] = useState(0);
   useEffect(() => {
-    const id = setInterval(() => tickClock((n) => n + 1), Math.min(INSTANCE_STATE_STALE_MS / 6, 15_000));
+    const id = setInterval(() => tickClock((n) => n + 1), Math.min(instanceStateStaleMs / 6, 15_000));
     return () => clearInterval(id);
-  }, []);
+  }, [instanceStateStaleMs]);
 
   const getState = useCallback(
     (hostId: string, instanceId: string): InstanceStateData | null | undefined => {
       if (isConnected) {
         const state = getInstanceState(hostId, instanceId);
-        return isCurrentState(state) ? state : null;
+        return isCurrentState(state, Date.now(), instanceStateStaleMs) ? state : null;
       }
       const state = fallbackStates.get(`${hostId}:${instanceId}`) ?? null;
-      return isCurrentState(state) ? state : null;
+      return isCurrentState(state, Date.now(), instanceStateStaleMs) ? state : null;
     },
-    [isConnected, getInstanceState, fallbackStates],
+    [isConnected, getInstanceState, fallbackStates, instanceStateStaleMs],
   );
 
   // A search is already a narrow answer, so showing its hosts costs nothing
@@ -195,24 +263,24 @@ function RoutingFlowCanvas() {
     () =>
       buildFlowGraph({
         hosts,
-        requests: requestList,
         endpoints,
         getInstanceState: getState,
         aggregates: graphAggregates,
+        concurrency,
         search,
         runningOnly,
         expanded,
         expandAll: searching,
         showAllHosts,
       }),
-    [hosts, requestList, endpoints, getState, graphAggregates, search, runningOnly, expanded, searching, showAllHosts],
+    [hosts, endpoints, getState, graphAggregates, concurrency, search, runningOnly, expanded, searching, showAllHosts],
   );
 
   const layout = useStableLayout(graph);
   const nodes = useMemo(() => toFlowNodes(graph, layout, trace), [graph, layout, trace]);
   const edges = useMemo(() => toFlowEdges(graph, trace), [graph, trace]);
 
-  const ticker = useMemo(() => tickerRequests([...requestList, ...recentTerminal]), [requestList, recentTerminal]);
+  const ticker = useMemo(() => tickerRequests(requestList), [requestList]);
   const totals = useMemo(
     () => summarizeFlow(hosts, endpoints.length, graphAggregates),
     [hosts, endpoints.length, graphAggregates],
@@ -386,11 +454,12 @@ function RoutingFlowCanvas() {
       </div>
 
       <div className="flex-1 min-h-0 grid grid-cols-1 xl:grid-cols-[1fr_18rem] gap-3">
-        <div className="bg-nord-1 border border-nord-3 rounded overflow-hidden">
+        <div className="bg-nord-1 border border-nord-3 rounded overflow-hidden relative">
           <ReactFlow
             nodes={nodes}
             edges={edges}
             nodeTypes={nodeTypes}
+            edgeTypes={EDGE_TYPES}
             onNodeClick={onNodeClick}
             onPaneClick={() => setTrace(null)}
             nodesDraggable={false}
@@ -423,12 +492,7 @@ function RoutingFlowCanvas() {
           </ReactFlow>
         </div>
 
-        <RequestTicker
-          requests={ticker}
-          onDismiss={removeRequest}
-          onSelect={onRequestClick}
-          selectedId={trace?.origin}
-        />
+        <RequestTicker requests={ticker} onSelect={onRequestClick} selectedId={trace?.origin} />
       </div>
     </div>
   );
@@ -440,7 +504,7 @@ function RoutingFlowCanvas() {
  */
 function useStableLayout(graph: FlowGraph): LayoutResult {
   const cache = useRef<{ signature: string; result: LayoutResult } | null>(null);
-  const signature = graph.nodes.map((node) => node.id).join('|');
+  const signature = graph.nodes.map((node) => `${node.id}:${node.width}x${node.height}`).join('|');
   if (!cache.current || cache.current.signature !== signature) {
     cache.current = { signature, result: layoutGraph(graph) };
   }
@@ -462,43 +526,6 @@ function toFlowNodes(graph: FlowGraph, layout: LayoutResult, trace: Trace | null
     height: node.height,
     data: { ...node.data, dimmed: trace ? !trace.nodes.has(node.id) : false, selected: trace?.origin === node.id },
   }));
-}
-
-function toFlowEdges(graph: FlowGraph, trace: Trace | null): Edge[] {
-  return graph.edges.map((edge) => {
-    const traced = trace ? trace.edges.has(edge.id) : true;
-    // Quiet hops keep the endpoint's colour so a lane stays identifiable; busy
-    // and broken ones switch to the status colour, which matters more.
-    const stroke =
-      edge.tone === 'active' || edge.tone === 'error' ? EDGE_COLORS[edge.tone] : (edge.color ?? EDGE_COLORS[edge.tone]);
-    const label =
-      edge.inFlight > 0
-        ? String(edge.inFlight)
-        : edge.multiplicity && edge.multiplicity > 1
-          ? `×${edge.multiplicity}`
-          : undefined;
-
-    return {
-      id: edge.id,
-      source: edge.source,
-      target: edge.target,
-      animated: edge.tone === 'active' && traced,
-      label,
-      labelStyle: { fill: '#D8DEE9', fontSize: 10 },
-      labelBgStyle: { fill: '#2E3440' },
-      labelBgPadding: [3, 1] as [number, number],
-      style: {
-        stroke,
-        strokeWidth: edge.tone === 'active' ? Math.min(4, 1.5 + edge.inFlight * 0.5) : 1,
-        strokeDasharray: edge.tone === 'idle' ? '4 4' : undefined,
-        opacity: traced ? 1 : 0.1,
-      },
-      markerEnd:
-        edge.tone === 'active' || edge.tone === 'error'
-          ? { type: MarkerType.ArrowClosed, color: stroke, width: 14, height: 14 }
-          : undefined,
-    };
-  });
 }
 
 function miniMapColor(node: Node): string {

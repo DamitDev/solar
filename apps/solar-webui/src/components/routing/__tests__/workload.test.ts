@@ -1,17 +1,17 @@
 import { describe, expect, it } from 'vitest';
 import {
+  apiKeyLabel,
   buildCells,
-  INSTANCE_STATE_STALE_MS,
   isCurrentState,
   isActiveRequest,
   loadFraction,
+  modelUsers,
   phaseLabel,
   summarizeFlow,
-  terminalRequests,
   tickerRequests,
   type InstanceCell,
 } from '../workload';
-import { GatewayEventDTO, HostWithInstances, Instance, RoutingStateAggregates } from '@/api/types';
+import { HostWithInstances, Instance, RoutingStateAggregates } from '@/api/types';
 import { InstanceStateData, RequestState } from '@/hooks/eventStream/useEventStream';
 
 function instance(id: string, alias: string, model = 'qwen3.6:35b', status: Instance['status'] = 'running') {
@@ -197,7 +197,7 @@ describe('summarizeFlow snapshot aggregates', () => {
       errored: 1,
     });
 
-    expect(totals).toMatchObject({ pending: 3, processing: 4, errored: 1, endpoints: 2 });
+    expect(totals).toMatchObject({ pending: 3, processing: 4, endpoints: 2 });
   });
 
   it('still counts hosts and instances fleet-wide alongside aggregate totals', () => {
@@ -221,7 +221,7 @@ describe('summarizeFlow', () => {
     host('h2', 'beta', [instance('i3', 'c')], 'offline'),
   ];
 
-  it('separates pending from processing and errored', () => {
+  it('separates pending from processing', () => {
     const totals = summarizeFlow(hosts, 3, {
       by_instance: {},
       by_host: {},
@@ -232,7 +232,7 @@ describe('summarizeFlow', () => {
       errored: 1,
     });
 
-    expect(totals).toMatchObject({ pending: 1, processing: 2, errored: 1, endpoints: 3 });
+    expect(totals).toMatchObject({ pending: 1, processing: 2, endpoints: 3 });
   });
 
   it('counts hosts and instances against their totals', () => {
@@ -256,7 +256,7 @@ describe('summarizeFlow', () => {
 });
 
 describe('tickerRequests', () => {
-  it('shows active and errored requests, newest first', () => {
+  it('lists only live work, newest first', () => {
     const items = tickerRequests([
       request({ request_id: 'old', timestamp: '2026-08-13T11:00:00Z' }),
       request({ request_id: 'new', timestamp: '2026-08-13T12:00:00Z' }),
@@ -264,7 +264,8 @@ describe('tickerRequests', () => {
       request({ request_id: 'done', status: 'success', timestamp: '2026-08-13T12:30:00Z' }),
     ]);
 
-    expect(items.map((r) => r.request_id)).toEqual(['new', 'failed', 'old']);
+    // Failures belong to /gateway; finished work is not in flight.
+    expect(items.map((r) => r.request_id)).toEqual(['new', 'old']);
   });
 
   it('caps the list', () => {
@@ -276,49 +277,27 @@ describe('tickerRequests', () => {
   });
 });
 
-describe('terminalRequests', () => {
-  const errorEvent = (over: Record<string, unknown>): GatewayEventDTO =>
-    ({
-      type: 'request_error',
-      data: { request_id: 'r1', ...over },
-      timestamp: '2026-08-13T12:00:00Z',
-    }) as GatewayEventDTO;
-
-  it('maps request_error events onto terminal ticker rows', () => {
-    const rows = terminalRequests([
-      errorEvent({ error_message: 'boom', host_id: 'h1', host_name: 'alpha', instance_id: 'i1' }),
-    ]);
-
-    expect(rows).toHaveLength(1);
-    expect(rows[0]).toMatchObject({
-      request_id: 'r1',
-      status: 'error',
-      error_message: 'boom',
-      host_id: 'h1',
-      host_name: 'alpha',
-      timestamp: '2026-08-13T12:00:00Z',
-    });
+describe('apiKeyLabel', () => {
+  it('prefers the key name, then the id, then the management label', () => {
+    expect(apiKeyLabel('k1', 'team-alpha')).toBe('team-alpha');
+    expect(apiKeyLabel('1234567890', null)).toBe('12345678');
+    // Management traffic has no key at all; an empty name would read as a bug.
+    expect(apiKeyLabel(null, null)).toBe('management key');
   });
 
-  it('ignores non-terminal events', () => {
-    const rows = terminalRequests([
-      { type: 'request_reroute', data: { request_id: 'r2' }, timestamp: '2026-08-13T12:00:00Z' },
-    ]);
-
-    expect(rows).toHaveLength(0);
+  it('does not call an unreported identity management traffic', () => {
+    // Absent means the control plane never sent it (older server, mixed-version
+    // rollout). Labelling that "management key" states the opposite of the truth.
+    expect(apiKeyLabel(undefined, undefined)).toBe('unknown key');
   });
+});
 
-  it('skips entries without a request id and honors the limit', () => {
-    const rows = terminalRequests(
-      [
-        { type: 'request_error', data: {} } as GatewayEventDTO,
-        errorEvent({ request_id: 'a' }),
-        errorEvent({ request_id: 'b', timestamp: '2026-08-13T11:00:00Z' }),
-      ],
-      1,
-    );
-
-    expect(rows.map((r) => r.request_id)).toEqual(['a']);
+describe('modelUsers', () => {
+  it('reads the server aggregate for one model and tolerates its absence', () => {
+    const counts = { 'qwen-7b': [{ api_key_id: 'k1', api_key_name: 'alpha', count: 3 }] };
+    expect(modelUsers(counts, 'qwen-7b')).toEqual(counts['qwen-7b']);
+    expect(modelUsers(counts, 'unknown')).toEqual([]);
+    expect(modelUsers(undefined, 'qwen-7b')).toEqual([]);
   });
 });
 
@@ -362,12 +341,24 @@ describe('loadFraction', () => {
 });
 
 describe('isCurrentState', () => {
-  it('ages out states the fleet stopped reporting', () => {
+  it('ages out states the fleet stopped reporting, using the server window', () => {
     const now = Date.now();
     expect(isCurrentState({ busy: true, active_slots: 1, received_at: now - 1000 }, now)).toBe(true);
-    expect(
-      isCurrentState({ busy: true, active_slots: 1, received_at: now - INSTANCE_STATE_STALE_MS - 1000 }, now),
-    ).toBe(false);
+    expect(isCurrentState({ busy: true, active_slots: 1, received_at: now - 61_000 }, now)).toBe(false);
+    // The window is a parameter now: the server advertises it per snapshot.
+    expect(isCurrentState({ busy: true, active_slots: 1, received_at: now - 61_000 }, now, 120_000)).toBe(true);
+  });
+
+  it('ages from the reported timestamp, not from when the snapshot arrived', () => {
+    const now = Date.now();
+    // Arrived a second ago, but the fleet reported it two minutes ago: stale.
+    const state = {
+      busy: true,
+      active_slots: 1,
+      reported_at: new Date(now - 120_000).toISOString(),
+      received_at: now - 1_000,
+    };
+    expect(isCurrentState(state, now, 60_000)).toBe(false);
   });
 
   it('trusts states without a receipt stamp (snapshot-seeded)', () => {

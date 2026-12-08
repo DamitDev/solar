@@ -11,10 +11,10 @@
  * boxes collided as soon as one grew a line of text.
  */
 
-import { HostStatus, HostWithInstances, InstanceStatus, RoutingStateAggregates } from '@/api/types';
+import { HostStatus, HostWithInstances, InstanceStatus, ModelUserCount, RoutingStateAggregates } from '@/api/types';
 import { InstanceStateData, RequestState } from '@/hooks/eventStream/useEventStream';
 import { seriesColor } from '@/components/charts/chartTheme';
-import { InstanceCell, buildCells, collator } from './workload';
+import { InstanceCell, apiKeyLabel, buildCells, collator, modelUsers } from './workload';
 
 export const GATEWAY_NODE_ID = 'gateway';
 
@@ -22,7 +22,9 @@ export const GATEWAY_NODE_ID = 'gateway';
 export const NODE_SIZE = {
   endpoint: { width: 168, height: 48 },
   gateway: { width: 196, height: 96 },
-  model: { width: 216, height: 72 },
+  // Taller than the other boxes: the model node carries the live per-user
+  // concurrency line (name ×N) as well as its running/host tallies.
+  model: { width: 216, height: 92 },
   host: { width: 216, height: 76 },
   overflow: { width: 216, height: 56 },
 } as const;
@@ -36,19 +38,22 @@ export const MAX_HOSTS_PER_MODEL = 8;
 
 export type FlowNodeKind = keyof typeof NODE_SIZE;
 
+export interface ModelUserLabel {
+  label: string;
+  count: number;
+}
+
 export interface EndpointNodeData {
   kind: 'endpoint';
   label: string;
   color: string;
   inFlight: number;
-  errors: number;
 }
 
 export interface GatewayNodeData {
   kind: 'gateway';
   queued: number;
   processing: number;
-  errored: number;
   hostsOnline: number;
   hostsTotal: number;
 }
@@ -63,7 +68,8 @@ export interface ModelNodeData {
   instances: number;
   running: number;
   inFlight: number;
-  errors: number;
+  /** Cluster-wide per-API-key counts, biggest first (server-computed). */
+  users: ModelUserLabel[];
   expanded: boolean;
 }
 
@@ -77,7 +83,6 @@ export interface HostNodeData {
   instances: number;
   running: number;
   inFlight: number;
-  errors: number;
   state: InstanceStateData | null;
 }
 
@@ -88,7 +93,6 @@ export interface OverflowNodeData {
   running: number;
   instances: number;
   inFlight: number;
-  errors: number;
 }
 
 export type FlowNodeData = EndpointNodeData | GatewayNodeData | ModelNodeData | HostNodeData | OverflowNodeData;
@@ -101,7 +105,7 @@ export interface FlowGraphNode {
   data: FlowNodeData;
 }
 
-export type EdgeTone = 'idle' | 'ready' | 'active' | 'error';
+export type EdgeTone = 'idle' | 'ready' | 'active';
 
 export interface FlowGraphEdge {
   id: string;
@@ -109,7 +113,6 @@ export interface FlowGraphEdge {
   target: string;
   /** Unfinished requests currently on this hop. */
   inFlight: number;
-  errors: number;
   tone: EdgeTone;
   /** Endpoint colour, so a request keeps its identity along the path. */
   color?: string;
@@ -129,13 +132,13 @@ export interface FlowGraph {
 
 export interface BuildGraphOptions {
   hosts: HostWithInstances[];
-  requests: RequestState[];
   endpoints: { id: string; name: string }[];
   getInstanceState: (hostId: string, instanceId: string) => InstanceStateData | null | undefined;
   /** Server-computed in-flight/totals, authoritative for the hop loads and the
-   * gateway tallies. The request Map still drives per-hop error tone and the
-   * view-only trace/search logic. */
+   * gateway tallies. */
   aggregates: RoutingStateAggregates;
+  /** Cluster-wide per-model/per-user counts, rendered on the model nodes. */
+  concurrency?: Record<string, ModelUserCount[]>;
   search?: string;
   runningOnly?: boolean;
   /** Aliases whose host column is drawn. */
@@ -162,8 +165,7 @@ export function overflowNodeId(alias: string): string {
   return `more:${alias}`;
 }
 
-function toneOf(inFlight: number, errors: number, running: number): EdgeTone {
-  if (errors > 0) return 'error';
+function toneOf(inFlight: number, running: number): EdgeTone {
   if (inFlight > 0) return 'active';
   return running > 0 ? 'ready' : 'idle';
 }
@@ -178,10 +180,10 @@ interface HostBinding {
 
 export function buildFlowGraph({
   hosts,
-  requests,
   endpoints,
   getInstanceState,
   aggregates,
+  concurrency = {},
   search = '',
   runningOnly = false,
   expanded,
@@ -191,27 +193,26 @@ export function buildFlowGraph({
   const cells = buildCells({ hosts, getInstanceState, aggregates, search, runningOnly });
   const models = groupByAlias(cells);
   const aliasOfCell = new Map(cells.map((cell) => [cell.key, cell.alias]));
-  const traffic = tallyTraffic(aggregates, requests, aliasOfCell, new Set(models.keys()));
+  const traffic = tallyTraffic(aggregates, aliasOfCell);
 
   const nodes: FlowGraphNode[] = [];
   const edges: FlowGraphEdge[] = [];
 
   endpoints.forEach((endpoint, index) => {
-    const stats = traffic.byEndpoint.get(endpoint.id) ?? { inFlight: 0, errors: 0 };
+    const inFlight = traffic.byEndpoint.get(endpoint.id) ?? 0;
     const color = seriesColor(index);
     nodes.push({
       id: endpointNodeId(endpoint.id),
       kind: 'endpoint',
       ...NODE_SIZE.endpoint,
-      data: { kind: 'endpoint', label: endpoint.name, color, inFlight: stats.inFlight, errors: stats.errors },
+      data: { kind: 'endpoint', label: endpoint.name, color, inFlight },
     });
     edges.push({
       id: `${endpointNodeId(endpoint.id)}->${GATEWAY_NODE_ID}`,
       source: endpointNodeId(endpoint.id),
       target: GATEWAY_NODE_ID,
-      inFlight: stats.inFlight,
-      errors: stats.errors,
-      tone: toneOf(stats.inFlight, stats.errors, 1),
+      inFlight,
+      tone: toneOf(inFlight, 1),
       color,
     });
   });
@@ -224,7 +225,6 @@ export function buildFlowGraph({
       kind: 'gateway',
       queued: traffic.queued,
       processing: traffic.processing,
-      errored: traffic.errored,
       hostsOnline: hosts.filter((host) => host.status === 'online').length,
       hostsTotal: hosts.length,
     },
@@ -235,7 +235,11 @@ export function buildFlowGraph({
   for (const alias of aliases) {
     const bindings = models.get(alias)!;
     const modelCells = [...bindings.values()].flatMap((binding) => binding.cells);
-    const stats = traffic.byModel.get(alias) ?? { inFlight: 0, errors: 0 };
+    const inFlight = traffic.byModel.get(alias) ?? 0;
+    const users = modelUsers(concurrency, alias).map((user) => ({
+      label: apiKeyLabel(user.api_key_id, user.api_key_name),
+      count: user.count,
+    }));
     const isExpanded = expandAll || (expanded?.has(alias) ?? false);
     const running = modelCells.filter((cell) => cell.status === 'running').length;
     const underlying = modelCells.find((cell) => cell.model && cell.model !== alias)?.model ?? null;
@@ -252,8 +256,8 @@ export function buildFlowGraph({
         hosts: bindings.size,
         instances: modelCells.length,
         running,
-        inFlight: stats.inFlight,
-        errors: stats.errors,
+        inFlight,
+        users,
         expanded: isExpanded,
       },
     });
@@ -262,20 +266,18 @@ export function buildFlowGraph({
       id: `${GATEWAY_NODE_ID}->${modelNodeId(alias)}`,
       source: GATEWAY_NODE_ID,
       target: modelNodeId(alias),
-      inFlight: stats.inFlight,
-      errors: stats.errors,
-      tone: toneOf(stats.inFlight, stats.errors, running),
+      inFlight,
+      tone: toneOf(inFlight, running),
     });
 
     if (!isExpanded) continue;
 
     const all = [...bindings.values()];
-    const errorsOf = (binding: HostBinding) => traffic.byBinding.get(bindingKey(alias, binding.hostId))?.errors ?? 0;
-    const shown = showAllHosts?.has(alias) ? all : pickInteresting(all, errorsOf);
+    const shown = showAllHosts?.has(alias) ? all : pickInteresting(all);
     const hidden = all.filter((binding) => !shown.includes(binding));
 
     for (const binding of [...shown].sort((a, b) => collator.compare(a.hostName, b.hostName))) {
-      const bindingStats = traffic.byBinding.get(bindingKey(alias, binding.hostId)) ?? { inFlight: 0, errors: 0 };
+      const bindingInFlight = traffic.byBinding.get(bindingKey(alias, binding.hostId)) ?? 0;
       const bindingRunning = binding.cells.filter((cell) => cell.status === 'running').length;
 
       nodes.push({
@@ -291,7 +293,6 @@ export function buildFlowGraph({
           instances: binding.cells.length,
           running: bindingRunning,
           inFlight: binding.cells.reduce((sum, cell) => sum + cell.inFlight, 0),
-          errors: bindingStats.errors,
           state: busiestState(binding.cells),
         },
       });
@@ -300,9 +301,8 @@ export function buildFlowGraph({
         id: `${modelNodeId(alias)}->${hostNodeId(alias, binding.hostId)}`,
         source: modelNodeId(alias),
         target: hostNodeId(alias, binding.hostId),
-        inFlight: bindingStats.inFlight,
-        errors: bindingStats.errors,
-        tone: toneOf(bindingStats.inFlight, bindingStats.errors, bindingRunning),
+        inFlight: bindingInFlight,
+        tone: toneOf(bindingInFlight, bindingRunning),
         multiplicity: binding.cells.length,
       });
     }
@@ -310,12 +310,9 @@ export function buildFlowGraph({
     if (hidden.length === 0) continue;
 
     const hiddenCells = hidden.flatMap((binding) => binding.cells);
-    const hiddenTally = hidden.reduce(
-      (acc, binding) => {
-        const stats = traffic.byBinding.get(bindingKey(alias, binding.hostId));
-        return { inFlight: acc.inFlight + (stats?.inFlight ?? 0), errors: acc.errors + (stats?.errors ?? 0) };
-      },
-      { inFlight: 0, errors: 0 },
+    const hiddenInFlight = hidden.reduce(
+      (acc, binding) => acc + (traffic.byBinding.get(bindingKey(alias, binding.hostId)) ?? 0),
+      0,
     );
 
     nodes.push({
@@ -328,8 +325,7 @@ export function buildFlowGraph({
         hosts: hidden.length,
         instances: hiddenCells.length,
         running: hiddenCells.filter((cell) => cell.status === 'running').length,
-        inFlight: hiddenTally.inFlight,
-        errors: hiddenTally.errors,
+        inFlight: hiddenInFlight,
       },
     });
 
@@ -337,9 +333,8 @@ export function buildFlowGraph({
       id: `${modelNodeId(alias)}->${overflowNodeId(alias)}`,
       source: modelNodeId(alias),
       target: overflowNodeId(alias),
-      inFlight: hiddenTally.inFlight,
-      errors: hiddenTally.errors,
-      tone: toneOf(hiddenTally.inFlight, hiddenTally.errors, 0),
+      inFlight: hiddenInFlight,
+      tone: toneOf(hiddenInFlight, 0),
       multiplicity: hidden.length,
     });
   }
@@ -356,11 +351,10 @@ function bindingKey(alias: string, hostId: string): string {
  * rest by name. Whatever does not make the cut is still counted, just rolled
  * into one node -- twenty idle hosts say the same thing twenty times.
  */
-function pickInteresting(bindings: HostBinding[], errorsOf: (binding: HostBinding) => number): HostBinding[] {
+function pickInteresting(bindings: HostBinding[]): HostBinding[] {
   if (bindings.length <= MAX_HOSTS_PER_MODEL) return bindings;
 
   const score = (binding: HostBinding) => {
-    if (errorsOf(binding) > 0) return 0;
     if (binding.cells.some((cell) => cell.inFlight > 0)) return 1;
     if (binding.cells.some((cell) => cell.status === 'failed')) return 2;
     if (binding.cells.some((cell) => cell.state?.busy)) return 3;
@@ -404,78 +398,33 @@ function busiestState(cells: InstanceCell[]): InstanceStateData | null {
   return (withState.find((cell) => cell.state?.busy) ?? withState[0]).state;
 }
 
-interface Tally {
-  inFlight: number;
-  errors: number;
-}
-
 interface Traffic {
-  byEndpoint: Map<string, Tally>;
-  byModel: Map<string, Tally>;
-  byBinding: Map<string, Tally>;
+  byEndpoint: Map<string, number>;
+  byModel: Map<string, number>;
+  byBinding: Map<string, number>;
   queued: number;
   processing: number;
-  errored: number;
 }
 
 /**
  * Rolls the server snapshot's counts onto the hops they describe.
  *
- * Every in-flight load and the gateway tallies come straight from the
- * authoritative `aggregates`; the client request Map is no longer tallied for
- * load. It is still read for per-hop errors, because the aggregates carry only
- * a single aggregate `errored` total, not the per-hop breakdown a red edge
- * needs.
+ * Every load number on the page is server-computed: the browser owns none of it,
+ * because its request Map is only the slice this tab has seen. Model->host
+ * bindings are derived from the per-instance counts so an opened model's cells
+ * stay in step without a second source of truth.
  */
-function tallyTraffic(
-  aggregates: RoutingStateAggregates,
-  requests: Iterable<RequestState>,
-  aliasOfCell: Map<string, string>,
-  knownAliases: ReadonlySet<string>,
-): Traffic {
-  const byModel = new Map<string, Tally>();
-  const byEndpoint = new Map<string, Tally>();
-  const byBinding = new Map<string, Tally>();
+function tallyTraffic(aggregates: RoutingStateAggregates, aliasOfCell: Map<string, string>): Traffic {
+  const byEndpoint = new Map<string, number>(Object.entries(aggregates.by_endpoint ?? {}));
+  const byModel = new Map<string, number>(Object.entries(aggregates.by_model ?? {}));
+  const byBinding = new Map<string, number>();
 
-  const seed = (map: Map<string, Tally>, record: Record<string, number> | undefined) => {
-    if (!record) return;
-    for (const [key, inFlight] of Object.entries(record)) {
-      const current = map.get(key) ?? { inFlight: 0, errors: 0 };
-      current.inFlight += inFlight;
-      map.set(key, current);
-    }
-  };
-
-  seed(byEndpoint, aggregates.by_endpoint);
-  seed(byModel, aggregates.by_model);
-  // Derive the model->host binding loads from per-instance counts so an
-  // opened model's host cells stay in step with the authoritative numbers.
   for (const [cellKeyValue, inFlight] of Object.entries(aggregates.by_instance ?? {})) {
     const alias = aliasOfCell.get(cellKeyValue);
     const sep = cellKeyValue.indexOf(':');
     if (!alias || sep === -1) continue;
     const key = bindingKey(alias, cellKeyValue.slice(0, sep));
-    const current = byBinding.get(key) ?? { inFlight: 0, errors: 0 };
-    current.inFlight += inFlight;
-    byBinding.set(key, current);
-  }
-
-  const bump = (map: Map<string, Tally>, key: string) => {
-    const current = map.get(key) ?? { inFlight: 0, errors: 0 };
-    current.errors += 1;
-    map.set(key, current);
-  };
-
-  for (const request of requests) {
-    if (request.status !== 'error' || request.removing) continue;
-    // Per-hop errors always come from the request Map: the aggregates only
-    // carry an aggregate `errored` total, which is already applied above.
-    if (request.endpoint_id) bump(byEndpoint, request.endpoint_id);
-    const alias = aliasFor(request, aliasOfCell, knownAliases);
-    if (alias) {
-      bump(byModel, alias);
-      if (request.host_id) bump(byBinding, bindingKey(alias, request.host_id));
-    }
+    byBinding.set(key, (byBinding.get(key) ?? 0) + inFlight);
   }
 
   return {
@@ -484,7 +433,6 @@ function tallyTraffic(
     byBinding,
     queued: aggregates.queued,
     processing: aggregates.processing,
-    errored: aggregates.errored,
   };
 }
 
