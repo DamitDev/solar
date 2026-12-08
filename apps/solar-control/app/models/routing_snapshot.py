@@ -154,9 +154,13 @@ class RoutingSnapshot(BaseModel):
     instance_states: list[InstanceStateEntry] = Field(default_factory=list)
     active_requests: list[ActiveRequestEntry] = Field(default_factory=list)
     aggregates: RequestAggregates = Field(default_factory=RequestAggregates)
-    endpoints: list[dict[str, Any]] = Field(
-        default_factory=list,
-        description="ApiEndpoint records (same shape as the endpoints_update event)",
+    endpoints: list[dict[str, Any]] | None = Field(
+        default=None,
+        description=(
+            "ApiEndpoint records (same shape as the endpoints_update event); "
+            "null means the endpoint table could not be read, so a client keeps "
+            "the list it already has instead of clearing the column"
+        ),
     )
     pending_hosts: list[dict[str, Any]] = Field(
         default_factory=list,
