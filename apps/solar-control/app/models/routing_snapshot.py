@@ -21,7 +21,10 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-SCHEMA_VERSION = 1
+# 2: ``aggregates.by_endpoint`` is keyed by endpoint record id instead of the API
+# path. The name did not change but its key space did, which is a rename for any
+# consumer reading it; bumping is how that consumer finds out.
+SCHEMA_VERSION = 2
 
 
 class RoutingHost(BaseModel):
@@ -64,13 +67,37 @@ class ActiveRequestEntry(BaseModel):
     model: str | None = None
     resolved_model: str | None = None
     endpoint: str | None = None
+    endpoint_id: str | None = Field(
+        default=None,
+        description="Endpoint record the request arrived on (the graph's node id)",
+    )
     host_id: str | None = None
     host_name: str | None = None
     instance_id: str | None = None
     attempt: int | None = None
     timestamp: str | None = None
+    api_key_id: str | None = Field(
+        default=None,
+        description="API key that started the request; null for management traffic",
+    )
+    api_key_name: str | None = Field(
+        default=None,
+        description="Display name of the API key; null for management traffic",
+    )
     # Derived server-side: 'queued' when not yet routed, else 'processing'.
     status: str = "queued"
+
+
+class ModelUserCount(BaseModel):
+    """Concurrent in-flight requests for one API key on one model.
+
+    ``api_key_id``/``api_key_name`` are null for management-key traffic, which
+    the WebUI labels explicitly rather than showing an empty name.
+    """
+
+    api_key_id: str | None = None
+    api_key_name: str | None = None
+    count: int = 0
 
 
 class RequestAggregates(BaseModel):
@@ -85,10 +112,22 @@ class RequestAggregates(BaseModel):
     )
     by_host: dict[str, int] = Field(default_factory=dict)
     by_model: dict[str, int] = Field(default_factory=dict)
-    by_endpoint: dict[str, int] = Field(default_factory=dict)
+    by_endpoint: dict[str, int] = Field(
+        default_factory=dict,
+        description="endpoint record id -> in-flight count (not the API path)",
+    )
+    by_model_user: dict[str, list[ModelUserCount]] = Field(
+        default_factory=dict,
+        description=(
+            "model (resolved_model || model) -> per-API-key in-flight counts, "
+            "ordered by count desc then name"
+        ),
+    )
 
     queued: int = 0
     processing: int = 0
+    # Kept in the payload for compatibility; /routing no longer reads it (the
+    # /gateway Errors & Reroutes panel is the single error surface).
     errored: int = 0
 
 
@@ -102,6 +141,14 @@ class RoutingSnapshot(BaseModel):
     schema_version: int = SCHEMA_VERSION
     generated_at: str = Field(
         ..., description="ISO 8601 timestamp when the snapshot was composed"
+    )
+    instance_state_stale_after_s: float = Field(
+        default=60.0,
+        description=(
+            "How long an instance state stays current after its reported timestamp. "
+            "The same number ages local deltas between snapshots, so the server owns "
+            "the one freshness rule."
+        ),
     )
     hosts: list[RoutingHost] = Field(default_factory=list)
     instance_states: list[InstanceStateEntry] = Field(default_factory=list)
