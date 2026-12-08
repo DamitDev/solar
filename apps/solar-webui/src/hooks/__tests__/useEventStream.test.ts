@@ -115,6 +115,31 @@ describe('useEventStream snapshot consumer', () => {
     expect(result.current.requests.get('fresh')?.host_id).toBe('h2');
   });
 
+  it('labels a live request with the API key that started it', () => {
+    const { result } = renderHook(() => useEventStream());
+    act(() => {
+      triggerConnect();
+    });
+    act(() => {
+      emit('routing_snapshot', snapshotPayload());
+    });
+    act(() => {
+      emit('request_start', {
+        request_id: 'named',
+        model: 'm',
+        timestamp: new Date().toISOString(),
+        api_key_id: 'k1',
+        api_key_name: 'team-alpha',
+      });
+    });
+
+    // The start payload carries the identity; dropping it here would make the
+    // ticker call every named key "management key" until the next snapshot.
+    expect(result.current.requests.get('named')).toEqual(
+      expect.objectContaining({ api_key_id: 'k1', api_key_name: 'team-alpha' }),
+    );
+  });
+
   it('does not wipe applied snapshot state when connect fires again', () => {
     const { result } = renderHook(() => useEventStream());
     act(() => {
