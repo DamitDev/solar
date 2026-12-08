@@ -8,12 +8,14 @@ Features:
 - Receives initial status on connect
 """
 
+import asyncio
 import logging
 from typing import Any
 
 from app.config import settings
 from app.database.hosts import host_db
 from app.models.socketio import InstancesUpdatePayload
+from app.redis_state import redis_client
 from app.services.host_status import build_host_status_payload
 from app.services.routing_snapshot_builder import build_routing_snapshot
 from app.socketio_app.host_handlers import (
@@ -26,6 +28,11 @@ from app.socketio_app.host_handlers import (
 from .server import sio
 
 logger = logging.getLogger(__name__)
+
+# One replica per interval re-broadcasts the snapshot; the Redis-backed Socket.IO
+# manager fans it out, so every replica emitting would duplicate the work.
+_SNAPSHOT_LOCK_KEY = "solar:routing_snapshot:lock"
+_snapshot_task: asyncio.Task | None = None
 
 
 def _extract_key_from_environ(environ: dict[str, Any]) -> str | None:
@@ -40,6 +47,93 @@ def _extract_key_from_environ(environ: dict[str, Any]) -> str | None:
         if header == "authorization" and val.startswith("Bearer "):
             return val[7:]
     return None
+
+
+async def _emit_snapshot(*, to: str | None = None) -> dict[str, Any]:
+    """Build and emit one authoritative routing snapshot.
+
+    ``to`` sends it to a single client (connect, watchdog reply); without it the
+    snapshot is broadcast to every WebUI client (periodic reconciliation).
+    """
+    snapshot = await build_routing_snapshot()
+    payload = snapshot.model_dump()
+    if to is None:
+        await sio.emit("routing_snapshot", payload, namespace="/webui")
+    else:
+        await sio.emit("routing_snapshot", payload, to=to, namespace="/webui")
+    return payload
+
+
+async def _snapshot_tick() -> None:
+    """One reconciliation attempt: the elected replica pushes the snapshot.
+
+    A connected client lives in room ``None`` — ``BaseManager.pre_connect`` puts
+    it there and in its own sid room, and nothing enters a namespace-named room
+    — so that is the room to count for "is anyone watching". Counting the wrong
+    room makes this a no-op that no test would notice.
+    """
+    if not any(True for _ in sio.manager.get_participants("/webui", None)):
+        # Nothing is watching: skip the whole build (hosts, per-host instance
+        # reads, registry scan, endpoints, pending hosts).
+        return
+    interval = settings.routing_snapshot_interval_s
+    # One emitter per interval. The lock deliberately expires with the interval:
+    # releasing it after the emit would let a second replica acquire it in the
+    # same tick, and overlapping sends only duplicate an idempotent payload.
+    acquired = await redis_client().set(
+        _SNAPSHOT_LOCK_KEY, "1", nx=True, px=int(interval * 1000)
+    )
+    if not acquired:
+        return
+    await _emit_snapshot()
+
+
+async def _snapshot_broadcast_loop() -> None:
+    """Push the authoritative snapshot on an interval, one replica at a time.
+
+    A connected client applies deltas on top of its snapshot, so a lost delta
+    otherwise survives until reconnect. This is the bounded reconciliation: an
+    entry absent from the server snapshot disappears from every client within
+    one interval.
+    """
+    interval = settings.routing_snapshot_interval_s
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            await _snapshot_tick()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Periodic routing snapshot failed: %s", exc)
+
+
+async def start_snapshot_broadcaster() -> None:
+    """Start the periodic snapshot push (no-op when the interval is disabled)."""
+    global _snapshot_task
+    if settings.routing_snapshot_interval_s <= 0:
+        logger.info("Periodic routing snapshot disabled")
+        return
+    if _snapshot_task is not None and not _snapshot_task.done():
+        return
+    _snapshot_task = asyncio.create_task(
+        _snapshot_broadcast_loop(), name="routing_snapshot_broadcast"
+    )
+    logger.info(
+        "Routing snapshot broadcaster started (interval=%.1fs)",
+        settings.routing_snapshot_interval_s,
+    )
+
+
+async def stop_snapshot_broadcaster() -> None:
+    global _snapshot_task
+    if _snapshot_task is None:
+        return
+    _snapshot_task.cancel()
+    try:
+        await _snapshot_task
+    except asyncio.CancelledError:
+        pass
+    _snapshot_task = None
 
 
 @sio.on("connect", namespace="/webui")
@@ -67,13 +161,7 @@ async def webui_connect(
     # so a late-joining or reconnecting client resets to fleet state and then
     # applies deltas on top. Connection-filtered emit keeps other clients
     # unaffected.
-    snapshot = await build_routing_snapshot()
-    await sio.emit(
-        "routing_snapshot",
-        snapshot.model_dump(),
-        to=sid,
-        namespace="/webui",
-    )
+    await _emit_snapshot(to=sid)
 
     for hid in await get_connected_host_ids():
         instances = await get_host_instances(hid)
@@ -91,6 +179,20 @@ async def webui_connect(
 @sio.on("disconnect", namespace="/webui")
 async def webui_disconnect(sid: str):
     logger.info("WebUI client disconnected [sid=%s]", sid)
+
+
+@sio.on("request_snapshot", namespace="/webui")
+async def webui_request_snapshot(sid: str):
+    """Re-send the authoritative snapshot to one client on demand.
+
+    The client's watchdog asks for this when the connect-time snapshot never
+    lands (or a delta gate outlives its window), so a lost snapshot cannot leave
+    the page stuck on a stale base.
+    """
+    try:
+        await _emit_snapshot(to=sid)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Failed to answer request_snapshot for %s: %s", sid, exc)
 
 
 @sio.on("set_filter", namespace="/webui")
@@ -148,6 +250,16 @@ async def broadcast_to_webui(event: str, data: dict[str, Any]) -> None:
 async def broadcast_gateway_request(summary_data: dict[str, Any]) -> None:
     """Broadcast a completed gateway request summary to WebUI clients."""
     await sio.emit("gateway_request", summary_data, namespace="/webui")
+
+
+async def broadcast_routing_concurrency(payload: dict[str, Any]) -> None:
+    """Broadcast per-model/per-user in-flight counts.
+
+    ``payload`` is absolute state (``{generated_at, by_model_user}``), not a
+    delta, so clients can apply it idempotently and a duplicate emission from
+    another replica is harmless.
+    """
+    await sio.emit("routing_concurrency", payload, namespace="/webui")
 
 
 async def _emit_to_matching_clients(
