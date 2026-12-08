@@ -154,6 +154,13 @@ class OpenAIGateway:
         self._bg_tasks: list[asyncio.Task[None]] = []
         self._pending_tasks: set[asyncio.Task] = set()
         self._stop_event: asyncio.Event | None = None
+        # request_id -> heartbeat task. Keeps a long generation in the live
+        # registry past the point where a fixed TTL would have dropped it; a
+        # crashed replica simply stops beating and its entries go stale.
+        self._request_heartbeats: dict[str, asyncio.Task] = {}
+        # Coalesced routing_concurrency broadcast, so a burst of starts costs
+        # one registry scan instead of one per request.
+        self._concurrency_task: asyncio.Task | None = None
         # instance_key -> split-less miss count; the effective skip window is
         # _NEGATIVE_BACKOFF_BASE_S doubled per miss, capped at
         # _NEGATIVE_CACHE_TTL_S. See _fill_usage_gaps.
@@ -521,6 +528,12 @@ class OpenAIGateway:
         if self._stop_event is None:
             return
         self._stop_event.set()
+        for task in list(self._request_heartbeats.values()):
+            task.cancel()
+        self._request_heartbeats.clear()
+        if self._concurrency_task is not None:
+            self._concurrency_task.cancel()
+            self._concurrency_task = None
         for t in self._bg_tasks:
             t.cancel()
         for t in self._bg_tasks:
@@ -1588,9 +1601,25 @@ class OpenAIGateway:
         request_id = data.get("request_id")
         if request_id:
             try:
-                await self._update_active_registry(event_type, data)
+                await self._update_active_registry(
+                    event_type,
+                    data,
+                    endpoint_id=endpoint_id,
+                    api_key_id=api_key_id,
+                    api_key_name=api_key_name,
+                )
             except Exception as e:  # noqa: BLE001
                 logger.warning("Failed to update active request registry: %s", e)
+
+        if event_type == WSMessageType.REQUEST_START:
+            # Identity on the start payload lets a connected client label the
+            # request immediately instead of waiting for the next snapshot.
+            # Management traffic (no API key) stays unlabelled and renders as
+            # "management key" client-side.
+            if api_key_id is not None:
+                data["api_key_id"] = api_key_id
+            if api_key_name is not None:
+                data["api_key_name"] = api_key_name
 
         try:
             summary = await gateway_logger.log_event(
@@ -1612,20 +1641,37 @@ class OpenAIGateway:
             logger.warning("Failed to broadcast routing event to WebUI: %s", e)
 
     async def _update_active_registry(
-        self, event_type: str, data: dict[str, Any]
+        self,
+        event_type: str,
+        data: dict[str, Any],
+        *,
+        endpoint_id: str | None = None,
+        api_key_id: str | None = None,
+        api_key_name: str | None = None,
     ) -> None:
-        """Apply an incoming routing event to the per-request active registry."""
+        """Apply an incoming routing event to the per-request active registry.
+
+        This is also where request liveness is maintained: a start arms the
+        heartbeat that keeps a long generation visible, and a terminal event
+        disarms it before deleting the entry.
+        """
         request_id = data.get("request_id")
         if not request_id:
             return
+        ttl = self._request_ttl_s()
         if event_type == WSMessageType.REQUEST_START:
             await routing_store.create_request(
                 request_id,
                 model=data.get("model", ""),
                 endpoint=data.get("endpoint", ""),
+                endpoint_id=endpoint_id,
                 client_ip=data.get("client_ip", ""),
                 timestamp=data.get("timestamp", ""),
+                api_key_id=api_key_id,
+                api_key_name=api_key_name,
+                ttl=ttl,
             )
+            self._start_request_heartbeat(request_id)
         elif event_type in (
             WSMessageType.REQUEST_ROUTED,
             WSMessageType.REQUEST_REROUTE,
@@ -1637,12 +1683,199 @@ class OpenAIGateway:
                 instance_id=data.get("instance_id"),
                 resolved_model=data.get("resolved_model"),
                 attempt=data.get("attempt"),
+                endpoint_id=endpoint_id,
+                ttl=ttl,
             )
         elif event_type in (
             WSMessageType.REQUEST_SUCCESS,
             WSMessageType.REQUEST_ERROR,
         ):
+            self._stop_request_heartbeat(request_id)
             await routing_store.delete_request(request_id)
+
+        # Any registry change moves the per-model/per-user counts; the emit is
+        # coalesced so a burst costs one scan.
+        self._schedule_concurrency_emit()
+
+    # ── Request liveness & concurrency ────────────────────────
+
+    def _request_ttl_s(self) -> int:
+        """Registry TTL: three heartbeats of slack, never below 30 s."""
+        return max(30, int(settings.active_request_heartbeat_s * 3))
+
+    def _start_request_heartbeat(self, request_id: str) -> None:
+        existing = self._request_heartbeats.get(request_id)
+        if existing is not None and not existing.done():
+            return
+        task = self._spawn_task(
+            self._request_heartbeat_loop(request_id),
+            name=f"req-heartbeat:{request_id}",
+        )
+        self._request_heartbeats[request_id] = task
+
+        def _forget(done: asyncio.Task, rid: str = request_id) -> None:
+            if self._request_heartbeats.get(rid) is done:
+                self._request_heartbeats.pop(rid, None)
+
+        task.add_done_callback(_forget)
+
+    def _stop_request_heartbeat(self, request_id: str) -> None:
+        task = self._request_heartbeats.pop(request_id, None)
+        if task is not None and not task.done():
+            task.cancel()
+
+    async def _request_heartbeat_loop(self, request_id: str) -> None:
+        """Keep one live request's registry entry fresh until it ends.
+
+        ``touch_request`` only writes to a key that still exists, so a terminal
+        event handled on another replica ends this loop instead of resurrecting
+        a ghost. A transient Redis error skips a beat rather than dropping the
+        request from the live view.
+        """
+        interval = max(0.1, settings.active_request_heartbeat_s)
+        ttl = self._request_ttl_s()
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                alive = await routing_store.touch_request(request_id, ttl=ttl)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Heartbeat failed for request %s: %s", request_id, exc)
+                continue
+            if not alive:
+                return
+
+    def _schedule_abandoned_request(
+        self,
+        request_id: str,
+        model: str,
+        endpoint_id: str | None,
+        *,
+        reason: str | None,
+        instance: RegistryEntry | None = None,
+        client_ip: str | None = None,
+        api_key_id: str | None = None,
+        api_key_name: str | None = None,
+    ) -> None:
+        """Terminal handling for a request that ended without a terminal event.
+
+        Runs in its own task on purpose: when the client disconnects, the request
+        coroutine sits inside an anyio cancel scope, so every inline ``await`` in
+        its cleanup path re-raises ``CancelledError`` and nothing gets written.
+        The registry entry then survives, and the heartbeat keeps refreshing it
+        forever because touching an existing key always succeeds.
+
+        The cleanup is idempotent: it re-reads the entry and does nothing when a
+        real terminal event already removed it, so a path that emits and then
+        re-raises cannot produce a duplicate error event.
+        """
+        self._spawn_task(
+            self._finish_abandoned_request(
+                request_id,
+                model,
+                endpoint_id,
+                reason=reason,
+                instance=instance,
+                client_ip=client_ip,
+                api_key_id=api_key_id,
+                api_key_name=api_key_name,
+            ),
+            name=f"abandoned:{request_id}",
+        )
+
+    async def _finish_abandoned_request(
+        self,
+        request_id: str,
+        model: str,
+        endpoint_id: str | None,
+        *,
+        reason: str | None,
+        instance: RegistryEntry | None = None,
+        client_ip: str | None = None,
+        api_key_id: str | None = None,
+        api_key_name: str | None = None,
+    ) -> None:
+        self._stop_request_heartbeat(request_id)
+        try:
+            entry = await routing_store.get_request(request_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Abandoned-request lookup failed for %s: %s", request_id, exc
+            )
+            entry = None
+        if entry is None:
+            # A terminal event got there first; nothing to clean up and no
+            # second error to report.
+            return
+        try:
+            await routing_store.delete_request(request_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Abandoned-request delete failed for %s: %s", request_id, exc
+            )
+        if reason is None:
+            return
+        started = entry.get("timestamp")
+        try:
+            started_at = datetime.fromisoformat(started) if started else None
+        except (TypeError, ValueError):
+            started_at = None
+        duration = (
+            (datetime.now(timezone.utc) - started_at).total_seconds()
+            if started_at is not None
+            else 0.0
+        )
+        logger.info("Request %s ended without a terminal event: %s", request_id, reason)
+        try:
+            await self._emit_error(
+                request_id,
+                model,
+                reason,
+                duration,
+                endpoint_id,
+                instance=instance,
+                client_ip=client_ip,
+                api_key_id=api_key_id,
+                api_key_name=api_key_name,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Failed to report abandoned request %s: %s", request_id, exc)
+
+    def _schedule_concurrency_emit(self) -> None:
+        current = self._concurrency_task
+        if current is not None and not current.done():
+            return
+        self._concurrency_task = self._spawn_task(
+            self._emit_concurrency_soon(), name="routing_concurrency"
+        )
+
+    async def _emit_concurrency_soon(self) -> None:
+        """Emit the per-model/per-user counts after the debounce window.
+
+        The payload is absolute state recomputed from the registry, so a
+        duplicate emission from two replicas is idempotent on the client.
+        """
+        from app.services.routing_snapshot_builder import (
+            build_model_user_counts,
+            live_entries,
+        )
+        from app.socketio_app.webui_handlers import broadcast_routing_concurrency
+
+        delay = max(0.0, settings.routing_concurrency_debounce_ms) / 1000.0
+        await asyncio.sleep(delay)
+        try:
+            entries, _stale = live_entries(await routing_store.list_requests())
+            counts = build_model_user_counts(entries)
+            await broadcast_routing_concurrency(
+                {
+                    "generated_at": self._ts(),
+                    "by_model_user": {
+                        model: [entry.model_dump() for entry in model_counts]
+                        for model, model_counts in counts.items()
+                    },
+                }
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to broadcast routing concurrency: %s", exc)
 
     def _ts(self) -> str:
         return datetime.now(timezone.utc).isoformat()
@@ -1850,6 +2083,15 @@ class OpenAIGateway:
 
         await self._ensure_session()
         if not self.session:
+            self._schedule_abandoned_request(
+                request_id,
+                model,
+                endpoint_id,
+                reason="Failed to create aiohttp session",
+                client_ip=client_ip,
+                api_key_id=api_key_id,
+                api_key_name=api_key_name,
+            )
             raise RuntimeError("Failed to create aiohttp session")
 
         attempted: set[str] = set()
@@ -1860,9 +2102,21 @@ class OpenAIGateway:
         retried_once = [False]
         filter_endpoint = required_endpoint or endpoint
 
-        virtual_target, virtual_reasons, virtual_contract = await self._resolve_virtual(
-            model, model_patterns
-        )
+        try:
+            virtual_target, virtual_reasons, virtual_contract = (
+                await self._resolve_virtual(model, model_patterns)
+            )
+        except BaseException as exc:
+            self._schedule_abandoned_request(
+                request_id,
+                model,
+                endpoint_id,
+                reason=f"{type(exc).__name__}: {exc}",
+                client_ip=client_ip,
+                api_key_id=api_key_id,
+                api_key_name=api_key_name,
+            )
+            raise
         if virtual_target is None and virtual_reasons:
             await self._emit_error(
                 request_id,
@@ -1916,23 +2170,37 @@ class OpenAIGateway:
                 virtual_target = target_alias
 
             for attempt in range(max(1, int(settings.route_max_attempts))):
-                instance = await self._find_instance_or_retry(
-                    model,
-                    filter_endpoint,
-                    attempted,
-                    retried_once,
-                    model_patterns,
-                    contract_filter=virtual_contract,
-                )
-                if not instance:
-                    break
+                try:
+                    instance = await self._find_instance_or_retry(
+                        model,
+                        filter_endpoint,
+                        attempted,
+                        retried_once,
+                        model_patterns,
+                        contract_filter=virtual_contract,
+                    )
+                    if not instance:
+                        break
 
-                instance_key = f"{instance.host_id}-{instance.instance_id}"
-                attempted.add(instance_key)
-                weight = self._parse_model_size(instance.model_alias)
+                    instance_key = f"{instance.host_id}-{instance.instance_id}"
+                    attempted.add(instance_key)
+                    weight = self._parse_model_size(instance.model_alias)
 
-                host = await host_db.get_host(instance.host_id)
-                host_name = host.name if host else "unknown"
+                    host = await host_db.get_host(instance.host_id)
+                    host_name = host.name if host else "unknown"
+                except BaseException as exc:
+                    # Placement failed before the per-attempt handler that would
+                    # emit a terminal event, so clean the registry entry up here.
+                    self._schedule_abandoned_request(
+                        request_id,
+                        model,
+                        endpoint_id,
+                        reason=f"{type(exc).__name__}: {exc}",
+                        client_ip=client_ip,
+                        api_key_id=api_key_id,
+                        api_key_name=api_key_name,
+                    )
+                    raise
 
                 async with self._routing_context(instance, weight):
                     # Declared outside the try so the cleanup never sees an
@@ -2222,6 +2490,15 @@ class OpenAIGateway:
 
         await self._ensure_session()
         if not self.session:
+            self._schedule_abandoned_request(
+                request_id,
+                model,
+                endpoint_id,
+                reason="Failed to create aiohttp session",
+                client_ip=client_ip,
+                api_key_id=api_key_id,
+                api_key_name=api_key_name,
+            )
             raise RuntimeError("Failed to create aiohttp session")
 
         filter_endpoint = required_endpoint or endpoint
@@ -2229,10 +2506,33 @@ class OpenAIGateway:
         last_error: Exception | None = None
         retried_once = [False]
 
-        virtual_target, virtual_reasons, virtual_contract = await self._resolve_virtual(
-            model, model_patterns
-        )
+        try:
+            virtual_target, virtual_reasons, virtual_contract = (
+                await self._resolve_virtual(model, model_patterns)
+            )
+        except BaseException as exc:
+            self._schedule_abandoned_request(
+                request_id,
+                model,
+                endpoint_id,
+                reason=f"{type(exc).__name__}: {exc}",
+                client_ip=client_ip,
+                api_key_id=api_key_id,
+                api_key_name=api_key_name,
+            )
+            raise
         if virtual_target is None and virtual_reasons:
+            # Nothing can serve the virtual model, so no attempt is ever made
+            # and the loop below never reaches its own error path.
+            self._schedule_abandoned_request(
+                request_id,
+                model,
+                endpoint_id,
+                reason=f"Virtual model '{original_model}' has no available target",
+                client_ip=client_ip,
+                api_key_id=api_key_id,
+                api_key_name=api_key_name,
+            )
             raise VirtualModelUnavailableError(model, virtual_reasons)
         if virtual_target:
             # Same scope-boundary rule as route_request: targets bypass the
@@ -2241,23 +2541,37 @@ class OpenAIGateway:
             model = virtual_target
 
         for attempt in range(max(1, int(settings.route_max_attempts))):
-            instance = await self._find_instance_or_retry(
-                model,
-                filter_endpoint,
-                attempted,
-                retried_once,
-                model_patterns,
-                contract_filter=virtual_contract,
-            )
-            if not instance:
-                break
+            try:
+                instance = await self._find_instance_or_retry(
+                    model,
+                    filter_endpoint,
+                    attempted,
+                    retried_once,
+                    model_patterns,
+                    contract_filter=virtual_contract,
+                )
+                if not instance:
+                    break
 
-            instance_key = f"{instance.host_id}-{instance.instance_id}"
-            attempted.add(instance_key)
-            weight = self._parse_model_size(instance.model_alias)
+                instance_key = f"{instance.host_id}-{instance.instance_id}"
+                attempted.add(instance_key)
+                weight = self._parse_model_size(instance.model_alias)
 
-            host = await host_db.get_host(instance.host_id)
-            host_name = host.name if host else "unknown"
+                host = await host_db.get_host(instance.host_id)
+                host_name = host.name if host else "unknown"
+            except BaseException as exc:
+                # Placement itself failed (registry/host lookup), before the
+                # per-attempt handler that would emit a terminal event.
+                self._schedule_abandoned_request(
+                    request_id,
+                    model,
+                    endpoint_id,
+                    reason=f"{type(exc).__name__}: {exc}",
+                    client_ip=client_ip,
+                    api_key_id=api_key_id,
+                    api_key_name=api_key_name,
+                )
+                raise
 
             async with self._routing_context(instance, weight):
                 try:
@@ -2413,22 +2727,25 @@ class OpenAIGateway:
                     await self._emit_reroute(
                         request_id, model, instance, attempt + 1, endpoint_id
                     )
-                except GeneratorExit:
-                    if not completed:
-                        try:
-                            await self._emit_error(
-                                request_id,
-                                model,
-                                "Client disconnected",
-                                time.time() - start_time,
-                                endpoint_id,
-                                instance=instance,
-                                client_ip=client_ip,
-                                api_key_id=api_key_id,
-                                api_key_name=api_key_name,
-                            )
-                        except Exception:  # noqa: BLE001, S110
-                            pass
+                except (GeneratorExit, asyncio.CancelledError) as exc:
+                    # A client that goes away mid-stream surfaces as GeneratorExit
+                    # on ASGI 2.4+ and as a cancelled task on 2.3. Neither path
+                    # can emit the terminal event inline: the cancellation scope
+                    # re-raises on every await, so the cleanup is spawned.
+                    self._schedule_abandoned_request(
+                        request_id,
+                        model,
+                        endpoint_id,
+                        # The stream itself finished but the success event never
+                        # landed: drop the entry without inventing an error.
+                        reason=None if completed else "Client disconnected",
+                        instance=instance,
+                        client_ip=client_ip,
+                        api_key_id=api_key_id,
+                        api_key_name=api_key_name,
+                    )
+                    if isinstance(exc, asyncio.CancelledError):
+                        raise
                     return
                 except Exception as e:
                     duration = time.time() - start_time
