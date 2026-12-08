@@ -11,7 +11,9 @@ queued/processing/errored totals) previously lived client-side in
 runs here so the Routing page reconciles correctly after a reconnect.
 """
 
+import asyncio
 import logging
+from collections import Counter
 from datetime import datetime, timezone
 from typing import Any
 
@@ -22,6 +24,7 @@ from app.models.host import Host
 from app.models.routing_snapshot import (
     ActiveRequestEntry,
     InstanceStateEntry,
+    ModelUserCount,
     RequestAggregates,
     RoutingHost,
     RoutingSnapshot,
@@ -129,6 +132,101 @@ def _status_for(entry: dict[str, Any]) -> str:
     return _QUEUED_HINT_STATUS
 
 
+def _is_live(entry: dict[str, Any], now: datetime, stale_after_s: float) -> bool:
+    """Whether a registry entry's heartbeat is recent enough to publish.
+
+    The per-request heartbeat is the liveness signal: a replica that dies stops
+    beating, so its entries fall out of the live view within one stale window
+    instead of waiting for the Redis TTL. An entry without ``last_seen_at``
+    predates the heartbeat (mixed-version rollout, or seeded fixtures); the TTL
+    is then the only bound, so it counts as live.
+
+    ``deadline`` is the ceiling that does not depend on anyone remembering to
+    stop: an entry whose terminal event was lost keeps its heartbeat fresh, and
+    without this it would be published forever. Entries written before the field
+    existed have no deadline and keep the old behaviour.
+    """
+    raw_deadline = entry.get("deadline")
+    if raw_deadline:
+        try:
+            deadline = datetime.fromisoformat(raw_deadline)
+        except (ValueError, TypeError):
+            deadline = None
+        if deadline is not None:
+            if deadline.tzinfo is None:
+                deadline = deadline.replace(tzinfo=timezone.utc)
+            if now > deadline:
+                return False
+    raw = entry.get("last_seen_at")
+    if not raw:
+        return True
+    try:
+        seen = datetime.fromisoformat(raw)
+    except (ValueError, TypeError):
+        return True
+    if seen.tzinfo is None:
+        seen = seen.replace(tzinfo=timezone.utc)
+    return (now - seen).total_seconds() <= stale_after_s
+
+
+def live_entries(
+    entries: list[dict[str, Any]], *, now: datetime | None = None
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Split registry entries into the live ones and ids that went stale.
+
+    Shared by the snapshot builder and the live concurrency event so both apply
+    exactly the same liveness rule.
+    """
+    moment = now or datetime.now(timezone.utc)
+    stale_after = settings.active_request_stale_after_s
+    live: list[dict[str, Any]] = []
+    stale: list[str] = []
+    for entry in entries:
+        if _is_live(entry, moment, stale_after):
+            live.append(entry)
+        elif entry.get("request_id"):
+            stale.append(entry["request_id"])
+    return live, stale
+
+
+def build_model_user_counts(
+    entries: list[dict[str, Any]],
+) -> dict[str, list[ModelUserCount]]:
+    """Per-model, per-API-key in-flight counts, biggest first.
+
+    Keyed by ``resolved_model || model`` so a request routed through a virtual
+    model lands under the model actually served, exactly like ``by_model``.
+    Management traffic (no api_key_id) is a real bucket with a null identity;
+    the WebUI labels it rather than the server inventing a display name.
+    """
+    tallies: dict[str, Counter[tuple[str | None, str | None]]] = {}
+    for entry in entries:
+        model = entry.get("resolved_model") or entry.get("model")
+        if not model:
+            continue
+        identity = (entry.get("api_key_id"), entry.get("api_key_name"))
+        tallies.setdefault(model, Counter())[identity] += 1
+
+    result: dict[str, list[ModelUserCount]] = {}
+    for model, counts in tallies.items():
+        # Count desc, then named keys before the anonymous management bucket,
+        # then name/id so equal counts keep a stable order.
+        ordered = sorted(
+            counts.items(),
+            key=lambda item: (
+                -item[1],
+                item[0][1] is None,
+                item[0][1] or "",
+                item[0][0] or "",
+            ),
+        )
+        result[model] = [
+            ModelUserCount(api_key_id=api_key_id, api_key_name=name, count=count)
+            for (api_key_id, name), count in ordered
+        ]
+    return result
+
+
 async def _build_active_requests_and_aggregates() -> (
     tuple[list[ActiveRequestEntry], RequestAggregates]
 ):
@@ -136,9 +234,19 @@ async def _build_active_requests_and_aggregates() -> (
 
     Aggregate keys mirror the WebUI's expectations:
     ``by_instance`` uses ``host:instance`` cell keys, ``by_host``/``by_model``/
-    ``by_endpoint`` use their respective identifiers.
+    ``by_endpoint`` use their respective identifiers (endpoint *record id*, not
+    the API path, because that is what the graph's endpoint nodes are keyed by).
     """
     entries = await routing_store.list_requests()
+
+    live, stale_ids = live_entries(entries)
+    if stale_ids:
+        # Self-heal: the heartbeat already stopped, so drop the entry now rather
+        # than leaving every client to keep filtering it until the TTL.
+        await asyncio.gather(
+            *(routing_store.delete_request(request_id) for request_id in stale_ids),
+            return_exceptions=True,
+        )
 
     by_instance: dict[str, int] = {}
     by_host: dict[str, int] = {}
@@ -148,7 +256,7 @@ async def _build_active_requests_and_aggregates() -> (
     processing = 0
 
     requests: list[ActiveRequestEntry] = []
-    for e in entries:
+    for e in live:
         status = _status_for(e)
         if status == _ACTIVE_HINT_STATUS:
             processing += 1
@@ -167,9 +275,9 @@ async def _build_active_requests_and_aggregates() -> (
         if model:
             by_model[model] = by_model.get(model, 0) + 1
 
-        endpoint = e.get("endpoint")
-        if endpoint:
-            by_endpoint[endpoint] = by_endpoint.get(endpoint, 0) + 1
+        endpoint_id = e.get("endpoint_id")
+        if endpoint_id:
+            by_endpoint[endpoint_id] = by_endpoint.get(endpoint_id, 0) + 1
 
         requests.append(
             ActiveRequestEntry(
@@ -177,11 +285,14 @@ async def _build_active_requests_and_aggregates() -> (
                 model=e.get("model"),
                 resolved_model=e.get("resolved_model"),
                 endpoint=e.get("endpoint"),
+                endpoint_id=endpoint_id,
                 host_id=host_id,
                 host_name=e.get("host_name"),
                 instance_id=instance_id,
                 attempt=e.get("attempt"),
                 timestamp=e.get("timestamp"),
+                api_key_id=e.get("api_key_id"),
+                api_key_name=e.get("api_key_name"),
                 status=status,
             )
         )
@@ -191,6 +302,7 @@ async def _build_active_requests_and_aggregates() -> (
         by_host=by_host,
         by_model=by_model,
         by_endpoint=by_endpoint,
+        by_model_user=build_model_user_counts(live),
         queued=queued,
         processing=processing,
         errored=0,
@@ -225,6 +337,7 @@ async def build_routing_snapshot() -> RoutingSnapshot:
 
     return RoutingSnapshot(
         generated_at=datetime.now(timezone.utc).isoformat(),
+        instance_state_stale_after_s=settings.instance_state_stale_after_s,
         hosts=hosts,
         instance_states=instance_states,
         active_requests=active_requests,

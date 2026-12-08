@@ -50,6 +50,13 @@ async def lifespan(app: FastAPI):
 
     logger.info("Starting Solar Control v%s ...", __version__)
 
+    # Fail fast on liveness settings that cannot work together: the failure mode
+    # is silent (live requests reaped between beats, or a ceiling that never
+    # applies) and only shows up as requests vanishing from the routing view.
+    liveness_error = settings.liveness_invariant_error()
+    if liveness_error:
+        raise RuntimeError(liveness_error)
+
     engine = await init_db(
         settings.database_url,
         pool_size=settings.db_pool_size,
@@ -85,6 +92,12 @@ async def lifespan(app: FastAPI):
 
     await state_history_retention.start()
     logger.info("State history retention started")
+
+    # Periodic authoritative routing snapshot: one replica per interval
+    # re-broadcasts it so connected WebUI clients reconcile instead of drifting.
+    from app.socketio_app.webui_handlers import start_snapshot_broadcaster
+
+    await start_snapshot_broadcaster()
 
     logger.info("Solar Control started successfully")
 
@@ -125,6 +138,13 @@ async def lifespan(app: FastAPI):
         await state_sampler.stop()
     except Exception as e:  # noqa: BLE001
         logger.error("Error stopping state sampler: %s", e)
+
+    try:
+        from app.socketio_app.webui_handlers import stop_snapshot_broadcaster
+
+        await stop_snapshot_broadcaster()
+    except Exception as e:  # noqa: BLE001
+        logger.error("Error stopping routing snapshot broadcaster: %s", e)
 
     try:
         await state_history_retention.stop()

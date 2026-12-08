@@ -82,6 +82,7 @@ beállítás nélkül a viselkedés változatlan maradjon.
 | `PULL_PROGRESS_TERMINAL_GRACE_S` | `300.0` | Meddig marad olvasható egy befejezett letöltés a `GET /api/pulls` válaszában. |
 | `ACTIVE_REQUEST_HEARTBEAT_S` | `20.0` | Milyen sűrűn frissíti a kiszolgáló replica egy futó kérés registry-bejegyzésének `last_seen_at` mezőjét és TTL-jét. A heartbeat az, ami miatt egy hosszú generáció nem tűnik el a live nézetből. |
 | `ACTIVE_REQUEST_STALE_AFTER_S` | `60.0` | Ennyi heartbeat nélküli idő után a snapshot már nem szolgálja ki a bejegyzést (és törli is). Egy összeomlott replica szellemei így egy ablak alatt eltűnnek, nem a Redis TTL végéig maradnak. |
+| `ACTIVE_REQUEST_MAX_AGE_S` | `2100.0` | Abszolút felső korlát egy registry-bejegyzés életkorára, a heartbeat-től függetlenül. Ha a terminális esemény soha nem érkezik meg, a heartbeat örökre frissítené a bejegyzést; ez a plafon törli. Nagyobbnak kell lennie a stale ablaknál (indításkor ellenőrizzük), és fednie kell a leghosszabb route timeoutot (audio: 1860 s). |
 | `ROUTING_SNAPSHOT_INTERVAL_S` | `15.0` | Milyen sűrűn küldi újra egy (Redis-lockkal megválasztott) replica a teljes routing snapshotot a `/webui` klienseknek. `0` esetén csak csatlakozáskor megy snapshot. |
 | `ROUTING_CONCURRENCY_DEBOUNCE_MS` | `750.0` | A modellenkénti, API-kulcsonkénti élő concurrency esemény (`routing_concurrency`) összevonási ablaka. Egy burst indítás így egy registry-scanbe kerül, nem kérésenként egybe. |
 

@@ -13,7 +13,7 @@ from collections import defaultdict
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, BinaryIO
 
 import aiohttp
@@ -1669,6 +1669,10 @@ class OpenAIGateway:
                 timestamp=data.get("timestamp", ""),
                 api_key_id=api_key_id,
                 api_key_name=api_key_name,
+                deadline=(
+                    datetime.now(timezone.utc)
+                    + timedelta(seconds=settings.active_request_max_age_s)
+                ).isoformat(),
                 ttl=ttl,
             )
             self._start_request_heartbeat(request_id)
@@ -1731,11 +1735,31 @@ class OpenAIGateway:
         event handled on another replica ends this loop instead of resurrecting
         a ghost. A transient Redis error skips a beat rather than dropping the
         request from the live view.
+
+        The loop also stops at the entry's absolute ceiling. That is the case the
+        heartbeat cannot detect by itself: if the terminal event was never
+        emitted, every touch succeeds and the entry — plus this task — would live
+        for as long as the replica does.
         """
         interval = max(0.1, settings.active_request_heartbeat_s)
         ttl = self._request_ttl_s()
+        deadline = time.monotonic() + max(0.05, settings.active_request_max_age_s)
         while True:
             await asyncio.sleep(interval)
+            if time.monotonic() >= deadline:
+                logger.warning(
+                    "Request %s outlived the maximum registry age (%.0fs) without "
+                    "a terminal event; dropping the entry",
+                    request_id,
+                    settings.active_request_max_age_s,
+                )
+                try:
+                    await routing_store.delete_request(request_id)
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug(
+                        "Failed to drop expired request %s: %s", request_id, exc
+                    )
+                return
             try:
                 alive = await routing_store.touch_request(request_id, ttl=ttl)
             except Exception as exc:  # noqa: BLE001

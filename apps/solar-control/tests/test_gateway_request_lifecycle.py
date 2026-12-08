@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from app.config import settings
+from app.config import Settings, settings
 from app.gateway import OpenAIGateway, VirtualModelUnavailableError
 from app.models import WSMessageType
 
@@ -273,3 +273,47 @@ async def test_cancelled_stream_cleans_up_the_entry():
 
     schedule.assert_called_once()
     assert schedule.call_args.kwargs["reason"] == "Client disconnected"
+
+
+@pytest.mark.anyio
+async def test_heartbeat_drops_the_entry_at_its_ceiling(monkeypatch):
+    """When the terminal event never arrives, every touch succeeds — the ceiling
+    is what stops the entry (and this task) from living on."""
+    monkeypatch.setattr(settings, "active_request_heartbeat_s", 0.01)
+    monkeypatch.setattr(settings, "active_request_max_age_s", 0.05)
+    gateway = OpenAIGateway()
+    touch = AsyncMock(return_value=True)
+    delete = AsyncMock()
+    with (
+        patch("app.gateway.routing_store.touch_request", touch),
+        patch("app.gateway.routing_store.delete_request", delete),
+    ):
+        await asyncio.wait_for(gateway._request_heartbeat_loop("r1"), timeout=2)
+
+    delete.assert_awaited_once_with("r1")
+    assert touch.await_count == 0
+
+
+def test_liveness_invariant_rejects_a_stale_window_below_two_beats():
+    too_tight = Settings(
+        active_request_heartbeat_s=40.0,
+        active_request_stale_after_s=60.0,
+        active_request_max_age_s=2100.0,
+    )
+    assert "2 x ACTIVE_REQUEST_HEARTBEAT_S" in (
+        too_tight.liveness_invariant_error() or ""
+    )
+
+    ceiling_too_low = Settings(
+        active_request_heartbeat_s=20.0,
+        active_request_stale_after_s=60.0,
+        active_request_max_age_s=30.0,
+    )
+    assert "MAX_AGE_S" in (ceiling_too_low.liveness_invariant_error() or "")
+
+    healthy = Settings(
+        active_request_heartbeat_s=20.0,
+        active_request_stale_after_s=60.0,
+        active_request_max_age_s=2100.0,
+    )
+    assert healthy.liveness_invariant_error() is None
