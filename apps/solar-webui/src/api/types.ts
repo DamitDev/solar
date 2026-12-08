@@ -589,8 +589,11 @@ export interface InstanceStateData {
   decode_ms_per_token?: number | null;
   checkpoint_index?: number | null;
   checkpoint_total?: number | null;
-  /** Client-side receipt stamp (Date.now()); states the fleet stopped
-   *  reporting are not current and must not render as such. */
+  /** The state's own report time, as the server measured it. Ageing is done
+   *  from this when present, so the client and the snapshot agree on the cut. */
+  reported_at?: string;
+  /** Client-side receipt stamp (Date.now()); the fallback when the payload has
+   *  no timestamp. States the fleet stopped reporting are not current. */
   received_at?: number;
 }
 
@@ -780,13 +783,25 @@ export interface RoutingStateActiveRequest {
   model?: string | null;
   resolved_model?: string | null;
   endpoint?: string | null;
+  /** Endpoint record the request arrived on (the graph's endpoint node id). */
+  endpoint_id?: string | null;
   host_id?: string | null;
   host_name?: string | null;
   instance_id?: string | null;
   attempt?: number | null;
   timestamp?: string | null;
+  /** API key that started the request; null/absent for management traffic. */
+  api_key_id?: string | null;
+  api_key_name?: string | null;
   /** 'queued' when not yet routed, else 'processing'. */
   status: 'queued' | 'processing';
+}
+
+/** Concurrent in-flight requests for one API key on one model. */
+export interface ModelUserCount {
+  api_key_id: string | null;
+  api_key_name: string | null;
+  count: number;
 }
 
 /** One host:instance runtime state entry in the routing snapshot. */
@@ -802,11 +817,22 @@ export interface RoutingStateAggregates {
   by_instance: Record<string, number>;
   by_host: Record<string, number>;
   by_model: Record<string, number>;
+  /** endpoint record id -> in-flight count */
   by_endpoint: Record<string, number>;
+  /** model -> per-API-key in-flight counts, biggest first. Additive field. */
+  by_model_user?: Record<string, ModelUserCount[]>;
   queued: number;
   processing: number;
+  /** @deprecated /routing no longer reads this; /gateway owns the error surface. */
   errored: number;
 }
+
+/**
+ * How long an instance state stays current after its reported timestamp.
+ * Fallback used until the first snapshot advertises the server's value, so a
+ * client never invents its own freshness rule.
+ */
+export const DEFAULT_INSTANCE_STATE_STALE_MS = 60_000;
 
 /**
  * The authoritative fleet routing snapshot mirrored by GET /api/routing/state.
@@ -816,6 +842,8 @@ export interface RoutingStateAggregates {
 export interface RoutingState {
   schema_version: number;
   generated_at: string;
+  /** Server-owned freshness window for instance states (seconds). */
+  instance_state_stale_after_s?: number;
   hosts?: Array<Record<string, unknown>>;
   instance_states: RoutingStateInstance[];
   active_requests: RoutingStateActiveRequest[];

@@ -1,0 +1,179 @@
+import { describe, expect, it } from 'vitest';
+import { applyRoutingSnapshot, handleRoutingConcurrency } from '@/hooks/eventStream/eventHandlers/instanceState';
+import type { DispatchContext } from '@/hooks/eventStream/eventHandlers/types';
+import type { RoutingState } from '@/api/types';
+import type { InstanceStateData, RequestState } from '@/hooks/eventStream/useEventStream';
+
+/** A minimal stand-in for the hook's dispatch context. */
+function makeCtx() {
+  const state = {
+    requests: new Map<string, RequestState>(),
+    instanceStates: new Map<string, InstanceStateData>(),
+    endpoints: [],
+    aggregates: null as RoutingState['aggregates'] | null,
+    concurrency: {} as Record<string, { api_key_id: string | null; api_key_name: string | null; count: number }[]>,
+    instanceStateStaleMs: 60_000,
+    awaitingSnapshot: true,
+  };
+  const ctx = {
+    setRequests: (updater: (prev: Map<string, RequestState>) => Map<string, RequestState>) => {
+      state.requests = updater(state.requests);
+    },
+    setInstanceStates: (updater: (prev: Map<string, InstanceStateData>) => Map<string, InstanceStateData>) => {
+      state.instanceStates = updater(state.instanceStates);
+    },
+    setEndpoints: (updater: (prev: never[]) => never[]) => {
+      state.endpoints = updater(state.endpoints);
+    },
+    setAggregates: (aggregates: RoutingState['aggregates'] | null) => {
+      state.aggregates = aggregates;
+    },
+    setConcurrency: (counts: typeof state.concurrency) => {
+      state.concurrency = counts;
+    },
+    setInstanceStateStaleMs: (ms: number) => {
+      state.instanceStateStaleMs = ms;
+    },
+    awaitingSnapshotRef: {
+      get current() {
+        return state.awaitingSnapshot;
+      },
+      set current(value: boolean) {
+        state.awaitingSnapshot = value;
+      },
+    },
+    handlersRef: { current: {} },
+    snapshotListenersRef: { current: new Set() },
+  } as unknown as DispatchContext;
+  return { ctx, state };
+}
+
+const aggregates = {
+  by_instance: {},
+  by_host: {},
+  by_model: { 'qwen-7b': 1 },
+  by_endpoint: { ep1: 1 },
+  by_model_user: { 'qwen-7b': [{ api_key_id: 'k1', api_key_name: 'team-alpha', count: 1 }] },
+  queued: 0,
+  processing: 1,
+  errored: 0,
+};
+
+function snapshot(overrides: Partial<RoutingState> = {}): RoutingState {
+  return {
+    schema_version: 1,
+    generated_at: '2026-12-07T10:00:00Z',
+    instance_state_stale_after_s: 30,
+    instance_states: [],
+    active_requests: [
+      {
+        request_id: 'r1',
+        model: 'qwen-7b',
+        endpoint: '/v1/chat/completions',
+        endpoint_id: 'ep1',
+        api_key_id: 'k1',
+        api_key_name: 'team-alpha',
+        status: 'processing',
+      },
+    ],
+    aggregates,
+    endpoints: [],
+    ...overrides,
+  };
+}
+
+describe('applyRoutingSnapshot', () => {
+  it('replaces the request map, dropping ghosts the server no longer reports', () => {
+    const { ctx, state } = makeCtx();
+    state.requests = new Map([
+      ['ghost', { request_id: 'ghost', status: 'processing', timestamp: 't' }],
+      ['r1', { request_id: 'r1', status: 'processing', timestamp: 't' }],
+    ]);
+
+    applyRoutingSnapshot(snapshot(), ctx);
+
+    expect([...state.requests.keys()]).toEqual(['r1']);
+  });
+
+  it('carries the API key identity and the endpoint id onto each request', () => {
+    const { ctx, state } = makeCtx();
+
+    applyRoutingSnapshot(snapshot(), ctx);
+
+    expect(state.requests.get('r1')).toMatchObject({
+      api_key_id: 'k1',
+      api_key_name: 'team-alpha',
+      endpoint_id: 'ep1',
+      status: 'processing',
+    });
+  });
+
+  it('seeds the concurrency counts and the server-owned freshness window', () => {
+    const { ctx, state } = makeCtx();
+
+    applyRoutingSnapshot(snapshot(), ctx);
+
+    expect(state.concurrency).toEqual(aggregates.by_model_user);
+    expect(state.instanceStateStaleMs).toBe(30_000);
+  });
+
+  it('disarms the delta gate, so a late snapshot still unsticks the page', () => {
+    const { ctx, state } = makeCtx();
+    expect(state.awaitingSnapshot).toBe(true);
+
+    applyRoutingSnapshot(snapshot(), ctx);
+
+    expect(state.awaitingSnapshot).toBe(false);
+  });
+
+  it('keeps the current freshness window when the payload omits it', () => {
+    const { ctx, state } = makeCtx();
+    state.instanceStateStaleMs = 45_000;
+
+    applyRoutingSnapshot(snapshot({ instance_state_stale_after_s: undefined }), ctx);
+
+    expect(state.instanceStateStaleMs).toBe(45_000);
+  });
+});
+
+describe('applyRoutingSnapshot ordering and partial payloads', () => {
+  it('does not resurrect a request the client already saw finish', () => {
+    const { ctx, state } = makeCtx();
+    state.requests = new Map([['r1', { request_id: 'r1', status: 'success', timestamp: 't' }]]);
+
+    // The snapshot was built before r1's success event landed.
+    applyRoutingSnapshot(snapshot(), ctx);
+
+    expect(state.requests.has('r1')).toBe(false);
+  });
+
+  it('keeps the endpoint column when the server could not read it', () => {
+    const { ctx, state } = makeCtx();
+    state.endpoints = [{ id: 'ep1', name: 'prod' }] as never[];
+
+    applyRoutingSnapshot(snapshot({ endpoints: null as never }), ctx);
+
+    expect(state.endpoints).toHaveLength(1);
+  });
+});
+
+describe('handleRoutingConcurrency', () => {
+  it('applies the absolute counts the server sent', () => {
+    const { ctx, state } = makeCtx();
+    const counts = { 'qwen-7b': [{ api_key_id: 'k1', api_key_name: 'team-alpha', count: 3 }] };
+
+    handleRoutingConcurrency({ type: 'routing_concurrency', data: { by_model_user: counts } }, ctx);
+
+    expect(state.concurrency).toEqual(counts);
+  });
+
+  it('ignores a malformed payload instead of wiping the counts', () => {
+    const { ctx, state } = makeCtx();
+    const counts = { 'qwen-7b': [{ api_key_id: 'k1', api_key_name: 'team-alpha', count: 3 }] };
+    state.concurrency = counts;
+
+    handleRoutingConcurrency({ type: 'routing_concurrency', data: {} }, ctx);
+
+    expect(state.concurrency).toEqual(counts);
+  });
+});

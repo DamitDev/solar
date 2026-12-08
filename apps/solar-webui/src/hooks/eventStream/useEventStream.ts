@@ -177,9 +177,10 @@ export interface RequestState {
   timestamp: string;
   stream?: boolean;
   client_ip?: string;
-  /** API key that started the request (absent for management traffic). */
-  api_key_id?: string;
-  api_key_name?: string;
+  /** API key that started the request: null means management traffic, absent
+   *  means the control plane did not report an identity at all. */
+  api_key_id?: string | null;
+  api_key_name?: string | null;
   removing?: boolean;
 }
 
@@ -314,8 +315,10 @@ export function useEventStream(handlers: EventHandlers = {}) {
 
   /**
    * Subscribe to fresh authoritative snapshots. `handleRoutingSnapshot` runs
-   * these after applying the snapshot, so consumers (e.g. the Routing page's
-   * ticker backfill) react to the same state the view just reset to. Returns an
+   * these after applying a snapshot, so any consumer that needs the same base
+   * the view just reset to can react without re-parsing the event. Nothing in
+   * the Routing page uses it today (the ticker reads the request Map); it is
+   * kept because it is part of the context's public surface. Returns an
    * unsubscribe that drops the listener.
    */
   const registerRoutingSnapshotHandler = useCallback((listener: (snapshot: RoutingState) => void) => {
