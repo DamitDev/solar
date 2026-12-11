@@ -7,13 +7,14 @@ import asyncio
 import json
 import logging
 import re
+import sys
 import time
 import uuid
 from collections import defaultdict
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, BinaryIO
 
 import aiohttp
@@ -36,6 +37,19 @@ logger = logging.getLogger(__name__)
 # terminal path is covered — including str(e) and Failed to connect ... —
 # while the raised error keeps the full upstream text.
 _MAX_UPSTREAM_ERROR_CHARS = 200
+
+
+def _abandon_reason(exc: BaseException | None) -> str:
+    """Message for a request that left without a terminal event.
+
+    A cancellation is the client going away, not a server fault, so it gets the
+    same wording the streaming path uses; anything else names itself.
+    """
+    if isinstance(exc, (asyncio.CancelledError, GeneratorExit)):
+        return "Client disconnected"
+    if exc is None:
+        return "Request ended without a terminal event"
+    return f"{type(exc).__name__}: {exc}"
 
 
 class VirtualModelUnavailableError(ValueError):
@@ -154,6 +168,13 @@ class OpenAIGateway:
         self._bg_tasks: list[asyncio.Task[None]] = []
         self._pending_tasks: set[asyncio.Task] = set()
         self._stop_event: asyncio.Event | None = None
+        # request_id -> heartbeat task. Keeps a long generation in the live
+        # registry past the point where a fixed TTL would have dropped it; a
+        # crashed replica simply stops beating and its entries go stale.
+        self._request_heartbeats: dict[str, asyncio.Task] = {}
+        # Coalesced routing_concurrency broadcast, so a burst of starts costs
+        # one registry scan instead of one per request.
+        self._concurrency_task: asyncio.Task | None = None
         # instance_key -> split-less miss count; the effective skip window is
         # _NEGATIVE_BACKOFF_BASE_S doubled per miss, capped at
         # _NEGATIVE_CACHE_TTL_S. See _fill_usage_gaps.
@@ -521,6 +542,12 @@ class OpenAIGateway:
         if self._stop_event is None:
             return
         self._stop_event.set()
+        for task in list(self._request_heartbeats.values()):
+            task.cancel()
+        self._request_heartbeats.clear()
+        if self._concurrency_task is not None:
+            self._concurrency_task.cancel()
+            self._concurrency_task = None
         for t in self._bg_tasks:
             t.cancel()
         for t in self._bg_tasks:
@@ -1588,9 +1615,25 @@ class OpenAIGateway:
         request_id = data.get("request_id")
         if request_id:
             try:
-                await self._update_active_registry(event_type, data)
+                await self._update_active_registry(
+                    event_type,
+                    data,
+                    endpoint_id=endpoint_id,
+                    api_key_id=api_key_id,
+                    api_key_name=api_key_name,
+                )
             except Exception as e:  # noqa: BLE001
                 logger.warning("Failed to update active request registry: %s", e)
+
+        if event_type == WSMessageType.REQUEST_START:
+            # Identity on the start payload lets a connected client label the
+            # request immediately instead of waiting for the next snapshot.
+            # Written unconditionally, null included: the client distinguishes
+            # "management traffic" (null) from "this control plane did not
+            # report an identity" (field absent), and those must not render the
+            # same.
+            data["api_key_id"] = api_key_id
+            data["api_key_name"] = api_key_name
 
         try:
             summary = await gateway_logger.log_event(
@@ -1612,20 +1655,41 @@ class OpenAIGateway:
             logger.warning("Failed to broadcast routing event to WebUI: %s", e)
 
     async def _update_active_registry(
-        self, event_type: str, data: dict[str, Any]
+        self,
+        event_type: str,
+        data: dict[str, Any],
+        *,
+        endpoint_id: str | None = None,
+        api_key_id: str | None = None,
+        api_key_name: str | None = None,
     ) -> None:
-        """Apply an incoming routing event to the per-request active registry."""
+        """Apply an incoming routing event to the per-request active registry.
+
+        This is also where request liveness is maintained: a start arms the
+        heartbeat that keeps a long generation visible, and a terminal event
+        disarms it before deleting the entry.
+        """
         request_id = data.get("request_id")
         if not request_id:
             return
+        ttl = self._request_ttl_s()
         if event_type == WSMessageType.REQUEST_START:
             await routing_store.create_request(
                 request_id,
                 model=data.get("model", ""),
                 endpoint=data.get("endpoint", ""),
+                endpoint_id=endpoint_id,
                 client_ip=data.get("client_ip", ""),
                 timestamp=data.get("timestamp", ""),
+                api_key_id=api_key_id,
+                api_key_name=api_key_name,
+                deadline=(
+                    datetime.now(timezone.utc)
+                    + timedelta(seconds=settings.active_request_max_age_s)
+                ).isoformat(),
+                ttl=ttl,
             )
+            self._start_request_heartbeat(request_id)
         elif event_type in (
             WSMessageType.REQUEST_ROUTED,
             WSMessageType.REQUEST_REROUTE,
@@ -1637,12 +1701,219 @@ class OpenAIGateway:
                 instance_id=data.get("instance_id"),
                 resolved_model=data.get("resolved_model"),
                 attempt=data.get("attempt"),
+                endpoint_id=endpoint_id,
+                ttl=ttl,
             )
         elif event_type in (
             WSMessageType.REQUEST_SUCCESS,
             WSMessageType.REQUEST_ERROR,
         ):
+            self._stop_request_heartbeat(request_id)
             await routing_store.delete_request(request_id)
+
+        # Any registry change moves the per-model/per-user counts; the emit is
+        # coalesced so a burst costs one scan.
+        self._schedule_concurrency_emit()
+
+    # ── Request liveness & concurrency ────────────────────────
+
+    def _request_ttl_s(self) -> int:
+        """Registry TTL: three heartbeats of slack, never below 30 s."""
+        return max(30, int(settings.active_request_heartbeat_s * 3))
+
+    def _start_request_heartbeat(self, request_id: str) -> None:
+        existing = self._request_heartbeats.get(request_id)
+        if existing is not None and not existing.done():
+            return
+        task = self._spawn_task(
+            self._request_heartbeat_loop(request_id),
+            name=f"req-heartbeat:{request_id}",
+        )
+        self._request_heartbeats[request_id] = task
+
+        def _forget(done: asyncio.Task, rid: str = request_id) -> None:
+            if self._request_heartbeats.get(rid) is done:
+                self._request_heartbeats.pop(rid, None)
+
+        task.add_done_callback(_forget)
+
+    def _stop_request_heartbeat(self, request_id: str) -> None:
+        task = self._request_heartbeats.pop(request_id, None)
+        if task is not None and not task.done():
+            task.cancel()
+
+    async def _request_heartbeat_loop(self, request_id: str) -> None:
+        """Keep one live request's registry entry fresh until it ends.
+
+        ``touch_request`` only writes to a key that still exists, so a terminal
+        event handled on another replica ends this loop instead of resurrecting
+        a ghost. A transient Redis error skips a beat rather than dropping the
+        request from the live view.
+
+        The loop also stops at the entry's absolute ceiling. That is the case the
+        heartbeat cannot detect by itself: if the terminal event was never
+        emitted, every touch succeeds and the entry — plus this task — would live
+        for as long as the replica does.
+        """
+        interval = max(0.1, settings.active_request_heartbeat_s)
+        ttl = self._request_ttl_s()
+        deadline = time.monotonic() + max(0.05, settings.active_request_max_age_s)
+        while True:
+            await asyncio.sleep(interval)
+            if time.monotonic() >= deadline:
+                logger.warning(
+                    "Request %s outlived the maximum registry age (%.0fs) without "
+                    "a terminal event; dropping the entry",
+                    request_id,
+                    settings.active_request_max_age_s,
+                )
+                try:
+                    await routing_store.delete_request(request_id)
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug(
+                        "Failed to drop expired request %s: %s", request_id, exc
+                    )
+                return
+            try:
+                alive = await routing_store.touch_request(request_id, ttl=ttl)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Heartbeat failed for request %s: %s", request_id, exc)
+                continue
+            if not alive:
+                return
+
+    def _schedule_abandoned_request(
+        self,
+        request_id: str,
+        model: str,
+        endpoint_id: str | None,
+        *,
+        reason: str | None,
+        instance: RegistryEntry | None = None,
+        client_ip: str | None = None,
+        api_key_id: str | None = None,
+        api_key_name: str | None = None,
+    ) -> None:
+        """Terminal handling for a request that ended without a terminal event.
+
+        Runs in its own task on purpose: when the client disconnects, the request
+        coroutine sits inside an anyio cancel scope, so every inline ``await`` in
+        its cleanup path re-raises ``CancelledError`` and nothing gets written.
+        The registry entry then survives, and the heartbeat keeps refreshing it
+        forever because touching an existing key always succeeds.
+
+        The cleanup is idempotent: it re-reads the entry and does nothing when a
+        real terminal event already removed it, so a path that emits and then
+        re-raises cannot produce a duplicate error event.
+        """
+        self._spawn_task(
+            self._finish_abandoned_request(
+                request_id,
+                model,
+                endpoint_id,
+                reason=reason,
+                instance=instance,
+                client_ip=client_ip,
+                api_key_id=api_key_id,
+                api_key_name=api_key_name,
+            ),
+            name=f"abandoned:{request_id}",
+        )
+
+    async def _finish_abandoned_request(
+        self,
+        request_id: str,
+        model: str,
+        endpoint_id: str | None,
+        *,
+        reason: str | None,
+        instance: RegistryEntry | None = None,
+        client_ip: str | None = None,
+        api_key_id: str | None = None,
+        api_key_name: str | None = None,
+    ) -> None:
+        self._stop_request_heartbeat(request_id)
+        try:
+            entry = await routing_store.get_request(request_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Abandoned-request lookup failed for %s: %s", request_id, exc
+            )
+            entry = None
+        if entry is None:
+            # A terminal event got there first; nothing to clean up and no
+            # second error to report.
+            return
+        try:
+            await routing_store.delete_request(request_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Abandoned-request delete failed for %s: %s", request_id, exc
+            )
+        if reason is None:
+            return
+        started = entry.get("timestamp")
+        try:
+            started_at = datetime.fromisoformat(started) if started else None
+        except (TypeError, ValueError):
+            started_at = None
+        duration = (
+            (datetime.now(timezone.utc) - started_at).total_seconds()
+            if started_at is not None
+            else 0.0
+        )
+        logger.info("Request %s ended without a terminal event: %s", request_id, reason)
+        try:
+            await self._emit_error(
+                request_id,
+                model,
+                reason,
+                duration,
+                endpoint_id,
+                instance=instance,
+                client_ip=client_ip,
+                api_key_id=api_key_id,
+                api_key_name=api_key_name,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Failed to report abandoned request %s: %s", request_id, exc)
+
+    def _schedule_concurrency_emit(self) -> None:
+        current = self._concurrency_task
+        if current is not None and not current.done():
+            return
+        self._concurrency_task = self._spawn_task(
+            self._emit_concurrency_soon(), name="routing_concurrency"
+        )
+
+    async def _emit_concurrency_soon(self) -> None:
+        """Emit the per-model/per-user counts after the debounce window.
+
+        The payload is absolute state recomputed from the registry, so a
+        duplicate emission from two replicas is idempotent on the client.
+        """
+        from app.services.routing_snapshot_builder import (
+            build_model_user_counts,
+            live_entries,
+        )
+        from app.socketio_app.webui_handlers import broadcast_routing_concurrency
+
+        delay = max(0.0, settings.routing_concurrency_debounce_ms) / 1000.0
+        await asyncio.sleep(delay)
+        try:
+            entries = live_entries(await routing_store.list_requests())
+            counts = build_model_user_counts(entries)
+            await broadcast_routing_concurrency(
+                {
+                    "generated_at": self._ts(),
+                    "by_model_user": {
+                        model: [entry.model_dump() for entry in model_counts]
+                        for model, model_counts in counts.items()
+                    },
+                }
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to broadcast routing concurrency: %s", exc)
 
     def _ts(self) -> str:
         return datetime.now(timezone.utc).isoformat()
@@ -1848,343 +2119,401 @@ class OpenAIGateway:
             api_key_name=api_key_name,
         )
 
-        await self._ensure_session()
-        if not self.session:
-            raise RuntimeError("Failed to create aiohttp session")
+        try:
+            await self._ensure_session()
+            if not self.session:
+                self._schedule_abandoned_request(
+                    request_id,
+                    model,
+                    endpoint_id,
+                    reason="Failed to create aiohttp session",
+                    client_ip=client_ip,
+                    api_key_id=api_key_id,
+                    api_key_name=api_key_name,
+                )
+                raise RuntimeError("Failed to create aiohttp session")
 
-        attempted: set[str] = set()
-        last_error: Exception | None = None
-        # The last retryable upstream answer, kept apart from a later
-        # connection error so a 504 still reaches the client with its body.
-        last_upstream_error: UpstreamServiceError | None = None
-        retried_once = [False]
-        filter_endpoint = required_endpoint or endpoint
+            attempted: set[str] = set()
+            last_error: Exception | None = None
+            # The last retryable upstream answer, kept apart from a later
+            # connection error so a 504 still reaches the client with its body.
+            last_upstream_error: UpstreamServiceError | None = None
+            retried_once = [False]
+            filter_endpoint = required_endpoint or endpoint
 
-        virtual_target, virtual_reasons, virtual_contract = await self._resolve_virtual(
-            model, model_patterns
-        )
-        if virtual_target is None and virtual_reasons:
+            try:
+                virtual_target, virtual_reasons, virtual_contract = (
+                    await self._resolve_virtual(model, model_patterns)
+                )
+            except BaseException as exc:
+                self._schedule_abandoned_request(
+                    request_id,
+                    model,
+                    endpoint_id,
+                    reason=f"{type(exc).__name__}: {exc}",
+                    client_ip=client_ip,
+                    api_key_id=api_key_id,
+                    api_key_name=api_key_name,
+                )
+                raise
+            if virtual_target is None and virtual_reasons:
+                await self._emit_error(
+                    request_id,
+                    model,
+                    f"Virtual model '{model}' has no available target",
+                    time.time() - start_time,
+                    endpoint_id,
+                    client_ip=client_ip,
+                    api_key_id=api_key_id,
+                    api_key_name=api_key_name,
+                )
+                raise VirtualModelUnavailableError(model, virtual_reasons)
+
+            # Virtual failover: the chosen target may still lose its instances to
+            # a registry refresh mid-flight, and the attempt loop below only
+            # retries *within* one alias. Walk the virtual's target list instead,
+            # mirroring _resolve_virtual's ordering and contract semantics. A
+            # non-virtual model is a single-element list — same loop, no special
+            # casing.
+            virtual_targets: list[str] = []
+            if virtual_target:
+                virtuals = await self._get_virtuals()
+                vm = next((v for v in virtuals if v.name == original_model), None)
+                virtual_targets = vm.targets if vm else []
+                # The virtual name is the scope boundary (checked in
+                # _resolve_virtual): the target lookup must bypass the endpoint's
+                # patterns, or a scoped endpoint holding only the virtual name
+                # could never reach the target it resolves to.
+                model_patterns = None
+                model = virtual_target
+
+            # Build the target itinerary: for a virtual, ALL targets in declared
+            # order (the pre-resolved target was merely the first candidate — if
+            # its instances vanish before selection, the next target must get its
+            # chance); for a normal model, just the model itself.
+            if virtual_targets:
+                itinerary = virtual_targets
+            else:
+                itinerary = [model]
+
+            for target_alias in itinerary:
+                if target_alias != model:
+                    # Advance to the next target: reset attempt bookkeeping so
+                    # this target gets a fresh shot. A retryable answer from the
+                    # target just abandoned must not outlive it — the next target's
+                    # connection failure would otherwise relay that stale 504.
+                    attempted.clear()
+                    retried_once[0] = False
+                    last_upstream_error = None
+                    model = target_alias
+                    virtual_target = target_alias
+
+                for attempt in range(max(1, int(settings.route_max_attempts))):
+                    try:
+                        instance = await self._find_instance_or_retry(
+                            model,
+                            filter_endpoint,
+                            attempted,
+                            retried_once,
+                            model_patterns,
+                            contract_filter=virtual_contract,
+                        )
+                        if not instance:
+                            break
+
+                        instance_key = f"{instance.host_id}-{instance.instance_id}"
+                        attempted.add(instance_key)
+                        weight = self._parse_model_size(instance.model_alias)
+
+                        host = await host_db.get_host(instance.host_id)
+                        host_name = host.name if host else "unknown"
+                    except BaseException as exc:
+                        # Placement failed before the per-attempt handler that would
+                        # emit a terminal event, so clean the registry entry up here.
+                        self._schedule_abandoned_request(
+                            request_id,
+                            model,
+                            endpoint_id,
+                            reason=f"{type(exc).__name__}: {exc}",
+                            client_ip=client_ip,
+                            api_key_id=api_key_id,
+                            api_key_name=api_key_name,
+                        )
+                        raise
+
+                    async with self._routing_context(instance, weight):
+                        # Declared outside the try so the cleanup never sees an
+                        # unbound name when an earlier step raises.
+                        handle: BinaryIO | None = None
+                        timeout = self._make_route_timeout(timeout_s)
+                        try:
+                            await self._broadcast_routing_event(
+                                {
+                                    "type": WSMessageType.REQUEST_ROUTED,
+                                    "data": {
+                                        "request_id": request_id,
+                                        "model": model,
+                                        "resolved_model": instance.model_alias,
+                                        "host_id": instance.host_id,
+                                        "host_name": host_name,
+                                        "instance_id": instance.instance_id,
+                                        "instance_url": instance.url,
+                                        "client_ip": client_ip,
+                                        "timestamp": self._ts(),
+                                        "attempt": attempt + 1,
+                                    },
+                                },
+                                endpoint_id=endpoint_id,
+                            )
+
+                            url = f"{instance.url}{endpoint}"
+                            headers = {"Authorization": f"Bearer {instance.api_key}"}
+                            if multipart is not None:
+                                # The upload is streamed from a disk temp file, so
+                                # the request never holds it whole in memory.
+                                form, handle = await self._multipart_form(
+                                    instance,
+                                    multipart,
+                                    virtual=virtual_target is not None,
+                                )
+                                post_kwargs: dict[str, Any] = {"data": form}
+                            else:
+                                headers["Content-Type"] = "application/json"
+                                post_kwargs = {
+                                    "json": self._upstream_body(
+                                        instance,
+                                        data,
+                                        virtual=virtual_target is not None,
+                                    )[0]
+                                }
+
+                            async with self.session.post(
+                                url,
+                                headers=headers,
+                                timeout=timeout,
+                                **post_kwargs,
+                            ) as response:
+                                if response.status == 200:
+                                    await health_store.mark_healthy(
+                                        instance.host_id,
+                                        instance.instance_id,
+                                        ttl_s=settings.health_ttl_s + 2,
+                                    )
+                                    if multipart is not None:
+                                        # A transcription answer may be JSON, plain
+                                        # text, SRT or VTT, and no runtime reports
+                                        # token usage for audio.
+                                        body = await response.read()
+                                        content_type = response.headers.get(
+                                            "Content-Type", "application/octet-stream"
+                                        )
+                                        duration = time.time() - start_time
+                                        await self._emit_success(
+                                            request_id,
+                                            model,
+                                            instance,
+                                            duration,
+                                            {},
+                                            endpoint_id,
+                                            api_key_id=api_key_id,
+                                            api_key_name=api_key_name,
+                                        )
+                                        return UpstreamResponse(200, body, content_type)
+
+                                    result = await response.json()
+                                    duration = time.time() - start_time
+
+                                    usage_fields = self._extract_usage_from_result(
+                                        result
+                                    )
+                                    usage_fields = await self._fill_usage_gaps(
+                                        usage_fields, instance
+                                    )
+
+                                    await self._emit_success(
+                                        request_id,
+                                        model,
+                                        instance,
+                                        duration,
+                                        usage_fields,
+                                        endpoint_id,
+                                        api_key_id=api_key_id,
+                                        api_key_name=api_key_name,
+                                    )
+                                    return result
+                                elif response.status in _RETRYABLE_STATUSES:
+                                    error_text = await response.text()
+                                    logger.warning(
+                                        "Retryable %d from %s: %s",
+                                        response.status,
+                                        instance.url,
+                                        error_text[:200],
+                                    )
+                                    await health_store.mark_failed(
+                                        instance.host_id,
+                                        instance.instance_id,
+                                        cooldown_s=settings.health_cooldown_s,
+                                    )
+                                    # Keep the upstream status and body: a 504
+                                    # must reach the client as a 504, not as the
+                                    # generic ValueError a 404 funnel blames the
+                                    # model for.
+                                    last_error = UpstreamServiceError(
+                                        response.status,
+                                        error_text,
+                                        response.headers.get(
+                                            "Content-Type", "application/json"
+                                        ),
+                                    )
+                                    last_upstream_error = last_error
+                                    await self._emit_reroute(
+                                        request_id,
+                                        model,
+                                        instance,
+                                        attempt + 1,
+                                        endpoint_id,
+                                    )
+                                    continue
+                                else:
+                                    error_text = await response.text()
+                                    duration = time.time() - start_time
+                                    msg = f"Request failed: {response.status} - {error_text}"
+                                    await self._emit_error(
+                                        request_id,
+                                        model,
+                                        msg,
+                                        duration,
+                                        endpoint_id,
+                                        instance=instance,
+                                        api_key_id=api_key_id,
+                                        api_key_name=api_key_name,
+                                    )
+                                    if multipart is not None:
+                                        # The host's 400/404 body is OpenAI-shaped
+                                        # already; relaying it keeps the reason.
+                                        return UpstreamResponse(
+                                            response.status,
+                                            error_text.encode(),
+                                            response.headers.get(
+                                                "Content-Type", "application/json"
+                                            ),
+                                        )
+                                    raise ValueError(msg)
+
+                        except asyncio.TimeoutError as timeout_error:
+                            # A gateway-side timeout means the instance never
+                            # answered within the route's budget. Record a 504
+                            # envelope so the route relays a timeout instead of
+                            # answering the generic 404 model_not_found.
+                            await health_store.mark_failed(
+                                instance.host_id,
+                                instance.instance_id,
+                                cooldown_s=settings.health_cooldown_s,
+                            )
+                            if isinstance(
+                                timeout_error, aiohttp.ConnectionTimeoutError
+                            ):
+                                # aiohttp raises this when the connect budget
+                                # expires; naming the total would blame the
+                                # answer budget that never started.
+                                connect = timeout.connect
+                                message = (
+                                    f"upstream did not accept a connection within {connect:g}s"
+                                    if connect is not None
+                                    else "upstream did not accept a connection in time"
+                                )
+                            else:
+                                total = timeout.total
+                                message = (
+                                    f"upstream did not answer within {total:g}s"
+                                    if total is not None
+                                    else "upstream did not answer in time"
+                                )
+                            body = json.dumps(
+                                {
+                                    "error": {
+                                        "message": message,
+                                        "type": "server_error",
+                                        "code": "timeout",
+                                    }
+                                }
+                            )
+                            last_error = UpstreamServiceError(
+                                504, body, "application/json"
+                            )
+                            last_upstream_error = last_error
+                            await self._emit_reroute(
+                                request_id, model, instance, attempt + 1, endpoint_id
+                            )
+                        except aiohttp.ClientConnectionError as e:
+                            await health_store.mark_failed(
+                                instance.host_id,
+                                instance.instance_id,
+                                cooldown_s=settings.health_cooldown_s,
+                            )
+                            last_error = e
+                            await self._emit_reroute(
+                                request_id, model, instance, attempt + 1, endpoint_id
+                            )
+                        except Exception as e:
+                            duration = time.time() - start_time
+                            await self._emit_error(
+                                request_id,
+                                model,
+                                str(e),
+                                duration,
+                                endpoint_id,
+                                instance=instance,
+                                api_key_id=api_key_id,
+                                api_key_name=api_key_name,
+                            )
+                            raise
+                        finally:
+                            if handle is not None:
+                                handle.close()
+
+            error_msg = (
+                f"Model '{model}' not found or no instances available"
+                if not attempted
+                else f"Failed to connect to model '{model}' after {len(attempted)} attempts: {last_error}"
+            )
             await self._emit_error(
                 request_id,
                 model,
-                f"Virtual model '{model}' has no available target",
+                error_msg,
                 time.time() - start_time,
                 endpoint_id,
                 client_ip=client_ip,
                 api_key_id=api_key_id,
                 api_key_name=api_key_name,
             )
-            raise VirtualModelUnavailableError(model, virtual_reasons)
-
-        # Virtual failover: the chosen target may still lose its instances to
-        # a registry refresh mid-flight, and the attempt loop below only
-        # retries *within* one alias. Walk the virtual's target list instead,
-        # mirroring _resolve_virtual's ordering and contract semantics. A
-        # non-virtual model is a single-element list — same loop, no special
-        # casing.
-        virtual_targets: list[str] = []
-        if virtual_target:
-            virtuals = await self._get_virtuals()
-            vm = next((v for v in virtuals if v.name == original_model), None)
-            virtual_targets = vm.targets if vm else []
-            # The virtual name is the scope boundary (checked in
-            # _resolve_virtual): the target lookup must bypass the endpoint's
-            # patterns, or a scoped endpoint holding only the virtual name
-            # could never reach the target it resolves to.
-            model_patterns = None
-            model = virtual_target
-
-        # Build the target itinerary: for a virtual, ALL targets in declared
-        # order (the pre-resolved target was merely the first candidate — if
-        # its instances vanish before selection, the next target must get its
-        # chance); for a normal model, just the model itself.
-        if virtual_targets:
-            itinerary = virtual_targets
-        else:
-            itinerary = [model]
-
-        for target_alias in itinerary:
-            if target_alias != model:
-                # Advance to the next target: reset attempt bookkeeping so
-                # this target gets a fresh shot. A retryable answer from the
-                # target just abandoned must not outlive it — the next target's
-                # connection failure would otherwise relay that stale 504.
-                attempted.clear()
-                retried_once[0] = False
-                last_upstream_error = None
-                model = target_alias
-                virtual_target = target_alias
-
-            for attempt in range(max(1, int(settings.route_max_attempts))):
-                instance = await self._find_instance_or_retry(
-                    model,
-                    filter_endpoint,
-                    attempted,
-                    retried_once,
-                    model_patterns,
-                    contract_filter=virtual_contract,
+            if virtual_contract is not None and not attempted:
+                raise VirtualModelUnavailableError(
+                    original_model, {model: "no satisfying instance"}
                 )
-                if not instance:
-                    break
-
-                instance_key = f"{instance.host_id}-{instance.instance_id}"
-                attempted.add(instance_key)
-                weight = self._parse_model_size(instance.model_alias)
-
-                host = await host_db.get_host(instance.host_id)
-                host_name = host.name if host else "unknown"
-
-                async with self._routing_context(instance, weight):
-                    # Declared outside the try so the cleanup never sees an
-                    # unbound name when an earlier step raises.
-                    handle: BinaryIO | None = None
-                    timeout = self._make_route_timeout(timeout_s)
-                    try:
-                        await self._broadcast_routing_event(
-                            {
-                                "type": WSMessageType.REQUEST_ROUTED,
-                                "data": {
-                                    "request_id": request_id,
-                                    "model": model,
-                                    "resolved_model": instance.model_alias,
-                                    "host_id": instance.host_id,
-                                    "host_name": host_name,
-                                    "instance_id": instance.instance_id,
-                                    "instance_url": instance.url,
-                                    "client_ip": client_ip,
-                                    "timestamp": self._ts(),
-                                    "attempt": attempt + 1,
-                                },
-                            },
-                            endpoint_id=endpoint_id,
-                        )
-
-                        url = f"{instance.url}{endpoint}"
-                        headers = {"Authorization": f"Bearer {instance.api_key}"}
-                        if multipart is not None:
-                            # The upload is streamed from a disk temp file, so
-                            # the request never holds it whole in memory.
-                            form, handle = await self._multipart_form(
-                                instance,
-                                multipart,
-                                virtual=virtual_target is not None,
-                            )
-                            post_kwargs: dict[str, Any] = {"data": form}
-                        else:
-                            headers["Content-Type"] = "application/json"
-                            post_kwargs = {
-                                "json": self._upstream_body(
-                                    instance, data, virtual=virtual_target is not None
-                                )[0]
-                            }
-
-                        async with self.session.post(
-                            url,
-                            headers=headers,
-                            timeout=timeout,
-                            **post_kwargs,
-                        ) as response:
-                            if response.status == 200:
-                                await health_store.mark_healthy(
-                                    instance.host_id,
-                                    instance.instance_id,
-                                    ttl_s=settings.health_ttl_s + 2,
-                                )
-                                if multipart is not None:
-                                    # A transcription answer may be JSON, plain
-                                    # text, SRT or VTT, and no runtime reports
-                                    # token usage for audio.
-                                    body = await response.read()
-                                    content_type = response.headers.get(
-                                        "Content-Type", "application/octet-stream"
-                                    )
-                                    duration = time.time() - start_time
-                                    await self._emit_success(
-                                        request_id,
-                                        model,
-                                        instance,
-                                        duration,
-                                        {},
-                                        endpoint_id,
-                                        api_key_id=api_key_id,
-                                        api_key_name=api_key_name,
-                                    )
-                                    return UpstreamResponse(200, body, content_type)
-
-                                result = await response.json()
-                                duration = time.time() - start_time
-
-                                usage_fields = self._extract_usage_from_result(result)
-                                usage_fields = await self._fill_usage_gaps(
-                                    usage_fields, instance
-                                )
-
-                                await self._emit_success(
-                                    request_id,
-                                    model,
-                                    instance,
-                                    duration,
-                                    usage_fields,
-                                    endpoint_id,
-                                    api_key_id=api_key_id,
-                                    api_key_name=api_key_name,
-                                )
-                                return result
-                            elif response.status in _RETRYABLE_STATUSES:
-                                error_text = await response.text()
-                                logger.warning(
-                                    "Retryable %d from %s: %s",
-                                    response.status,
-                                    instance.url,
-                                    error_text[:200],
-                                )
-                                await health_store.mark_failed(
-                                    instance.host_id,
-                                    instance.instance_id,
-                                    cooldown_s=settings.health_cooldown_s,
-                                )
-                                # Keep the upstream status and body: a 504
-                                # must reach the client as a 504, not as the
-                                # generic ValueError a 404 funnel blames the
-                                # model for.
-                                last_error = UpstreamServiceError(
-                                    response.status,
-                                    error_text,
-                                    response.headers.get(
-                                        "Content-Type", "application/json"
-                                    ),
-                                )
-                                last_upstream_error = last_error
-                                await self._emit_reroute(
-                                    request_id,
-                                    model,
-                                    instance,
-                                    attempt + 1,
-                                    endpoint_id,
-                                )
-                                continue
-                            else:
-                                error_text = await response.text()
-                                duration = time.time() - start_time
-                                msg = (
-                                    f"Request failed: {response.status} - {error_text}"
-                                )
-                                await self._emit_error(
-                                    request_id,
-                                    model,
-                                    msg,
-                                    duration,
-                                    endpoint_id,
-                                    instance=instance,
-                                    api_key_id=api_key_id,
-                                    api_key_name=api_key_name,
-                                )
-                                if multipart is not None:
-                                    # The host's 400/404 body is OpenAI-shaped
-                                    # already; relaying it keeps the reason.
-                                    return UpstreamResponse(
-                                        response.status,
-                                        error_text.encode(),
-                                        response.headers.get(
-                                            "Content-Type", "application/json"
-                                        ),
-                                    )
-                                raise ValueError(msg)
-
-                    except asyncio.TimeoutError as timeout_error:
-                        # A gateway-side timeout means the instance never
-                        # answered within the route's budget. Record a 504
-                        # envelope so the route relays a timeout instead of
-                        # answering the generic 404 model_not_found.
-                        await health_store.mark_failed(
-                            instance.host_id,
-                            instance.instance_id,
-                            cooldown_s=settings.health_cooldown_s,
-                        )
-                        if isinstance(timeout_error, aiohttp.ConnectionTimeoutError):
-                            # aiohttp raises this when the connect budget
-                            # expires; naming the total would blame the
-                            # answer budget that never started.
-                            connect = timeout.connect
-                            message = (
-                                f"upstream did not accept a connection within {connect:g}s"
-                                if connect is not None
-                                else "upstream did not accept a connection in time"
-                            )
-                        else:
-                            total = timeout.total
-                            message = (
-                                f"upstream did not answer within {total:g}s"
-                                if total is not None
-                                else "upstream did not answer in time"
-                            )
-                        body = json.dumps(
-                            {
-                                "error": {
-                                    "message": message,
-                                    "type": "server_error",
-                                    "code": "timeout",
-                                }
-                            }
-                        )
-                        last_error = UpstreamServiceError(504, body, "application/json")
-                        last_upstream_error = last_error
-                        await self._emit_reroute(
-                            request_id, model, instance, attempt + 1, endpoint_id
-                        )
-                    except aiohttp.ClientConnectionError as e:
-                        await health_store.mark_failed(
-                            instance.host_id,
-                            instance.instance_id,
-                            cooldown_s=settings.health_cooldown_s,
-                        )
-                        last_error = e
-                        await self._emit_reroute(
-                            request_id, model, instance, attempt + 1, endpoint_id
-                        )
-                    except Exception as e:
-                        duration = time.time() - start_time
-                        await self._emit_error(
-                            request_id,
-                            model,
-                            str(e),
-                            duration,
-                            endpoint_id,
-                            instance=instance,
-                            api_key_id=api_key_id,
-                            api_key_name=api_key_name,
-                        )
-                        raise
-                    finally:
-                        if handle is not None:
-                            handle.close()
-
-        error_msg = (
-            f"Model '{model}' not found or no instances available"
-            if not attempted
-            else f"Failed to connect to model '{model}' after {len(attempted)} attempts: {last_error}"
-        )
-        await self._emit_error(
-            request_id,
-            model,
-            error_msg,
-            time.time() - start_time,
-            endpoint_id,
-            client_ip=client_ip,
-            api_key_id=api_key_id,
-            api_key_name=api_key_name,
-        )
-        if virtual_contract is not None and not attempted:
-            raise VirtualModelUnavailableError(
-                original_model, {model: "no satisfying instance"}
-            )
-        if last_upstream_error is not None:
-            # A reachable instance answered with a retryable failure; relay its
-            # status and body instead of the 404 "model does not exist".
-            raise last_upstream_error
-        if attempted:
+            if last_upstream_error is not None:
+                # A reachable instance answered with a retryable failure; relay its
+                # status and body instead of the 404 "model does not exist".
+                raise last_upstream_error
+            if attempted:
+                raise ValueError(error_msg)
             raise ValueError(error_msg)
-        raise ValueError(error_msg)
+        finally:
+            # Every exit that never reached a terminal event leaves a registry
+            # entry whose heartbeat keeps refreshing it, so only the ceiling
+            # would reap it. The heartbeat registry is the exact test (a
+            # terminal emit pops it synchronously) and the cleanup no-ops when
+            # the entry is already gone, so a double schedule is harmless.
+            if request_id in self._request_heartbeats:
+                self._schedule_abandoned_request(
+                    request_id,
+                    model,
+                    endpoint_id,
+                    reason=_abandon_reason(sys.exc_info()[1]),
+                    client_ip=client_ip,
+                    api_key_id=api_key_id,
+                    api_key_name=api_key_name,
+                )
 
     async def stream_request(
         self,
@@ -2220,252 +2549,320 @@ class OpenAIGateway:
             api_key_name=api_key_name,
         )
 
-        await self._ensure_session()
-        if not self.session:
-            raise RuntimeError("Failed to create aiohttp session")
+        try:
+            await self._ensure_session()
+            if not self.session:
+                self._schedule_abandoned_request(
+                    request_id,
+                    model,
+                    endpoint_id,
+                    reason="Failed to create aiohttp session",
+                    client_ip=client_ip,
+                    api_key_id=api_key_id,
+                    api_key_name=api_key_name,
+                )
+                raise RuntimeError("Failed to create aiohttp session")
 
-        filter_endpoint = required_endpoint or endpoint
-        attempted: set[str] = set()
-        last_error: Exception | None = None
-        retried_once = [False]
+            filter_endpoint = required_endpoint or endpoint
+            attempted: set[str] = set()
+            last_error: Exception | None = None
+            retried_once = [False]
 
-        virtual_target, virtual_reasons, virtual_contract = await self._resolve_virtual(
-            model, model_patterns
-        )
-        if virtual_target is None and virtual_reasons:
-            raise VirtualModelUnavailableError(model, virtual_reasons)
-        if virtual_target:
-            # Same scope-boundary rule as route_request: targets bypass the
-            # endpoint's patterns.
-            model_patterns = None
-            model = virtual_target
+            try:
+                virtual_target, virtual_reasons, virtual_contract = (
+                    await self._resolve_virtual(model, model_patterns)
+                )
+            except BaseException as exc:
+                self._schedule_abandoned_request(
+                    request_id,
+                    model,
+                    endpoint_id,
+                    reason=f"{type(exc).__name__}: {exc}",
+                    client_ip=client_ip,
+                    api_key_id=api_key_id,
+                    api_key_name=api_key_name,
+                )
+                raise
+            if virtual_target is None and virtual_reasons:
+                # Nothing can serve the virtual model, so no attempt is ever made
+                # and the loop below never reaches its own error path.
+                self._schedule_abandoned_request(
+                    request_id,
+                    model,
+                    endpoint_id,
+                    reason=f"Virtual model '{original_model}' has no available target",
+                    client_ip=client_ip,
+                    api_key_id=api_key_id,
+                    api_key_name=api_key_name,
+                )
+                raise VirtualModelUnavailableError(model, virtual_reasons)
+            if virtual_target:
+                # Same scope-boundary rule as route_request: targets bypass the
+                # endpoint's patterns.
+                model_patterns = None
+                model = virtual_target
 
-        for attempt in range(max(1, int(settings.route_max_attempts))):
-            instance = await self._find_instance_or_retry(
-                model,
-                filter_endpoint,
-                attempted,
-                retried_once,
-                model_patterns,
-                contract_filter=virtual_contract,
-            )
-            if not instance:
-                break
-
-            instance_key = f"{instance.host_id}-{instance.instance_id}"
-            attempted.add(instance_key)
-            weight = self._parse_model_size(instance.model_alias)
-
-            host = await host_db.get_host(instance.host_id)
-            host_name = host.name if host else "unknown"
-
-            async with self._routing_context(instance, weight):
+            for attempt in range(max(1, int(settings.route_max_attempts))):
                 try:
-                    await self._broadcast_routing_event(
-                        {
-                            "type": WSMessageType.REQUEST_ROUTED,
-                            "data": {
-                                "request_id": request_id,
-                                "model": model,
-                                "resolved_model": instance.model_alias,
-                                "host_id": instance.host_id,
-                                "host_name": host_name,
-                                "instance_id": instance.instance_id,
-                                "instance_url": instance.url,
-                                "client_ip": client_ip,
-                                "timestamp": self._ts(),
-                                "attempt": attempt + 1,
-                            },
-                        },
-                        endpoint_id=endpoint_id,
+                    instance = await self._find_instance_or_retry(
+                        model,
+                        filter_endpoint,
+                        attempted,
+                        retried_once,
+                        model_patterns,
+                        contract_filter=virtual_contract,
                     )
+                    if not instance:
+                        break
 
-                    url = f"{instance.url}{endpoint}"
-                    headers = {
-                        "Authorization": f"Bearer {instance.api_key}",
-                        "Content-Type": "application/json",
-                    }
-                    timeout = self._make_route_timeout()
+                    instance_key = f"{instance.host_id}-{instance.instance_id}"
+                    attempted.add(instance_key)
+                    weight = self._parse_model_size(instance.model_alias)
 
-                    # Streaming usage is exact only when the upstream is asked
-                    # to include it; the relay below captures the terminal
-                    # chunk's usage and strips it when we injected the option
-                    # ourselves (the client never asked for it).
-                    body, injected_usage = self._upstream_body(
-                        instance,
-                        data,
-                        stream=(endpoint in _STREAM_USAGE_ENDPOINTS),
-                        virtual=virtual_target is not None,
-                    )
-
-                    async with self.session.post(
-                        url,
-                        json=body,
-                        headers=headers,
-                        timeout=timeout,
-                    ) as response:
-                        if response.status == 200:
-                            await health_store.mark_healthy(
-                                instance.host_id,
-                                instance.instance_id,
-                                ttl_s=settings.health_ttl_s + 2,
-                            )
-                            captured_usage: dict[str, Any] = {}
-                            event_lines: list[bytes] = []
-                            async for raw in response.content:
-                                event_lines.append(raw)
-                                if raw.strip() == b"":
-                                    payload = b"".join(event_lines)
-                                    usage_info = self._sse_usage(payload)
-                                    if usage_info:
-                                        usage, usage_only = usage_info
-                                        captured_usage = usage
-                                        if injected_usage and usage_only:
-                                            # The client did not ask for
-                                            # usage; drop the injected
-                                            # usage-only terminal chunk.
-                                            event_lines = []
-                                            continue
-                                    yield payload
-                                    event_lines = []
-                            if event_lines:
-                                # Upstream ended without the trailing blank
-                                # line; flush what was buffered.
-                                yield b"".join(event_lines)
-
-                            completed = True
-                            duration = time.time() - start_time
-                            if captured_usage:
-                                # The terminal chunk can carry the counts but
-                                # omit the cached split (older backends); ask
-                                # the host for it, bounded to this window.
-                                usage_fields = await self._fill_usage_gaps(
-                                    captured_usage, instance, within_s=5
-                                )
-                            else:
-                                # Fallback for backends that ignore
-                                # stream_options: bound the attribution window
-                                # so a stale generation from another request
-                                # cannot be billed to this one. Routing the
-                                # fetch through _fill_usage_gaps also arms
-                                # the negative-cache backoff and counts the
-                                # attempt, so a split-less backend is not
-                                # re-probed on every streamed request.
-                                usage_fields = await self._fill_usage_gaps(
-                                    captured_usage, instance, within_s=5
-                                )
-                            await self._emit_success(
-                                request_id,
-                                model,
-                                instance,
-                                duration,
-                                usage_fields,
-                                endpoint_id,
-                                api_key_id=api_key_id,
-                                api_key_name=api_key_name,
-                            )
-                            return
-                        elif response.status in _RETRYABLE_STATUSES:
-                            error_text = await response.text()
-                            logger.warning(
-                                "Retryable %d from %s: %s",
-                                response.status,
-                                instance.url,
-                                error_text[:200],
-                            )
-                            await health_store.mark_failed(
-                                instance.host_id,
-                                instance.instance_id,
-                                cooldown_s=settings.health_cooldown_s,
-                            )
-                            last_error = Exception(f"Upstream {response.status}")
-                            await self._emit_reroute(
-                                request_id,
-                                model,
-                                instance,
-                                attempt + 1,
-                                endpoint_id,
-                            )
-                            continue
-                        else:
-                            error_text = await response.text()
-                            duration = time.time() - start_time
-                            msg = f"Request failed: {response.status} - {error_text}"
-                            await self._emit_error(
-                                request_id,
-                                model,
-                                msg,
-                                duration,
-                                endpoint_id,
-                                instance=instance,
-                                api_key_id=api_key_id,
-                                api_key_name=api_key_name,
-                            )
-                            raise ValueError(msg)
-
-                except (aiohttp.ClientConnectionError, asyncio.TimeoutError) as e:
-                    await health_store.mark_failed(
-                        instance.host_id,
-                        instance.instance_id,
-                        cooldown_s=settings.health_cooldown_s,
-                    )
-                    last_error = e
-                    await self._emit_reroute(
-                        request_id, model, instance, attempt + 1, endpoint_id
-                    )
-                except GeneratorExit:
-                    if not completed:
-                        try:
-                            await self._emit_error(
-                                request_id,
-                                model,
-                                "Client disconnected",
-                                time.time() - start_time,
-                                endpoint_id,
-                                instance=instance,
-                                client_ip=client_ip,
-                                api_key_id=api_key_id,
-                                api_key_name=api_key_name,
-                            )
-                        except Exception:  # noqa: BLE001, S110
-                            pass
-                    return
-                except Exception as e:
-                    duration = time.time() - start_time
-                    await self._emit_error(
+                    host = await host_db.get_host(instance.host_id)
+                    host_name = host.name if host else "unknown"
+                except BaseException as exc:
+                    # Placement itself failed (registry/host lookup), before the
+                    # per-attempt handler that would emit a terminal event.
+                    self._schedule_abandoned_request(
                         request_id,
                         model,
-                        str(e),
-                        duration,
                         endpoint_id,
-                        instance=instance,
+                        reason=f"{type(exc).__name__}: {exc}",
+                        client_ip=client_ip,
                         api_key_id=api_key_id,
                         api_key_name=api_key_name,
                     )
                     raise
 
-        error_msg = (
-            f"Model '{model}' not found or no instances available"
-            if not attempted
-            else f"Failed to connect to model '{model}' after {len(attempted)} attempts: {last_error}"
-        )
-        await self._emit_error(
-            request_id,
-            model,
-            error_msg,
-            time.time() - start_time,
-            endpoint_id,
-            client_ip=client_ip,
-            api_key_id=api_key_id,
-            api_key_name=api_key_name,
-        )
-        if virtual_contract is not None and not attempted:
-            raise VirtualModelUnavailableError(
-                original_model, {model: "no satisfying instance"}
+                async with self._routing_context(instance, weight):
+                    try:
+                        await self._broadcast_routing_event(
+                            {
+                                "type": WSMessageType.REQUEST_ROUTED,
+                                "data": {
+                                    "request_id": request_id,
+                                    "model": model,
+                                    "resolved_model": instance.model_alias,
+                                    "host_id": instance.host_id,
+                                    "host_name": host_name,
+                                    "instance_id": instance.instance_id,
+                                    "instance_url": instance.url,
+                                    "client_ip": client_ip,
+                                    "timestamp": self._ts(),
+                                    "attempt": attempt + 1,
+                                },
+                            },
+                            endpoint_id=endpoint_id,
+                        )
+
+                        url = f"{instance.url}{endpoint}"
+                        headers = {
+                            "Authorization": f"Bearer {instance.api_key}",
+                            "Content-Type": "application/json",
+                        }
+                        timeout = self._make_route_timeout()
+
+                        # Streaming usage is exact only when the upstream is asked
+                        # to include it; the relay below captures the terminal
+                        # chunk's usage and strips it when we injected the option
+                        # ourselves (the client never asked for it).
+                        body, injected_usage = self._upstream_body(
+                            instance,
+                            data,
+                            stream=(endpoint in _STREAM_USAGE_ENDPOINTS),
+                            virtual=virtual_target is not None,
+                        )
+
+                        async with self.session.post(
+                            url,
+                            json=body,
+                            headers=headers,
+                            timeout=timeout,
+                        ) as response:
+                            if response.status == 200:
+                                await health_store.mark_healthy(
+                                    instance.host_id,
+                                    instance.instance_id,
+                                    ttl_s=settings.health_ttl_s + 2,
+                                )
+                                captured_usage: dict[str, Any] = {}
+                                event_lines: list[bytes] = []
+                                async for raw in response.content:
+                                    event_lines.append(raw)
+                                    if raw.strip() == b"":
+                                        payload = b"".join(event_lines)
+                                        usage_info = self._sse_usage(payload)
+                                        if usage_info:
+                                            usage, usage_only = usage_info
+                                            captured_usage = usage
+                                            if injected_usage and usage_only:
+                                                # The client did not ask for
+                                                # usage; drop the injected
+                                                # usage-only terminal chunk.
+                                                event_lines = []
+                                                continue
+                                        yield payload
+                                        event_lines = []
+                                if event_lines:
+                                    # Upstream ended without the trailing blank
+                                    # line; flush what was buffered.
+                                    yield b"".join(event_lines)
+
+                                completed = True
+                                duration = time.time() - start_time
+                                if captured_usage:
+                                    # The terminal chunk can carry the counts but
+                                    # omit the cached split (older backends); ask
+                                    # the host for it, bounded to this window.
+                                    usage_fields = await self._fill_usage_gaps(
+                                        captured_usage, instance, within_s=5
+                                    )
+                                else:
+                                    # Fallback for backends that ignore
+                                    # stream_options: bound the attribution window
+                                    # so a stale generation from another request
+                                    # cannot be billed to this one. Routing the
+                                    # fetch through _fill_usage_gaps also arms
+                                    # the negative-cache backoff and counts the
+                                    # attempt, so a split-less backend is not
+                                    # re-probed on every streamed request.
+                                    usage_fields = await self._fill_usage_gaps(
+                                        captured_usage, instance, within_s=5
+                                    )
+                                await self._emit_success(
+                                    request_id,
+                                    model,
+                                    instance,
+                                    duration,
+                                    usage_fields,
+                                    endpoint_id,
+                                    api_key_id=api_key_id,
+                                    api_key_name=api_key_name,
+                                )
+                                return
+                            elif response.status in _RETRYABLE_STATUSES:
+                                error_text = await response.text()
+                                logger.warning(
+                                    "Retryable %d from %s: %s",
+                                    response.status,
+                                    instance.url,
+                                    error_text[:200],
+                                )
+                                await health_store.mark_failed(
+                                    instance.host_id,
+                                    instance.instance_id,
+                                    cooldown_s=settings.health_cooldown_s,
+                                )
+                                last_error = Exception(f"Upstream {response.status}")
+                                await self._emit_reroute(
+                                    request_id,
+                                    model,
+                                    instance,
+                                    attempt + 1,
+                                    endpoint_id,
+                                )
+                                continue
+                            else:
+                                error_text = await response.text()
+                                duration = time.time() - start_time
+                                msg = (
+                                    f"Request failed: {response.status} - {error_text}"
+                                )
+                                await self._emit_error(
+                                    request_id,
+                                    model,
+                                    msg,
+                                    duration,
+                                    endpoint_id,
+                                    instance=instance,
+                                    api_key_id=api_key_id,
+                                    api_key_name=api_key_name,
+                                )
+                                raise ValueError(msg)
+
+                    except (aiohttp.ClientConnectionError, asyncio.TimeoutError) as e:
+                        await health_store.mark_failed(
+                            instance.host_id,
+                            instance.instance_id,
+                            cooldown_s=settings.health_cooldown_s,
+                        )
+                        last_error = e
+                        await self._emit_reroute(
+                            request_id, model, instance, attempt + 1, endpoint_id
+                        )
+                    except (GeneratorExit, asyncio.CancelledError) as exc:
+                        # A client that goes away mid-stream surfaces as GeneratorExit
+                        # on ASGI 2.4+ and as a cancelled task on 2.3. Neither path
+                        # can emit the terminal event inline: the cancellation scope
+                        # re-raises on every await, so the cleanup is spawned.
+                        self._schedule_abandoned_request(
+                            request_id,
+                            model,
+                            endpoint_id,
+                            # The stream itself finished but the success event never
+                            # landed: drop the entry without inventing an error.
+                            reason=None if completed else "Client disconnected",
+                            instance=instance,
+                            client_ip=client_ip,
+                            api_key_id=api_key_id,
+                            api_key_name=api_key_name,
+                        )
+                        if isinstance(exc, asyncio.CancelledError):
+                            raise
+                        return
+                    except Exception as e:
+                        duration = time.time() - start_time
+                        await self._emit_error(
+                            request_id,
+                            model,
+                            str(e),
+                            duration,
+                            endpoint_id,
+                            instance=instance,
+                            api_key_id=api_key_id,
+                            api_key_name=api_key_name,
+                        )
+                        raise
+
+            error_msg = (
+                f"Model '{model}' not found or no instances available"
+                if not attempted
+                else f"Failed to connect to model '{model}' after {len(attempted)} attempts: {last_error}"
             )
-        if attempted:
+            await self._emit_error(
+                request_id,
+                model,
+                error_msg,
+                time.time() - start_time,
+                endpoint_id,
+                client_ip=client_ip,
+                api_key_id=api_key_id,
+                api_key_name=api_key_name,
+            )
+            if virtual_contract is not None and not attempted:
+                raise VirtualModelUnavailableError(
+                    original_model, {model: "no satisfying instance"}
+                )
+            if attempted:
+                raise ValueError(error_msg)
             raise ValueError(error_msg)
-        raise ValueError(error_msg)
+        finally:
+            # Every exit that never reached a terminal event leaves a registry
+            # entry whose heartbeat keeps refreshing it, so only the ceiling
+            # would reap it. The heartbeat registry is the exact test (a
+            # terminal emit pops it synchronously) and the cleanup no-ops when
+            # the entry is already gone, so a double schedule is harmless.
+            if request_id in self._request_heartbeats:
+                self._schedule_abandoned_request(
+                    request_id,
+                    model,
+                    endpoint_id,
+                    reason=_abandon_reason(sys.exc_info()[1]),
+                    client_ip=client_ip,
+                    api_key_id=api_key_id,
+                    api_key_name=api_key_name,
+                )
 
 
 gateway = OpenAIGateway()

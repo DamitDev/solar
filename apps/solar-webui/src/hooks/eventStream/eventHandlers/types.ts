@@ -5,6 +5,7 @@ import type {
   GatewayRequestSummary,
   Intent,
   LogMessage,
+  ModelUserCount,
   PendingHost,
   RoutingStateAggregates,
 } from '@/api/types';
@@ -35,6 +36,10 @@ export interface DispatchContext {
   setEndpoints: (updater: (prev: ApiEndpoint[]) => ApiEndpoint[]) => void;
   setApiKeys: (updater: (prev: ApiKey[]) => ApiKey[]) => void;
   setAggregates: (aggregates: RoutingStateAggregates | null) => void;
+  /** Per-model/per-user in-flight counts from the server (absolute state). */
+  setConcurrency: (counts: Record<string, ModelUserCount[]>) => void;
+  /** Server-advertised instance-state freshness window, in milliseconds. */
+  setInstanceStateStaleMs: (ms: number) => void;
   awaitingSnapshotRef: MutableRefObject<boolean>;
   gatewayFilterRef: MutableRefObject<GatewayFilter>;
   handlersRef: MutableRefObject<EventHandlers>;

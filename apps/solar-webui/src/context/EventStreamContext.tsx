@@ -44,6 +44,10 @@ interface EventStreamContextValue {
   // routing view's load bars and totals read these instead of re-deriving them
   // from the client request Map.
   aggregates: ReturnType<typeof useEventStream>['aggregates'];
+  // Per-model/per-user in-flight counts (server-computed, cluster-wide).
+  concurrency: ReturnType<typeof useEventStream>['concurrency'];
+  // Server-advertised instance-state freshness window in milliseconds.
+  instanceStateStaleMs: number;
   getInstanceLogs: (hostId: string, instanceId: string) => LogMessage[];
   getInstanceState: (hostId: string, instanceId: string) => InstanceStateData | undefined;
   getPullProgress: (hostId: string | null | undefined, sourceUri: string) => PullProgressEvent | undefined;

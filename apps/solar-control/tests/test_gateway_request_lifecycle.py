@@ -1,0 +1,352 @@
+"""Gateway-side request lifecycle: identity capture, heartbeat, terminal delete.
+
+The registry store is covered elsewhere; these tests pin the wiring at the single
+choke point (``_update_active_registry`` / ``_broadcast_routing_event``), which is
+what makes per-user counts and long-running visibility work end to end.
+"""
+
+import asyncio
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+from app.config import Settings, settings
+from app.gateway import OpenAIGateway, VirtualModelUnavailableError
+from app.models import WSMessageType
+
+
+def _start_payload() -> dict:
+    return {
+        "request_id": "r1",
+        "model": "qwen-7b",
+        "endpoint": "/v1/chat/completions",
+        "client_ip": "10.0.0.1",
+        "timestamp": "2026-12-07T10:00:00+00:00",
+    }
+
+
+@pytest.mark.anyio
+async def test_request_start_stores_identity_and_arms_the_heartbeat():
+    gateway = OpenAIGateway()
+    create = AsyncMock()
+    with (
+        patch("app.gateway.routing_store.create_request", create),
+        patch.object(OpenAIGateway, "_schedule_concurrency_emit", MagicMock()),
+    ):
+        await gateway._update_active_registry(
+            WSMessageType.REQUEST_START,
+            _start_payload(),
+            endpoint_id="ep-1",
+            api_key_id="k1",
+            api_key_name="team-alpha",
+        )
+
+    create.assert_awaited_once()
+    kwargs = create.await_args.kwargs
+    # The endpoint record id (not the API path) is what the graph aggregates on.
+    assert kwargs["endpoint_id"] == "ep-1"
+    assert kwargs["api_key_id"] == "k1"
+    assert kwargs["api_key_name"] == "team-alpha"
+    assert kwargs["ttl"] == gateway._request_ttl_s()
+    # The ceiling the heartbeat and the snapshot builder both honour.
+    assert kwargs["deadline"]
+    assert "r1" in gateway._request_heartbeats
+
+    gateway._stop_request_heartbeat("r1")
+
+
+@pytest.mark.anyio
+async def test_terminal_event_deletes_the_entry_and_disarms_the_heartbeat():
+    gateway = OpenAIGateway()
+    task = asyncio.create_task(asyncio.sleep(60))
+    gateway._request_heartbeats["r1"] = task
+    delete = AsyncMock()
+    with (
+        patch("app.gateway.routing_store.delete_request", delete),
+        patch.object(OpenAIGateway, "_schedule_concurrency_emit", MagicMock()),
+    ):
+        await gateway._update_active_registry(
+            WSMessageType.REQUEST_SUCCESS, {"request_id": "r1"}
+        )
+
+    delete.assert_awaited_once_with("r1")
+    assert "r1" not in gateway._request_heartbeats
+    await asyncio.sleep(0)  # let the cancellation land
+    assert task.cancelled()
+
+
+@pytest.mark.anyio
+async def test_heartbeat_loop_stops_once_the_entry_is_gone(monkeypatch):
+    """A terminal delete on another replica ends the loop instead of resurrecting
+    the entry: touch_request reports the key is gone."""
+    monkeypatch.setattr(settings, "active_request_heartbeat_s", 0.01)
+    gateway = OpenAIGateway()
+    touch = AsyncMock(side_effect=[True, False])
+    with patch("app.gateway.routing_store.touch_request", touch):
+        await gateway._request_heartbeat_loop("r1")
+
+    assert touch.await_count == 2
+
+
+@pytest.mark.anyio
+async def test_start_payload_carries_identity_to_live_clients():
+    """A client that is already connected labels the request immediately instead
+    of waiting for the next reconciliation snapshot."""
+    gateway = OpenAIGateway()
+    sent: dict[str, dict] = {}
+
+    async def fake_broadcast(event: str, data: dict) -> None:
+        sent[event] = data
+
+    with (
+        patch("app.gateway.routing_store.create_request", AsyncMock()),
+        patch.object(OpenAIGateway, "_schedule_concurrency_emit", MagicMock()),
+        patch(
+            "app.database.logs.gateway_logger.log_event", AsyncMock(return_value=None)
+        ),
+        patch(
+            "app.socketio_app.webui_handlers.broadcast_to_webui",
+            side_effect=fake_broadcast,
+        ),
+    ):
+        await gateway._broadcast_routing_event(
+            {"type": WSMessageType.REQUEST_START, "data": _start_payload()},
+            endpoint_id="ep-1",
+            api_key_id="k1",
+            api_key_name="team-alpha",
+        )
+
+    assert sent["request_start"]["api_key_id"] == "k1"
+    assert sent["request_start"]["api_key_name"] == "team-alpha"
+    assert sent["request_start"]["endpoint_id"] == "ep-1"
+
+    gateway._stop_request_heartbeat("r1")
+
+
+@pytest.mark.anyio
+async def test_management_traffic_leaves_the_identity_unset():
+    gateway = OpenAIGateway()
+    create = AsyncMock()
+    with (
+        patch("app.gateway.routing_store.create_request", create),
+        patch.object(OpenAIGateway, "_schedule_concurrency_emit", MagicMock()),
+    ):
+        await gateway._update_active_registry(
+            WSMessageType.REQUEST_START, _start_payload()
+        )
+
+    assert create.await_args.kwargs["api_key_id"] is None
+    assert create.await_args.kwargs["api_key_name"] is None
+    gateway._stop_request_heartbeat("r1")
+
+
+def test_registry_ttl_has_three_beats_of_slack(monkeypatch):
+    monkeypatch.setattr(settings, "active_request_heartbeat_s", 30.0)
+    assert OpenAIGateway()._request_ttl_s() == 90
+
+    # A tiny heartbeat never yields a TTL so short that a slow beat drops a
+    # live request.
+    monkeypatch.setattr(settings, "active_request_heartbeat_s", 1.0)
+    assert OpenAIGateway()._request_ttl_s() == 30
+
+
+@pytest.mark.anyio
+async def test_abandoned_request_deletes_the_entry_and_reports_once():
+    gateway = OpenAIGateway()
+    delete = AsyncMock()
+    emit = AsyncMock()
+    with (
+        patch(
+            "app.gateway.routing_store.get_request",
+            AsyncMock(
+                return_value={
+                    "request_id": "r1",
+                    "timestamp": _start_payload()["timestamp"],
+                }
+            ),
+        ),
+        patch("app.gateway.routing_store.delete_request", delete),
+        patch.object(OpenAIGateway, "_emit_error", emit),
+    ):
+        await gateway._finish_abandoned_request(
+            "r1", "qwen-7b", "ep-1", reason="Client disconnected"
+        )
+
+    delete.assert_awaited_once_with("r1")
+    emit.assert_awaited_once()
+
+
+@pytest.mark.anyio
+async def test_abandoned_request_is_a_no_op_when_the_terminal_event_landed():
+    """A path that emits and then re-raises must not produce a second error."""
+    gateway = OpenAIGateway()
+    delete = AsyncMock()
+    emit = AsyncMock()
+    with (
+        patch("app.gateway.routing_store.get_request", AsyncMock(return_value=None)),
+        patch("app.gateway.routing_store.delete_request", delete),
+        patch.object(OpenAIGateway, "_emit_error", emit),
+    ):
+        await gateway._finish_abandoned_request(
+            "r1", "qwen-7b", "ep-1", reason="Client disconnected"
+        )
+
+    delete.assert_not_awaited()
+    emit.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_stream_failure_before_placement_cleans_up_the_entry():
+    """`stream_request` used to raise before placement and leave the registry
+    entry (plus its heartbeat) behind forever."""
+    gateway = OpenAIGateway()
+    schedule = MagicMock()
+    with (
+        patch.object(OpenAIGateway, "_ensure_session", AsyncMock()),
+        patch.object(OpenAIGateway, "_broadcast_routing_event", AsyncMock()),
+        patch.object(
+            OpenAIGateway,
+            "_resolve_virtual",
+            AsyncMock(return_value=(None, {"qwen-7b": "no satisfying instance"}, None)),
+        ),
+        patch.object(OpenAIGateway, "_schedule_abandoned_request", schedule),
+    ):
+        gateway.session = object()  # type: ignore[assignment]
+        stream = gateway.stream_request("virtual-x", "/v1/chat/completions", {})
+        with pytest.raises(VirtualModelUnavailableError):
+            await stream.__anext__()
+
+    schedule.assert_called_once()
+    assert "no available target" in schedule.call_args.kwargs["reason"]
+
+
+@pytest.mark.anyio
+async def test_cancelled_stream_cleans_up_the_entry():
+    """A client that disconnects mid-stream cancels the task; the cleanup has to
+    be scheduled because every inline await would re-raise."""
+    gateway = OpenAIGateway()
+    schedule = MagicMock()
+
+    class _BlockingPost:
+        async def __aenter__(self):
+            await asyncio.Event().wait()  # never completes; cancellation lands here
+
+        async def __aexit__(self, *exc):  # pragma: no cover - not reached
+            return False
+
+    fake_session = SimpleNamespace(post=lambda *a, **k: _BlockingPost())
+
+    @asynccontextmanager
+    async def _ctx(*_a, **_k):
+        yield
+
+    instance = SimpleNamespace(
+        host_id="h1",
+        instance_id="i1",
+        model_alias="qwen-7b",
+        served_model_name="qwen-7b",
+        url="http://up",
+        api_key="k",
+    )
+    with (
+        patch.object(OpenAIGateway, "_ensure_session", AsyncMock()),
+        patch.object(OpenAIGateway, "_broadcast_routing_event", AsyncMock()),
+        patch.object(
+            OpenAIGateway,
+            "_resolve_virtual",
+            AsyncMock(return_value=(None, None, None)),
+        ),
+        patch.object(
+            OpenAIGateway, "_find_instance_or_retry", AsyncMock(return_value=instance)
+        ),
+        patch.object(OpenAIGateway, "_routing_context", _ctx),
+        patch.object(OpenAIGateway, "_schedule_abandoned_request", schedule),
+        patch("app.gateway.host_db.get_host", AsyncMock(return_value=None)),
+    ):
+        gateway.session = fake_session  # type: ignore[assignment]
+        stream = gateway.stream_request("qwen-7b", "/v1/chat/completions", {})
+        task = asyncio.create_task(stream.__anext__())
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    schedule.assert_called_once()
+    assert schedule.call_args.kwargs["reason"] == "Client disconnected"
+
+
+@pytest.mark.anyio
+async def test_heartbeat_drops_the_entry_at_its_ceiling(monkeypatch):
+    """When the terminal event never arrives, every touch succeeds — the ceiling
+    is what stops the entry (and this task) from living on."""
+    monkeypatch.setattr(settings, "active_request_heartbeat_s", 0.01)
+    monkeypatch.setattr(settings, "active_request_max_age_s", 0.05)
+    gateway = OpenAIGateway()
+    touch = AsyncMock(return_value=True)
+    delete = AsyncMock()
+    with (
+        patch("app.gateway.routing_store.touch_request", touch),
+        patch("app.gateway.routing_store.delete_request", delete),
+    ):
+        await asyncio.wait_for(gateway._request_heartbeat_loop("r1"), timeout=2)
+
+    delete.assert_awaited_once_with("r1")
+    assert touch.await_count == 0
+
+
+def test_liveness_invariant_rejects_a_stale_window_below_two_beats():
+    too_tight = Settings(
+        active_request_heartbeat_s=40.0,
+        active_request_stale_after_s=60.0,
+        active_request_max_age_s=2100.0,
+    )
+    assert "2 x ACTIVE_REQUEST_HEARTBEAT_S" in (
+        too_tight.liveness_invariant_error() or ""
+    )
+
+    ceiling_too_low = Settings(
+        active_request_heartbeat_s=20.0,
+        active_request_stale_after_s=60.0,
+        active_request_max_age_s=30.0,
+    )
+    assert "MAX_AGE_S" in (ceiling_too_low.liveness_invariant_error() or "")
+
+    healthy = Settings(
+        active_request_heartbeat_s=20.0,
+        active_request_stale_after_s=60.0,
+        active_request_max_age_s=2100.0,
+    )
+    assert healthy.liveness_invariant_error() is None
+
+
+@pytest.mark.anyio
+async def test_cancellation_before_placement_cleans_up_the_entry():
+    """The window between the start broadcast and the first placement step: the
+    entry exists and its heartbeat is beating, so a cancellation there used to
+    leave a phantom that only the 35-minute ceiling would reap."""
+    gateway = OpenAIGateway()
+    schedule = MagicMock()
+
+    async def _fake_broadcast(self, event, **_kwargs):
+        if event["type"] == WSMessageType.REQUEST_START:
+            # The real path starts the heartbeat right after create_request; a
+            # finished task is enough for the guard under test.
+            task = asyncio.get_running_loop().create_task(asyncio.sleep(0))
+            self._request_heartbeats[event["data"]["request_id"]] = task
+
+    with (
+        patch.object(OpenAIGateway, "_broadcast_routing_event", _fake_broadcast),
+        patch.object(
+            OpenAIGateway,
+            "_ensure_session",
+            AsyncMock(side_effect=asyncio.CancelledError),
+        ),
+        patch.object(OpenAIGateway, "_schedule_abandoned_request", schedule),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        await gateway.route_request("qwen-7b", "/v1/chat/completions", {})
+
+    schedule.assert_called_once()
+    assert schedule.call_args.kwargs["reason"] == "Client disconnected"

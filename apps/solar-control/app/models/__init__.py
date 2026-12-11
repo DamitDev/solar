@@ -149,6 +149,9 @@ from .routing_snapshot import (
     InstanceStateEntry as InstanceStateEntry,
 )
 from .routing_snapshot import (
+    ModelUserCount as ModelUserCount,
+)
+from .routing_snapshot import (
     RequestAggregates as RequestAggregates,
 )
 from .routing_snapshot import (

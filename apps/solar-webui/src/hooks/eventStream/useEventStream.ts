@@ -18,12 +18,15 @@ import { useEffect, useRef, useState, useCallback, useMemo } from 'react';
 import { io, Socket } from 'socket.io-client';
 import solarClient from '@/api/client';
 import { buildRegistry } from '@/hooks/eventStream/eventHandlers/registry';
+import { applyRoutingSnapshot } from '@/hooks/eventStream/eventHandlers/instanceState';
 import type { DispatchContext, RegisteredHandler } from '@/hooks/eventStream/eventHandlers/types';
 import {
   ApiEndpoint,
   ApiKey,
+  DEFAULT_INSTANCE_STATE_STALE_MS,
   MemoryInfo,
   LogMessage,
+  ModelUserCount,
   PendingHost,
   Intent,
   ActiveJobSummary,
@@ -44,6 +47,7 @@ export type { InstanceStateData, RoutingState, RoutingStateAggregates, GatewayRe
 export type WSMessageType =
   | 'initial_status'
   | 'routing_snapshot'
+  | 'routing_concurrency'
   | 'host_status'
   | 'host_pending'
   | 'host_pending_removed'
@@ -119,6 +123,9 @@ export interface RoutingEventData {
   resolved_model?: string;
   endpoint?: string;
   endpoint_id?: string;
+  /** API key identity, present on request_start (null for management traffic). */
+  api_key_id?: string | null;
+  api_key_name?: string | null;
   host_id?: string;
   host_name?: string;
   instance_id?: string;
@@ -170,6 +177,10 @@ export interface RequestState {
   timestamp: string;
   stream?: boolean;
   client_ip?: string;
+  /** API key that started the request: null means management traffic, absent
+   *  means the control plane did not report an identity at all. */
+  api_key_id?: string | null;
+  api_key_name?: string | null;
   removing?: boolean;
 }
 
@@ -195,6 +206,13 @@ const DEFAULT_FILTER: GatewayFilter = {
   endpoint_id: null,
 };
 
+/**
+ * How long the client waits for the connect-time snapshot before asking for a
+ * fresh one, and then before falling back to REST. Long enough not to race a
+ * slow snapshot on a busy fleet, short enough to repair a lost one promptly.
+ */
+const SNAPSHOT_WATCHDOG_MS = 30_000;
+
 export function useEventStream(handlers: EventHandlers = {}) {
   const [isConnected, setIsConnected] = useState(false);
   const [hosts, setHosts] = useState<Map<string, HostStatusData>>(new Map());
@@ -217,6 +235,13 @@ export function useEventStream(handlers: EventHandlers = {}) {
   // view's load bars and totals, so they stay consistent fleet-wide instead of
   // being re-derived from the transient client Map.
   const [aggregates, setAggregates] = useState<RoutingStateAggregates | null>(null);
+  // Cluster-wide in-flight counts per model and API key, pushed by the server as
+  // absolute state. The routing page renders these instead of counting the
+  // browser's own request Map, which is only ever a partial view.
+  const [concurrency, setConcurrency] = useState<Record<string, ModelUserCount[]>>({});
+  // One freshness rule for instance state, owned by the server and advertised
+  // in every snapshot; the client only ages local deltas with it.
+  const [instanceStateStaleMs, setInstanceStateStaleMs] = useState<number>(DEFAULT_INSTANCE_STATE_STALE_MS);
 
   const socketRef = useRef<Socket | null>(null);
   const handlersRef = useRef(handlers);
@@ -290,8 +315,10 @@ export function useEventStream(handlers: EventHandlers = {}) {
 
   /**
    * Subscribe to fresh authoritative snapshots. `handleRoutingSnapshot` runs
-   * these after applying the snapshot, so consumers (e.g. the Routing page's
-   * ticker backfill) react to the same state the view just reset to. Returns an
+   * these after applying a snapshot, so any consumer that needs the same base
+   * the view just reset to can react without re-parsing the event. Nothing in
+   * the Routing page uses it today (the ticker reads the request Map); it is
+   * kept because it is part of the context's public surface. Returns an
    * unsubscribe that drops the listener.
    */
   const registerRoutingSnapshotHandler = useCallback((listener: (snapshot: RoutingState) => void) => {
@@ -320,6 +347,8 @@ export function useEventStream(handlers: EventHandlers = {}) {
       setEndpoints,
       setApiKeys,
       setAggregates,
+      setConcurrency,
+      setInstanceStateStaleMs,
       awaitingSnapshotRef,
       gatewayFilterRef,
       handlersRef,
@@ -362,6 +391,7 @@ export function useEventStream(handlers: EventHandlers = {}) {
 
   useEffect(() => {
     let socket: Socket | null = null;
+    let disposeWatchdog: (() => void) | undefined;
 
     const connect = () => {
       const baseUrl = solarClient.getControlSocketIOUrl();
@@ -390,6 +420,42 @@ export function useEventStream(handlers: EventHandlers = {}) {
       socketRef.current = socket;
       const webuiSocket = socket;
 
+      // The delta gate holds until a snapshot lands. If the connect-time
+      // snapshot never arrives (dropped frame, server hiccup), ask for one and
+      // then fall back to REST — either path applies the same reset and
+      // disarms the gate, so the page cannot sit on a stale base forever.
+      let watchdog: ReturnType<typeof setInterval> | undefined;
+      let misses = 0;
+      const stopWatchdog = () => {
+        if (watchdog !== undefined) {
+          clearInterval(watchdog);
+          watchdog = undefined;
+        }
+      };
+      const startWatchdog = () => {
+        stopWatchdog();
+        misses = 0;
+        watchdog = setInterval(() => {
+          if (!awaitingSnapshotRef.current) {
+            stopWatchdog();
+            return;
+          }
+          misses += 1;
+          if (misses === 1) {
+            console.warn('EventStream: no snapshot yet, requesting one');
+            webuiSocket.emit('request_snapshot');
+            return;
+          }
+          solarClient
+            .getRoutingState()
+            .then((snap) => applyRoutingSnapshot(snap, ctx))
+            .catch((err) => {
+              console.warn('EventStream: snapshot fallback failed', err);
+            });
+        }, SNAPSHOT_WATCHDOG_MS);
+      };
+      disposeWatchdog = stopWatchdog;
+
       webuiSocket.on('connect', () => {
         console.log('EventStream: Connected');
         setIsConnected(true);
@@ -397,11 +463,13 @@ export function useEventStream(handlers: EventHandlers = {}) {
         // before this `connect` event fires, and the snapshot
         // wholesale-replaces requests, instance states, endpoints, and
         // aggregates itself.
+        startWatchdog();
       });
 
       webuiSocket.on('disconnect', (reason) => {
         console.log('EventStream: Disconnected', reason);
         setIsConnected(false);
+        stopWatchdog();
         // From here until the fresh snapshot lands on the next connection the
         // local state is a stale base — gate the deltas again.
         awaitingSnapshotRef.current = true;
@@ -421,6 +489,7 @@ export function useEventStream(handlers: EventHandlers = {}) {
 
       bindEvent('initial_status', (payload) => ({ type: 'initial_status', data: payload }));
       bindEvent('routing_snapshot', (payload) => ({ type: 'routing_snapshot', data: payload }));
+      bindEvent('routing_concurrency', (payload) => ({ type: 'routing_concurrency', data: payload }));
       bindEvent('host_status', (payload) => ({ type: 'host_status', data: payload }));
       bindEvent('host_pending', (payload) => ({ type: 'host_pending', data: payload }));
       bindEvent('host_pending_removed', (payload) => ({ type: 'host_pending_removed', data: payload }));
@@ -480,13 +549,14 @@ export function useEventStream(handlers: EventHandlers = {}) {
     connect();
 
     return () => {
+      disposeWatchdog?.();
       if (socket) {
         socket.disconnect();
         socket.removeAllListeners();
       }
       socketRef.current = null;
     };
-  }, [handleEvent]);
+  }, [handleEvent, ctx]);
 
   // Helper to get logs for a specific instance
   const getInstanceLogs = useCallback(
@@ -556,6 +626,8 @@ export function useEventStream(handlers: EventHandlers = {}) {
     endpoints,
     apiKeys,
     aggregates,
+    concurrency,
+    instanceStateStaleMs,
     getInstanceLogs,
     getInstanceState,
     getPullProgress,

@@ -73,7 +73,6 @@ const emptyAggregates = (over: Partial<RoutingStateAggregates> = {}): RoutingSta
 const build = (overrides: Partial<Parameters<typeof buildFlowGraph>[0]> = {}) =>
   buildFlowGraph({
     hosts,
-    requests: [],
     endpoints,
     getInstanceState: noState,
     aggregates: emptyAggregates(),
@@ -147,7 +146,6 @@ describe('buildFlowGraph', () => {
   it('drops the underlying model when the alias already says it', () => {
     const graph = buildFlowGraph({
       hosts: [host('h1', 'alpha', [instance('i1', 'qwen3.6:35b')])],
-      requests: [],
       endpoints,
       getInstanceState: noState,
       aggregates: emptyAggregates(),
@@ -192,20 +190,21 @@ describe('buildFlowGraph', () => {
     expect(graph.edges.find((edge) => edge.target === modelNodeId('chat'))!.inFlight).toBe(1);
   });
 
-  it('marks a hop carrying failures as an error, not as traffic', () => {
+  it('leaves failures out of the graph entirely: /gateway owns that surface', () => {
     const graph = build({
       expanded: new Set(['chat']),
-      requests: [request({ status: 'error', endpoint_id: 'e1', host_id: 'h1', instance_id: 'i1' })],
     });
 
     const edge = graph.edges.find((candidate) => candidate.target === hostNodeId('chat', 'h1'))!;
-    expect(edge).toMatchObject({ errors: 1, inFlight: 0, tone: 'error' });
+    // An error request carries no load and paints nothing red: the hop reads as
+    // the idle/ready hop it is, and /gateway keeps the failure.
+    expect(edge.inFlight).toBe(0);
+    expect(edge.tone).not.toBe('error');
   });
 
   it('separates a model with no running instance from one that is simply quiet', () => {
     const graph = buildFlowGraph({
       hosts: [host('h1', 'alpha', [instance('i1', 'chat'), instance('i2', 'dead', 'dead', 'failed')])],
-      requests: [],
       endpoints,
       getInstanceState: noState,
       aggregates: emptyAggregates(),
@@ -218,7 +217,6 @@ describe('buildFlowGraph', () => {
   it('collapses several instances of one model on one host into a single hop', () => {
     const graph = buildFlowGraph({
       hosts: [host('h1', 'alpha', [instance('i1', 'chat'), instance('i2', 'chat')])],
-      requests: [],
       endpoints,
       getInstanceState: noState,
       aggregates: emptyAggregates(),
@@ -232,7 +230,6 @@ describe('buildFlowGraph', () => {
   it('reports the worst instance status on the host, so a failure is visible', () => {
     const graph = buildFlowGraph({
       hosts: [host('h1', 'alpha', [instance('i1', 'chat'), instance('i2', 'chat', 'chat', 'failed')])],
-      requests: [],
       endpoints,
       getInstanceState: noState,
       aggregates: emptyAggregates(),
@@ -245,7 +242,6 @@ describe('buildFlowGraph', () => {
   it('prefers a busy instance when reporting host state', () => {
     const graph = buildFlowGraph({
       hosts: [host('h1', 'alpha', [instance('i1', 'chat'), instance('i2', 'chat')])],
-      requests: [],
       endpoints,
       getInstanceState: (_h, id) => ({ busy: id === 'i2', decode_tps: id === 'i2' ? 30 : 0 }) as InstanceStateData,
       aggregates: emptyAggregates(),
@@ -281,7 +277,6 @@ describe('buildFlowGraph snapshot aggregates', () => {
   it('weights the hops and gateway from the aggregates', () => {
     const graph = buildFlowGraph({
       hosts,
-      requests: [],
       endpoints,
       getInstanceState: noState,
       aggregates,
@@ -295,14 +290,12 @@ describe('buildFlowGraph snapshot aggregates', () => {
     expect(graph.nodes.find((node) => node.id === GATEWAY_NODE_ID)!.data).toMatchObject({
       queued: 1,
       processing: 4,
-      errored: 1,
     });
   });
 
-  it('keeps per-hop error tone from the request Map even with aggregates', () => {
+  it('ignores error requests when weighting the hops', () => {
     const graph = buildFlowGraph({
       hosts,
-      requests: [request({ status: 'error', endpoint_id: 'e1', host_id: 'h1', instance_id: 'i1' })],
       endpoints,
       getInstanceState: noState,
       aggregates,
@@ -310,19 +303,31 @@ describe('buildFlowGraph snapshot aggregates', () => {
     });
 
     const edge = graph.edges.find((candidate) => candidate.target === hostNodeId('chat', 'h1'))!;
-    expect(edge).toMatchObject({ inFlight: 2, errors: 1, tone: 'error' });
+    expect(edge).toMatchObject({ inFlight: 2, tone: 'active' });
   });
 
-  it('does not double-count the aggregate errored total from error requests', () => {
+  it('renders per-user concurrency on the model node', () => {
     const graph = buildFlowGraph({
       hosts,
-      requests: [request({ status: 'error', endpoint_id: 'e1' })],
       endpoints,
       getInstanceState: noState,
       aggregates,
+      concurrency: {
+        chat: [
+          { api_key_id: 'k1', api_key_name: 'team-alpha', count: 2 },
+          { api_key_id: null, api_key_name: null, count: 1 },
+        ],
+      },
     });
 
-    expect(graph.nodes.find((node) => node.id === GATEWAY_NODE_ID)!.data).toMatchObject({ errored: 1 });
+    expect(graph.nodes.find((node) => node.id === modelNodeId('chat'))!.data).toMatchObject({
+      users: [
+        { label: 'team-alpha', count: 2 },
+        { label: 'management key', count: 1 },
+      ],
+    });
+    // A model with no per-user counts renders no user chips at all.
+    expect(graph.nodes.find((node) => node.id === modelNodeId('embed'))!.data).toMatchObject({ users: [] });
   });
 });
 
@@ -334,7 +339,6 @@ describe('buildFlowGraph fan-out cap', () => {
   const buildWide = (overrides: Partial<Parameters<typeof buildFlowGraph>[0]> = {}) =>
     buildFlowGraph({
       hosts: wide,
-      requests: [],
       endpoints,
       getInstanceState: noState,
       aggregates: emptyAggregates(),
@@ -386,14 +390,13 @@ describe('buildFlowGraph fan-out cap', () => {
     const graph = buildWide({ aggregates: emptyAggregates({ by_instance, by_host }) });
     const edge = graph.edges.find((candidate) => candidate.target === overflowNodeId('chat'))!;
 
-    expect(edge).toMatchObject({ inFlight: 4, errors: 0, tone: 'active' });
+    expect(edge).toMatchObject({ inFlight: 4, tone: 'active' });
     expect(graph.nodes.find((node) => node.id === overflowNodeId('chat'))!.data).toMatchObject({ inFlight: 4 });
   });
 
   it('shows every host when asked for one model only', () => {
     const graph = buildFlowGraph({
       hosts: [...wide, host('hx', 'other', [instance('ix', 'embed')])],
-      requests: [],
       endpoints,
       getInstanceState: noState,
       aggregates: emptyAggregates(),

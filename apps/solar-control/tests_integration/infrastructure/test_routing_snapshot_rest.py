@@ -36,10 +36,13 @@ async def test_routing_state_rest_mirrors_seeded_stores(
     states = InstanceStatesStore()
 
     try:
+        # The snapshot aggregates endpoint load by endpoint *record id* (what
+        # the graph's endpoint nodes are keyed by), not by the API path.
         await requests.create_request(
             "req-queued",
             model="m-a",
             endpoint="/v1",
+            endpoint_id="ep-a",
             client_ip="1.1.1.1",
             timestamp="ts",
         )
@@ -47,6 +50,7 @@ async def test_routing_state_rest_mirrors_seeded_stores(
             "req-processing",
             model="m-b",
             endpoint="/v2",
+            endpoint_id="ep-b",
             client_ip="2.2.2.2",
             timestamp="ts",
         )
@@ -105,7 +109,7 @@ async def test_routing_state_rest_mirrors_seeded_stores(
         assert agg["by_instance"] == {"host-a:inst-1": 1}
         assert agg["by_host"] == {"host-a": 1}
         assert agg["by_model"] == {"m-a": 1, "m-b": 1}
-        assert agg["by_endpoint"] == {"/v1": 1, "/v2": 1}
+        assert agg["by_endpoint"] == {"ep-a": 1, "ep-b": 1}
 
         istates = {(e["host_id"], e["instance_id"]): e for e in body["instance_states"]}
         assert istates[("host-a", "inst-1")]["data"] == {"load": 0.5}

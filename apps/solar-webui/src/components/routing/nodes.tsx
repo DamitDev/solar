@@ -49,12 +49,33 @@ function NodeBox({
   );
 }
 
-/** Connection points only; React Flow needs them to anchor edges. */
+/**
+ * Connection point only; React Flow needs one to anchor edges.
+ *
+ * Deliberately a single, vertically centred port per side: every edge into a
+ * box lands on the same point, so a fan of five lines reads as one bundle with
+ * one arrowhead instead of five heads crowding the border. The port is
+ * invisible — it is an anchor, not a UI affordance.
+ */
+const PORT_STYLE = {
+  opacity: 0,
+  width: 1,
+  height: 1,
+  minWidth: 1,
+  minHeight: 1,
+  border: 'none',
+  background: 'transparent',
+} as const;
+
 function Ports({ source = true, target = true }: { source?: boolean; target?: boolean }) {
   return (
     <>
-      {target && <Handle type="target" position={Position.Left} isConnectable={false} />}
-      {source && <Handle type="source" position={Position.Right} isConnectable={false} />}
+      {target && (
+        <Handle type="target" position={Position.Left} isConnectable={false} style={{ ...PORT_STYLE, left: -0.5 }} />
+      )}
+      {source && (
+        <Handle type="source" position={Position.Right} isConnectable={false} style={{ ...PORT_STYLE, right: -0.5 }} />
+      )}
     </>
   );
 }
@@ -85,7 +106,6 @@ export const EndpointNode = memo(({ data }: Props<EndpointNodeData>) => (
       ) : (
         <span className="text-nord-4">idle</span>
       )}
-      {data.errors > 0 && <span className="text-nord-11">{data.errors} failed</span>}
     </div>
   </NodeBox>
 ));
@@ -123,21 +143,24 @@ function Row({ label, value, tone }: { label: string; value: number | string; to
 
 export const ModelNode = memo(({ data }: Props<ModelNodeData>) => {
   const degraded = data.running === 0 && data.instances > 0;
+  const usersTitle = data.users.length
+    ? `${data.alias} — ${data.users.map((user) => `${user.label} ×${user.count}`).join(', ')}`
+    : data.model
+      ? `${data.alias} (${data.model})`
+      : data.alias;
   return (
     <NodeBox
       kind="model"
       dimmed={data.dimmed}
       selected={data.selected}
-      title={data.model ? `${data.alias} (${data.model})` : data.alias}
+      title={usersTitle}
       className={cn(
         'px-2.5 py-2',
-        data.errors > 0
-          ? 'border-nord-11/60 bg-nord-11/10'
-          : data.inFlight > 0
-            ? 'border-nord-10 bg-nord-10/15'
-            : degraded
-              ? 'border-nord-3 bg-nord-1'
-              : 'border-nord-3 bg-nord-2',
+        data.inFlight > 0
+          ? 'border-nord-10 bg-nord-10/15'
+          : degraded
+            ? 'border-nord-3 bg-nord-1'
+            : 'border-nord-3 bg-nord-2',
       )}
     >
       <Ports />
@@ -151,7 +174,6 @@ export const ModelNode = memo(({ data }: Props<ModelNodeData>) => {
         {data.inFlight > 0 && (
           <span className="text-[10px] px-1 rounded bg-nord-10 text-nord-6 tabular-nums shrink-0">{data.inFlight}</span>
         )}
-        {data.errors > 0 && <AlertTriangle size={11} className="text-nord-11 shrink-0" />}
       </div>
 
       {data.model && <div className="text-[10px] text-nord-4 truncate mt-0.5 pl-[18px]">{data.model}</div>}
@@ -164,6 +186,17 @@ export const ModelNode = memo(({ data }: Props<ModelNodeData>) => {
           on {data.hosts} {data.hosts === 1 ? 'host' : 'hosts'}
         </span>
       </div>
+
+      {data.users.length > 0 && (
+        <div className="mt-1 pl-[18px] flex items-center gap-1 min-w-0 text-[10px] tabular-nums">
+          {data.users.slice(0, 2).map((user) => (
+            <span key={`${user.label}-${user.count}`} className="truncate rounded bg-nord-3/70 px-1 text-nord-5">
+              {user.label} ×{user.count}
+            </span>
+          ))}
+          {data.users.length > 2 && <span className="text-nord-4 shrink-0">+{data.users.length - 2}</span>}
+        </div>
+      )}
     </NodeBox>
   );
 });

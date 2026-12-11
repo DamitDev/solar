@@ -3,14 +3,24 @@
 All operations are atomic to ensure consistency across replicas.
 
 Also hosts a per-request active registry (``REQ_PREFIX``), the server-authoritative
-source for the WebUI's active-request view. Each in-flight request is stored keyed
-by ``request_id`` and removed when a terminal event (success/error) arrives.
+source for the WebUI's active-request view. Each in-flight request is a Redis hash
+keyed by ``request_id`` and removed when a terminal event (success/error) arrives.
 Because the registry lives in shared Redis, a terminal event on any replica
-removes the entry regardless of which replica created it (cross-pod delete), and
-the TTL self-heals state for replicas that crash mid-request.
+removes the entry regardless of which replica created it (cross-pod delete).
+
+Liveness is a heartbeat, not a fixed TTL: the replica handling the request writes
+``last_seen_at`` every ``ACTIVE_REQUEST_HEARTBEAT_S`` and refreshes the TTL, so a
+long generation never expires mid-flight while a crashed replica's entries die
+within a few heartbeats. The hash layout (rather than one JSON string) is what
+lets the heartbeat and a ``request_routed`` merge write disjoint fields without
+a read-modify-write race.
+
+The ``v2`` prefix deliberately leaves pre-heartbeat string entries behind: they
+expire on their own TTL and are never read as hashes.
 """
 
 import json
+from datetime import datetime, timezone
 from typing import Any
 
 from .connection import redis_client
@@ -18,10 +28,41 @@ from .connection import redis_client
 ACTIVE_PREFIX = "solar:active:"
 WEIGHT_PREFIX = "solar:weight:"
 RR_PREFIX = "solar:rr:"
-REQ_PREFIX = "solar:active-req:"
+REQ_PREFIX = "solar:active-req:v2:"
 
 # TTL for active counters - auto-cleanup if a replica crashes mid-request
 ACTIVE_TTL_S = 300
+
+# Per-request registry TTL. Refreshed by the heartbeat; three beats of slack so a
+# busy event loop or a slow Redis round-trip cannot drop a live request.
+REQ_TTL_S = 90
+
+# Only touch an entry that still exists: a heartbeat that re-created a key after
+# a terminal delete on another replica would resurrect a ghost.
+_TOUCH_SCRIPT = """
+if redis.call('exists', KEYS[1]) == 1 then
+    redis.call('hset', KEYS[1], 'last_seen_at', ARGV[1])
+    redis.call('expire', KEYS[1], ARGV[2])
+    return 1
+end
+return 0
+"""
+
+# Same guard for a routed/rerouted merge: a check-then-write pair here can
+# interleave with a terminal delete on another replica and re-create a hash that
+# has no model, timestamp or last_seen_at — a ghost the builder would publish as
+# a processing request with no model attached.
+_UPDATE_SCRIPT = """
+if redis.call('exists', KEYS[1]) == 1 then
+    local fields = cjson.decode(ARGV[1])
+    for field, value in pairs(fields) do
+        redis.call('hset', KEYS[1], field, value)
+    end
+    redis.call('expire', KEYS[1], ARGV[2])
+    return 1
+end
+return 0
+"""
 
 
 class RoutingStore:
@@ -122,25 +163,34 @@ class RoutingStore:
     def _req_key(request_id: str) -> str:
         return f"{REQ_PREFIX}{request_id}"
 
+    @classmethod
+    def request_key(cls, request_id: str) -> str:
+        """Public form of the registry key.
+
+        Used by out-of-repo tooling (the demo/seed scripts) that needs to read or
+        age an entry directly; nothing in this package calls it.
+        """
+        return cls._req_key(request_id)
+
     @staticmethod
     async def _req_write(
         request_id: str, data: dict[str, Any], *, ttl: int | None = None
     ) -> None:
-        """Persist ``data`` for ``request_id`` and refresh its TTL.
+        """Merge ``data`` into the registry hash and refresh its TTL.
 
-        The TTL mirrors ``ACTIVE_TTL_S`` so a replica that crashes mid-request
-        expires its entry instead of showing a stuck 'processing' request.
+        ``None`` values are dropped rather than written: HSET has no null, and a
+        missing field already reads back as "unset" (management traffic, for
+        example, legitimately has no API key id).
         """
         r = redis_client()
         key = RoutingStore._req_key(request_id)
+        fields = {k: str(v) for k, v in data.items() if v is not None}
+        # The key carries the id, but the hash repeats it: list_requests() reads
+        # hashes, and the snapshot projection needs request_id on each entry.
+        fields["request_id"] = request_id
         pipe = r.pipeline()
-        # The key carries the id, but the payload must repeat it:
-        # list_requests() returns only values, and the snapshot projection
-        # needs request_id on each entry for WebUI reconciliation.
-        payload = dict(data)
-        payload["request_id"] = request_id
-        pipe.set(key, json.dumps(payload))
-        pipe.expire(key, ttl or ACTIVE_TTL_S)
+        pipe.hset(key, mapping=fields)
+        pipe.expire(key, ttl or REQ_TTL_S)
         await pipe.execute()
 
     async def create_request(
@@ -151,16 +201,33 @@ class RoutingStore:
         endpoint: str,
         client_ip: str,
         timestamp: str,
+        endpoint_id: str | None = None,
+        api_key_id: str | None = None,
+        api_key_name: str | None = None,
+        deadline: str | None = None,
         ttl: int | None = None,
     ) -> None:
-        """Record an in-flight request when it starts (``request_start``)."""
+        """Record an in-flight request when it starts (``request_start``).
+
+        ``endpoint_id`` is the endpoint record the request arrived on; the graph
+        aggregates load per endpoint node, so the id (not the API path) is what
+        it needs. ``api_key_id``/``api_key_name`` are the request's identity:
+        management traffic legitimately has neither. ``deadline`` is the absolute
+        ceiling that bounds an entry whose terminal event never arrives; without
+        it a heartbeat that keeps succeeding keeps the entry alive indefinitely.
+        """
         await self._req_write(
             request_id,
             {
                 "model": model,
                 "endpoint": endpoint,
+                "endpoint_id": endpoint_id,
                 "client_ip": client_ip,
                 "timestamp": timestamp,
+                "api_key_id": api_key_id,
+                "api_key_name": api_key_name,
+                "deadline": deadline,
+                "last_seen_at": timestamp,
             },
             ttl=ttl,
         )
@@ -174,30 +241,57 @@ class RoutingStore:
         instance_id: str | None = None,
         resolved_model: str | None = None,
         attempt: int | None = None,
+        endpoint_id: str | None = None,
+        ttl: int | None = None,
     ) -> dict[str, Any] | None:
         """Merge routing details (host/instance/resolved_model/attempt) into an
-        in-flight request (``request_routed`` / ``request_reroute``)."""
+        in-flight request (``request_routed`` / ``request_reroute``).
+
+        The merge is a Lua script rather than exists-then-write, because the
+        terminal delete can land between the two and leave a hash with only the
+        routed fields — no model, no timestamp, no heartbeat — which the snapshot
+        would then publish as a processing request with no model.
+        """
         r = redis_client()
         key = self._req_key(request_id)
-        raw = await r.get(key)
-        if raw is None:
+        fields = {
+            field: str(value)
+            for field, value in {
+                "host_id": host_id,
+                "host_name": host_name,
+                "instance_id": instance_id,
+                "resolved_model": resolved_model,
+                "attempt": attempt,
+                "endpoint_id": endpoint_id,
+            }.items()
+            if value is not None
+        }
+        if not fields:
+            return await self.get_request(request_id)
+        merged = await r.eval(
+            _UPDATE_SCRIPT,
+            1,
+            key,
+            json.dumps(fields),
+            ttl or REQ_TTL_S,
+        )
+        if not merged:
             return None
-        try:
-            data = json.loads(raw)
-        except (ValueError, TypeError):
-            return None
-        if host_id is not None:
-            data["host_id"] = host_id
-        if host_name is not None:
-            data["host_name"] = host_name
-        if instance_id is not None:
-            data["instance_id"] = instance_id
-        if resolved_model is not None:
-            data["resolved_model"] = resolved_model
-        if attempt is not None:
-            data["attempt"] = attempt
-        await self._req_write(request_id, data)
-        return data
+        return await self.get_request(request_id)
+
+    async def touch_request(self, request_id: str, *, ttl: int | None = None) -> bool:
+        """Heartbeat a live request: refresh ``last_seen_at`` and the TTL.
+
+        Returns False when the entry is gone (terminal event handled on another
+        replica, or already expired). The check-and-write is a Lua script so a
+        racing terminal delete can never be undone by this write.
+        """
+        r = redis_client()
+        now = datetime.now(timezone.utc).isoformat()
+        touched = await r.eval(
+            _TOUCH_SCRIPT, 1, self._req_key(request_id), now, ttl or REQ_TTL_S
+        )
+        return bool(touched)
 
     async def delete_request(self, request_id: str) -> None:
         """Remove an in-flight request on a terminal event
@@ -209,33 +303,50 @@ class RoutingStore:
         r = redis_client()
         await r.delete(self._req_key(request_id))
 
+    @staticmethod
+    def _decode(row: dict[str, Any]) -> dict[str, Any]:
+        """Normalise a hash row to the entry shape the snapshot expects."""
+        entry: dict[str, Any] = dict(row)
+        attempt = entry.get("attempt")
+        if attempt in (None, ""):
+            entry.pop("attempt", None)
+        else:
+            try:
+                entry["attempt"] = int(attempt)
+            except (TypeError, ValueError):
+                entry.pop("attempt", None)
+        for field in ("endpoint_id", "api_key_id", "api_key_name"):
+            if entry.get(field) == "":
+                entry[field] = None
+        return entry
+
     async def get_request(self, request_id: str) -> dict[str, Any] | None:
         """Read the live registry entry for ``request_id``, or None."""
         r = redis_client()
-        raw = await r.get(self._req_key(request_id))
-        if raw is None:
+        row = await r.hgetall(self._req_key(request_id))
+        if not row:
             return None
-        try:
-            return json.loads(raw)
-        except (ValueError, TypeError):
-            return None
+        entry = self._decode(row)
+        entry.setdefault("request_id", request_id)
+        return entry
 
     async def list_requests(self) -> list[dict[str, Any]]:
         """Return every live in-flight request entry (used by snapshotting)."""
         r = redis_client()
         keys = [key async for key in r.scan_iter(match=f"{REQ_PREFIX}*")]
         if not keys:
-            # mget() requires at least one key; an empty registry is the
-            # steady state, not an error.
+            # An empty registry is the steady state, not an error.
             return []
-        values = await r.mget(keys)
+        pipe = r.pipeline()
+        for key in keys:
+            pipe.hgetall(key)
+        rows = await pipe.execute()
         entries: list[dict[str, Any]] = []
-        for raw in values:
-            if raw is None:
+        for key, row in zip(keys, rows):
+            if not row:
+                # Expired between SCAN and HGETALL; nothing to report.
                 continue
-            try:
-                parsed = json.loads(raw)
-            except (ValueError, TypeError):
-                continue
-            entries.append(parsed)
+            entry = self._decode(row)
+            entry.setdefault("request_id", key[len(REQ_PREFIX) :])
+            entries.append(entry)
         return entries

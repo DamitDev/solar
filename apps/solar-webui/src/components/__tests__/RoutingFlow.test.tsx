@@ -53,6 +53,8 @@ const eventStream = {
   getInstanceState: () => null,
   endpoints: [] as ApiEndpoint[],
   isConnected: true,
+  concurrency: {} as Record<string, { api_key_id: string | null; api_key_name: string | null; count: number }[]>,
+  instanceStateStaleMs: 60_000,
 };
 
 const routingEvents = {
@@ -138,6 +140,7 @@ beforeEach(() => {
   routingEvents.requests = new Map();
   routingEvents.aggregates = null;
   routingEvents.snapshotListener = null;
+  eventStream.concurrency = {};
   instancesHook.hosts = [
     host('h1', 'alpha', [instance('i1', 'chat', 'qwen3.6:35b'), instance('i2', 'embed', 'iris:110m')]),
     host('h2', 'beta', [instance('i3', 'chat', 'qwen3.6:35b')]),
@@ -442,49 +445,43 @@ describe('RoutingFlow at fleet scale', () => {
   });
 });
 
-describe('RoutingFlow ticker backfill', () => {
-  function spyRecentEvents(items: unknown[]) {
-    vi.spyOn(solarClient, 'getRecentGatewayEvents').mockResolvedValue({
-      from: '2026-08-13T11:00:00Z',
-      to: '2026-08-13T12:00:00Z',
-      types: ['request_error'],
-      items: items as never[],
-    });
-  }
+describe('RoutingFlow ticker', () => {
+  it('never backfills terminal error history: /gateway owns that surface', async () => {
+    const spy = vi.spyOn(solarClient, 'getRecentGatewayEvents');
+    await renderPage();
+    await waitFor(() => expect(nodeIds()).toContain('model:chat'));
+    act(() => routingEvents.snapshotListener?.({}));
 
-  it('backfills recent terminal events after a connected snapshot so the ticker is not empty', async () => {
-    spyRecentEvents([
-      { type: 'request_error', timestamp: '2026-08-13T12:00:00Z', data: { request_id: 'f1', model: 'chat' } },
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it('renders no API error surface even when the aggregates carry failures', async () => {
+    // /gateway owns request_error/request_reroute; this page must not grow a
+    // second, contradicting error readout.
+    routingEvents.aggregates = {
+      by_instance: {},
+      by_host: {},
+      by_model: {},
+      by_endpoint: {},
+      queued: 0,
+      processing: 2,
+      errored: 7,
+    };
+    await renderPage();
+
+    expect(screen.queryByText(/Failed/i)).toBeNull();
+    expect(screen.queryByText(/Errors/i)).toBeNull();
+    expect(screen.queryByText(/^7$/)).toBeNull();
+  });
+
+  it('lists live requests with their API key label', async () => {
+    routingEvents.requests = new Map([
+      ['r1', liveRequest({ model: 'chat', api_key_id: 'k1', api_key_name: 'team-alpha' })],
     ]);
     await renderPage();
     await waitFor(() => expect(nodeIds()).toContain('model:chat'));
 
-    act(() => routingEvents.snapshotListener?.({}));
-
-    await waitFor(() => expect(solarClient.getRecentGatewayEvents).toHaveBeenCalled());
-    expect(within(screen.getByTestId('request-ticker')).getAllByText('chat', { exact: false }).length).toBeGreaterThan(
-      0,
-    );
-  });
-
-  it('backfills terminal history from the fallback snapshot while the socket is down', async () => {
-    spyGetRoutingState(
-      [endpoint('e1', 'prod')],
-      [{ request_id: 'live', model: 'chat', host_id: 'h1', instance_id: 'i1', status: 'processing' }],
-    );
-    spyRecentEvents([
-      { type: 'request_error', timestamp: '2026-08-13T12:00:00Z', data: { request_id: 'f1', model: 'chat' } },
-    ]);
-    setConnected(false);
-    vi.useFakeTimers();
-    await renderPage();
-    await act(async () => void vi.advanceTimersByTime(10000));
-    await act(() => Promise.resolve());
-    vi.useRealTimers();
-
-    expect(solarClient.getRoutingState).toHaveBeenCalled();
-    await waitFor(() => expect(solarClient.getRecentGatewayEvents).toHaveBeenCalled());
     const ticker = screen.getByTestId('request-ticker');
-    expect(within(ticker).getAllByText('chat', { exact: false }).length).toBeGreaterThan(0);
+    expect(within(ticker).getByText(/team-alpha/)).toBeInTheDocument();
   });
 });

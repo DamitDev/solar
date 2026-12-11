@@ -1,9 +1,13 @@
 """Tests for the per-request active registry on ``RoutingStore``.
 
 The store runs against a dict-based fake Redis (the store itself is the real
-``RoutingStore``). The fake records every ``expire`` issued so tests can assert
-a TTL is applied on write and that a terminal delete actually removes the entry
+``RoutingStore``). The fake records every ``expire`` issued so tests can assert a
+TTL is applied on write and refreshed by the heartbeat, that the heartbeat cannot
+resurrect a deleted entry, and that a terminal delete removes the entry
 regardless of who created it (cross-pod delete semantics).
+
+Entries are Redis hashes, which is what lets the heartbeat and a
+``request_routed`` merge write disjoint fields without a read-modify-write race.
 """
 
 from __future__ import annotations
@@ -13,8 +17,8 @@ from typing import Any
 import pytest
 
 from app.redis_state.routing import (
-    ACTIVE_TTL_S,
     REQ_PREFIX,
+    REQ_TTL_S,
     RoutingStore,
 )
 
@@ -24,8 +28,12 @@ class _FakePipeline:
         self._redis = redis
         self._ops: list[tuple[Any, ...]] = []
 
-    def set(self, key, value):
-        self._ops.append(("set", key, value))
+    def hset(self, key, mapping=None, **kwargs):
+        self._ops.append(("hset", key, mapping or {}))
+        return self
+
+    def hgetall(self, key):
+        self._ops.append(("hgetall", key))
         return self
 
     def expire(self, key, ttl):
@@ -33,37 +41,72 @@ class _FakePipeline:
         return self
 
     async def execute(self):
+        results = []
         for op in self._ops:
             kind = op[0]
-            if kind == "set":
-                await self._redis.set(op[1], op[2])
+            if kind == "hset":
+                results.append(await self._redis.hset(op[1], op[2]))
+            elif kind == "hgetall":
+                results.append(await self._redis.hgetall(op[1]))
             elif kind == "expire":
-                await self._redis.expire(op[1], op[2])
+                results.append(await self._redis.expire(op[1], op[2]))
+        return results
 
 
 class _FakeRedis:
     def __init__(self) -> None:
-        self.store: dict[str, str] = {}
+        self.store: dict[str, dict[str, str]] = {}
         self.expire_calls: list[tuple[str, int]] = []
 
     def pipeline(self) -> _FakePipeline:
         return _FakePipeline(self)
 
-    async def set(self, key, value):
-        self.store[key] = value
+    async def hset(self, key, mapping=None):
+        fields = self.store.setdefault(key, {})
+        for name, value in (mapping or {}).items():
+            fields[str(name)] = str(value)
+        return len(fields)
 
-    async def get(self, key):
-        return self.store.get(key)
+    async def hgetall(self, key):
+        return dict(self.store.get(key, {}))
+
+    async def exists(self, key):
+        return 1 if key in self.store else 0
 
     async def expire(self, key, ttl):
         self.expire_calls.append((key, ttl))
+        return 1 if key in self.store else 0
 
     async def delete(self, key):
         self.store.pop(key, None)
 
-    async def mget(self, keys, *args):
-        all_keys = [*(keys if isinstance(keys, list) else [keys]), *args]
-        return [self.store.get(k) for k in all_keys]
+    async def eval(self, script, numkeys, *args):
+        """Emulate the two guards the store ships.
+
+        Note this is an emulation, not the Lua itself: the real scripts are
+        exercised by the integration suite. What these unit tests pin is the
+        caller's behaviour around a guarded merge/refresh (no resurrection, TTL
+        only touched for a live key), so the emulation mirrors that contract.
+        """
+        key = args[0]
+        if "last_seen_at" in script:
+            last_seen_at, ttl = args[1], int(args[2])
+            if key not in self.store:
+                return 0
+            self.store[key]["last_seen_at"] = last_seen_at
+            self.expire_calls.append((key, ttl))
+            return 1
+        # Routed/rerouted merge: fields arrive as a JSON object.
+        import json
+
+        fields = json.loads(args[1])
+        ttl = int(args[2])
+        if key not in self.store:
+            return 0
+        for name, value in fields.items():
+            self.store[key][str(name)] = str(value)
+        self.expire_calls.append((key, ttl))
+        return 1
 
     async def scan_iter(self, match=None):
         import fnmatch
@@ -87,17 +130,44 @@ async def test_create_request_persists_entry_and_issues_ttl(fake_redis):
         "req-1",
         model="model-x",
         endpoint="/v1/chat/completions",
+        endpoint_id="ep-1",
         client_ip="1.2.3.4",
         timestamp="2026-09-02T10:00:00+00:00",
+        api_key_id="key-1",
+        api_key_name="team-alpha",
     )
 
     entry = await store.get_request("req-1")
     assert entry is not None
     assert entry["model"] == "model-x"
     assert entry["endpoint"] == "/v1/chat/completions"
+    assert entry["endpoint_id"] == "ep-1"
     assert entry["client_ip"] == "1.2.3.4"
     assert entry["timestamp"] == "2026-09-02T10:00:00+00:00"
-    assert (f"{REQ_PREFIX}req-1", ACTIVE_TTL_S) in fake_redis.expire_calls
+    assert entry["api_key_id"] == "key-1"
+    assert entry["api_key_name"] == "team-alpha"
+    assert entry["last_seen_at"] == "2026-09-02T10:00:00+00:00"
+    assert (f"{REQ_PREFIX}req-1", REQ_TTL_S) in fake_redis.expire_calls
+
+
+@pytest.mark.anyio
+async def test_management_traffic_has_no_identity(fake_redis):
+    """A management-key request has no API key; the entry must simply lack it."""
+    store = RoutingStore()
+    await store.create_request(
+        "req-1",
+        model="model-x",
+        endpoint="/v1",
+        client_ip="",
+        timestamp="ts",
+        api_key_id=None,
+        api_key_name=None,
+    )
+
+    entry = await store.get_request("req-1")
+    assert entry is not None
+    assert entry.get("api_key_id") is None
+    assert entry.get("api_key_name") is None
 
 
 @pytest.mark.anyio
@@ -135,7 +205,13 @@ async def test_create_request_honors_custom_ttl(fake_redis):
 async def test_update_request_merges_routed_fields(fake_redis):
     store = RoutingStore()
     await store.create_request(
-        "req-1", model="model-x", endpoint="/v1", client_ip="1.2.3.4", timestamp="ts"
+        "req-1",
+        model="model-x",
+        endpoint="/v1",
+        client_ip="1.2.3.4",
+        timestamp="ts",
+        api_key_id="key-1",
+        api_key_name="team-alpha",
     )
     updated = await store.update_request(
         "req-1",
@@ -153,12 +229,65 @@ async def test_update_request_merges_routed_fields(fake_redis):
     assert updated["resolved_model"] == "model-x-32b"
     assert updated["attempt"] == 1
     assert updated["model"] == "model-x"
+    # A routed merge must not clobber the identity written at start.
+    assert updated["api_key_id"] == "key-1"
+    assert updated["api_key_name"] == "team-alpha"
 
 
 @pytest.mark.anyio
 async def test_update_request_missing_returns_none(fake_redis):
     store = RoutingStore()
     assert await store.update_request("nope", host_id="host-1") is None
+    # A routed event for an unknown request must not create a new entry.
+    assert await store.get_request("nope") is None
+
+
+@pytest.mark.anyio
+async def test_update_request_can_set_endpoint_id_late(fake_redis):
+    """Reroutes and older starts may carry the endpoint id only later."""
+    store = RoutingStore()
+    await store.create_request(
+        "req-1", model="m", endpoint="/v1", client_ip="", timestamp="ts"
+    )
+    await store.update_request("req-1", endpoint_id="ep-9")
+
+    entry = await store.get_request("req-1")
+    assert entry is not None
+    assert entry["endpoint_id"] == "ep-9"
+
+
+@pytest.mark.anyio
+async def test_touch_request_refreshes_last_seen_and_ttl(fake_redis):
+    store = RoutingStore()
+    await store.create_request(
+        "req-1",
+        model="m",
+        endpoint="/v1",
+        client_ip="",
+        timestamp="2026-01-01T00:00:00+00:00",
+    )
+    fake_redis.expire_calls.clear()
+
+    assert await store.touch_request("req-1") is True
+
+    entry = await store.get_request("req-1")
+    assert entry is not None
+    assert entry["last_seen_at"] != "2026-01-01T00:00:00+00:00"
+    assert (f"{REQ_PREFIX}req-1", REQ_TTL_S) in fake_redis.expire_calls
+
+
+@pytest.mark.anyio
+async def test_touch_request_cannot_resurrect_a_deleted_entry(fake_redis):
+    """The heartbeat races the terminal delete across replicas; a late beat must
+    not recreate a ghost entry."""
+    store = RoutingStore()
+    await store.create_request(
+        "req-1", model="m", endpoint="/v1", client_ip="", timestamp="ts"
+    )
+    await store.delete_request("req-1")
+
+    assert await store.touch_request("req-1") is False
+    assert await store.get_request("req-1") is None
 
 
 @pytest.mark.anyio
@@ -196,8 +325,8 @@ async def test_cross_pod_delete_semantics(fake_redis):
 
 @pytest.mark.anyio
 async def test_create_request_stores_request_id_in_payload(fake_redis):
-    """The payload must repeat request_id: list_requests() returns only
-    values, and the snapshot projection needs the id on each entry."""
+    """The hash repeats request_id: list_requests() reads hashes, and the
+    snapshot projection needs the id on each entry."""
     store = RoutingStore()
     await store.create_request(
         "req-1", model="model-x", endpoint="/v1", client_ip="1.2.3.4", timestamp="ts"
@@ -206,6 +335,19 @@ async def test_create_request_stores_request_id_in_payload(fake_redis):
     entries = await store.list_requests()
     assert len(entries) == 1
     assert entries[0]["request_id"] == "req-1"
+
+
+@pytest.mark.anyio
+async def test_attempt_is_returned_as_int(fake_redis):
+    """Hash values are strings; the snapshot model expects an int attempt."""
+    store = RoutingStore()
+    await store.create_request(
+        "req-1", model="m", endpoint="/v1", client_ip="", timestamp="ts"
+    )
+    await store.update_request("req-1", attempt=2)
+
+    entries = await store.list_requests()
+    assert entries[0]["attempt"] == 2
 
 
 @pytest.mark.anyio
@@ -231,3 +373,12 @@ async def test_list_requests_returns_live_entries_excluding_expired(fake_redis):
 
     entries = await store.list_requests()
     assert {e["model"] for e in entries} == {"model-a", "model-c"}
+
+
+def test_shipped_scripts_only_write_to_an_existing_key():
+    """The fake above emulates the guards; this pins what ships."""
+    from app.redis_state import routing as routing_module
+
+    for script in (routing_module._TOUCH_SCRIPT, routing_module._UPDATE_SCRIPT):
+        assert "exists" in script
+        assert "return 0" in script

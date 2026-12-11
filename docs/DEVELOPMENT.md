@@ -80,6 +80,19 @@ beállítás nélkül a viselkedés változatlan maradjon.
 | `ACTION_PROGRESS_SLICE_S` | `120.0` | Milyen sűrűn nézi meg a reconciler a letöltés állapotát egy hidegindítás alatt. |
 | `PULL_PROGRESS_STALE_AFTER_S` | `180.0` | Ennyi néma másodperc után tekinti elakadtnak a futó letöltést. |
 | `PULL_PROGRESS_TERMINAL_GRACE_S` | `300.0` | Meddig marad olvasható egy befejezett letöltés a `GET /api/pulls` válaszában. |
+| `ACTIVE_REQUEST_HEARTBEAT_S` | `20.0` | Milyen sűrűn frissíti a kiszolgáló replica egy futó kérés registry-bejegyzésének `last_seen_at` mezőjét és TTL-jét. A heartbeat az, ami miatt egy hosszú generáció nem tűnik el a live nézetből. |
+| `ACTIVE_REQUEST_STALE_AFTER_S` | `60.0` | Ennyi heartbeat nélküli idő után a snapshot már nem szolgálja ki a bejegyzést (és törli is). Egy összeomlott replica szellemei így egy ablak alatt eltűnnek, nem a Redis TTL végéig maradnak. |
+| `ACTIVE_REQUEST_MAX_AGE_S` | `2100.0` | Abszolút felső korlát egy registry-bejegyzés életkorára, a heartbeat-től függetlenül. Ha a terminális esemény soha nem érkezik meg, a heartbeat örökre frissítené a bejegyzést; ez a plafon törli. Nagyobbnak kell lennie a stale ablaknál (indításkor ellenőrizzük), és fednie kell a leghosszabb route timeoutot (audio: 1860 s). |
+| `ROUTING_SNAPSHOT_INTERVAL_S` | `15.0` | Milyen sűrűn küldi újra egy (Redis-lockkal megválasztott) replica a teljes routing snapshotot a `/webui` klienseknek. `0` esetén csak csatlakozáskor megy snapshot. |
+| `ROUTING_CONCURRENCY_DEBOUNCE_MS` | `750.0` | A modellenkénti, API-kulcsonkénti élő concurrency esemény (`routing_concurrency`) összevonási ablaka. Egy burst indítás így egy registry-scanbe kerül, nem kérésenként egybe. |
+
+### Routing nézet: egyetlen frissességi szabály
+
+A routing oldal minden száma a szerverről jön: a `routing_snapshot` (csatlakozáskor és `ROUTING_SNAPSHOT_INTERVAL_S` szerint) az authoritative alap, a `request_*`/`instance_state` delták erre épülnek, a `routing_concurrency` pedig a modellenkénti, kulcsonkénti darabszámokat viszi. A `by_model_user` és a `by_endpoint` a shared Redis registryből számolódik, nem a böngésző saját request Map-jéből, ezért több replica esetén is cluster-szintű. A `by_endpoint` kulcsa az endpoint **rekord id-ja**, nem az API útvonal (`/v1/chat/completions`), mert a gráf endpoint csomópontjai is id-ra kulcsoltak. Ez a snapshot `SCHEMA_VERSION` 2-jében változott meg az 1-hez képest.
+
+Az instance state frissességére egyetlen szabály van, és a szerver birtokolja: egy állapot a saját `timestamp`-jétől számítva `INSTANCE_STATE_STALE_AFTER_S` másodpercig aktuális. A snapshot csak ilyen bejegyzéseket tartalmaz, és ugyanezt az ablakot (`instance_state_stale_after_s`) küldi el a kliensnek, ami a deltákat ezzel az értékkel öregíti — nincs külön kliens-oldali konstans. Ha egy kliens nem kap snapshotot (elveszett frame), a watchdog `request_snapshot` eseménnyel kér újat, majd `GET /api/routing/state`-re esik vissza; mindhárom út ugyanazt a resetet alkalmazza, ezért a nézet nem ragadhat be egy elavult alapra.
+
+A `/routing` oldal szándékosan nem mutat API-hibákat: a hibák egyetlen felülete a `/gateway` Errors & Reroutes panelje. A host- és instance-egészség (offline/failed) viszont marad, mert az flotta-állapot, nem kérés-hiba.
 
 **solar-host**
 
