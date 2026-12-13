@@ -1,7 +1,7 @@
 import { useMemo } from 'react';
 import { SortHeader } from '@/components/tables/SortHeader';
 import { SortColumn, useTableSort } from '@/hooks/useTableSort';
-import { formatTokenCount } from '@/lib/utils';
+import { formatHitRatio, formatTokenCount } from '@/lib/utils';
 
 /** The shape "By Model" and "By Host" share, once the label is resolved. */
 export interface BreakdownRow {
@@ -11,6 +11,9 @@ export interface BreakdownRow {
   endpoint_label?: string;
   completed: number;
   token_in: number;
+  /** Prompt tokens over cache-aware success rows only; the hit ratio's
+   *  denominator. Optional: By Model and By Host carry no ratio column. */
+  token_in_measured?: number;
   token_cached: number;
   token_out: number;
   avg_duration_s: number;
@@ -25,6 +28,8 @@ interface Props {
   compact?: boolean;
   /** Prepend an Endpoint column (By User: the key's owning endpoint). */
   showEndpoint?: boolean;
+  /** Insert a Hit ratio column after Output (By User only). */
+  showHitRatio?: boolean;
   /** Append a Tokens column: input + output combined. */
   showTokens?: boolean;
   /** Override the default label-ascending initial sort. */
@@ -37,6 +42,7 @@ export function BreakdownTable({
   rows,
   compact = false,
   showEndpoint = false,
+  showHitRatio = false,
   showTokens = false,
   defaultSort,
 }: Props) {
@@ -50,10 +56,22 @@ export function BreakdownTable({
       { key: 'token_miss', value: (r) => r.token_in - r.token_cached, numeric: true },
       { key: 'token_cached', value: (r) => r.token_cached, numeric: true },
       { key: 'token_out', value: (r) => r.token_out, numeric: true },
+      ...(showHitRatio
+        ? [
+            {
+              key: 'hit_ratio',
+              // The aggregate over the key's measured rows, never the mean of
+              // the per-request ratios. No measured denominator means no ratio
+              // at all, so the row sorts as absent rather than as 0%.
+              value: (r: BreakdownRow) => (r.token_in_measured ? r.token_cached / r.token_in_measured : null),
+              numeric: true,
+            },
+          ]
+        : []),
       ...(showTokens ? [{ key: 'tokens', value: (r: BreakdownRow) => r.token_in + r.token_out, numeric: true }] : []),
       { key: 'avg_duration_s', value: (r) => r.avg_duration_s, numeric: true },
     ],
-    [showEndpoint, showTokens],
+    [showEndpoint, showHitRatio, showTokens],
   );
 
   // Alphabetical by default: the list is a reference you scan for a known name,
@@ -147,6 +165,17 @@ export function BreakdownTable({
                 align="right"
                 compact={compact}
               />
+              {showHitRatio && (
+                <SortHeader
+                  label="Hit ratio"
+                  sortKey="hit_ratio"
+                  activeKey={sortKey}
+                  direction={direction}
+                  onSort={toggle}
+                  align="right"
+                  compact={compact}
+                />
+              )}
               {showTokens && (
                 <SortHeader
                   label="Tokens"
@@ -159,7 +188,7 @@ export function BreakdownTable({
                 />
               )}
               <SortHeader
-                label="Latency"
+                label="Duration"
                 sortKey="avg_duration_s"
                 activeKey={sortKey}
                 direction={direction}
@@ -187,6 +216,11 @@ export function BreakdownTable({
                   </td>
                   <td className={`${pad} text-right tabular-nums`}>{formatTokenCount(row.token_cached)}</td>
                   <td className={`${pad} text-right tabular-nums`}>{formatTokenCount(row.token_out)}</td>
+                  {showHitRatio && (
+                    <td className={`${pad} text-right tabular-nums`}>
+                      {formatHitRatio(row.token_cached, row.token_in_measured)}
+                    </td>
+                  )}
                   {showTokens && (
                     <td className={`${pad} text-right tabular-nums`}>
                       {formatTokenCount(row.token_in + row.token_out)}
@@ -198,7 +232,7 @@ export function BreakdownTable({
             ) : (
               <tr>
                 <td
-                  colSpan={6 + (showEndpoint ? 1 : 0) + (showTokens ? 1 : 0)}
+                  colSpan={6 + (showEndpoint ? 1 : 0) + (showHitRatio ? 1 : 0) + (showTokens ? 1 : 0)}
                   className="px-3 py-4 text-center text-nord-4"
                 >
                   No data

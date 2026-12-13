@@ -757,6 +757,17 @@ class GatewayLogger:
                     sa_func.max(ApiEndpointRow.name).label("endpoint_name"),
                     sa_func.count().label("completed"),
                     sa_func.coalesce(sa_func.sum(R.prompt_tokens), 0).label("token_in"),
+                    # Measured denominator for the By User hit ratio: the same
+                    # NULL-cached_tokens exclusion the page-level rate uses, so
+                    # requests whose prompt-cache split was never attributed
+                    # cannot dilute a user's ratio. The WHERE below already
+                    # restricts the group to success rows.
+                    sa_func.coalesce(
+                        sa_func.sum(R.prompt_tokens).filter(
+                            R.cached_tokens.isnot(None)
+                        ),
+                        0,
+                    ).label("token_in_measured"),
                     sa_func.coalesce(sa_func.sum(R.cached_tokens), 0).label(
                         "token_cached"
                     ),
@@ -839,6 +850,7 @@ class GatewayLogger:
                     "endpoint_name": r.endpoint_name,
                     "completed": r.completed,
                     "token_in": int(r.token_in),
+                    "token_in_measured": int(r.token_in_measured),
                     "token_cached": int(r.token_cached),
                     "token_out": int(r.token_out),
                     "avg_duration_s": float(r.avg_duration_s),

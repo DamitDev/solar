@@ -174,6 +174,29 @@ export function formatTokenCount(count: number | undefined | null): string {
   return rounded.replace(/\.0$/, '');
 }
 
+/**
+ * Prompt-cache hit ratio of one request as a percentage with one decimal.
+ *
+ * `cachedTokens` is the cache-hit portion of the request's full input
+ * (`promptTokens`). A null/undefined `cachedTokens` means the split was never
+ * attributed (not a cache-aware backend), so the ratio is unknown — a dash, not
+ * 0%. Same for a missing or zero `promptTokens`, where there is nothing to
+ * divide by. Mirrors the page-level Cache hit card, whose denominator counts
+ * only the rows that carry a measured `cached_tokens`.
+ */
+export function formatHitRatio(
+  cachedTokens: number | undefined | null,
+  promptTokens: number | undefined | null,
+): string {
+  if (cachedTokens === undefined || cachedTokens === null || isNaN(cachedTokens)) {
+    return '—';
+  }
+  if (promptTokens === undefined || promptTokens === null || isNaN(promptTokens) || promptTokens <= 0) {
+    return '—';
+  }
+  return `${((cachedTokens / promptTokens) * 100).toFixed(1)}%`;
+}
+
 export function formatBytes(bytes: number | undefined | null): string {
   if (bytes === undefined || bytes === null || isNaN(bytes)) return '—';
   if (bytes === 0) return '0 B';

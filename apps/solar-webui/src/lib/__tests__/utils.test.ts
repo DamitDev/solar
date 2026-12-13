@@ -3,6 +3,7 @@ import {
   formatBytes,
   formatDate,
   formatDiskUsage,
+  formatHitRatio,
   formatMemoryUsage,
   formatRelativeTime,
   formatTokenCount,
@@ -48,6 +49,30 @@ describe('formatTokenCount', () => {
   it('rounds small values without trailing zeros', () => {
     expect(formatTokenCount(42)).toBe('42');
     expect(formatTokenCount(42.5)).toBe('42.5');
+  });
+});
+
+describe('formatHitRatio', () => {
+  it('renders the cache-hit portion as a one-decimal percentage', () => {
+    expect(formatHitRatio(512, 1024)).toBe('50.0%');
+    expect(formatHitRatio(1000, 3000)).toBe('33.3%');
+    expect(formatHitRatio(900, 1000)).toBe('90.0%');
+  });
+
+  it('handles a cache-aware row with zero hits', () => {
+    expect(formatHitRatio(0, 1024)).toBe('0.0%');
+  });
+
+  it('renders em-dash when cached tokens were not attributed', () => {
+    expect(formatHitRatio(null, 1024)).toBe('—');
+    expect(formatHitRatio(undefined, 1024)).toBe('—');
+  });
+
+  it('renders em-dash when there is no input to divide by', () => {
+    expect(formatHitRatio(512, 0)).toBe('—');
+    expect(formatHitRatio(512, null)).toBe('—');
+    expect(formatHitRatio(512, undefined)).toBe('—');
+    expect(formatHitRatio(512, Number.NaN)).toBe('—');
   });
 });
 

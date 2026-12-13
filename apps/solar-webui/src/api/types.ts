@@ -669,6 +669,10 @@ export interface GatewayStats {
     endpoint_name?: string | null;
     completed: number;
     token_in: number;
+    /** Sum of prompt_tokens over the key's cache-aware success rows; the By
+     *  User hit ratio's denominator. 0 means no cache-aware row, so the ratio
+     *  is unknown (a dash), not 0%. */
+    token_in_measured: number;
     token_cached: number;
     token_out: number;
     avg_duration_s: number;
