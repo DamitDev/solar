@@ -53,6 +53,24 @@ vi.mock('reactflow', () => ({
 }));
 vi.mock('reactflow/dist/style.css', () => ({}));
 
+/**
+ * The page rebuilds its graph inside a memo keyed on the aging clock, so the
+ * number of builds is the honest measure of how often that clock re-renders
+ * the page: a test cannot watch an interval fire under fake timers any other
+ * way once React batches the state writes.
+ */
+const graphBuilds = vi.hoisted(() => ({ count: 0 }));
+vi.mock('@/components/routing/graph', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/components/routing/graph')>();
+  return {
+    ...actual,
+    buildFlowGraph: (...args: Parameters<typeof actual.buildFlowGraph>) => {
+      graphBuilds.count += 1;
+      return actual.buildFlowGraph(...args);
+    },
+  };
+});
+
 const eventStream = {
   getInstanceState: (_hostId: string, _instanceId: string): InstanceStateData | null => null,
   endpoints: [] as ApiEndpoint[],
@@ -298,6 +316,31 @@ describe('RoutingFlow instance-state freshness', () => {
     vi.useRealTimers();
 
     expect(canvas().getAttribute('data-busy')).not.toContain('host:chat:h1');
+  });
+
+  it('floors the aging clock so a tiny advertised window cannot rebuild in a spin', async () => {
+    // The tick is a sixth of the advertised window, and that window is the
+    // control plane's: a sub-second one (here 60 ms) would otherwise fire every
+    // 10 ms, re-rendering the page and rebuilding the graph without pause.
+    // Floored at a second, one window slice costs exactly one rebuild -- a
+    // misconfigured INSTANCE_STATE_STALE_AFTER_S degrades, it does not spin.
+    spyRoutingStateWithStates([], 0.06);
+    setConnected(false);
+    vi.useFakeTimers();
+    await renderPage();
+    await act(async () => void vi.advanceTimersByTime(10_000));
+    await act(() => Promise.resolve());
+
+    graphBuilds.count = 0;
+    // Sliced tick by tick: one batched second would hide any interval shorter
+    // than the slice, and the point is exactly how often the clock fires.
+    for (let i = 0; i < 100; i += 1) {
+      await act(async () => void vi.advanceTimersByTime(10));
+    }
+    const rebuilds = graphBuilds.count;
+    vi.useRealTimers();
+
+    expect(rebuilds).toBe(1);
   });
 });
 

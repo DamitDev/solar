@@ -125,6 +125,17 @@ const EDGE_TYPES = { routing: RoutingEdge };
 /** Framing a couple of boxes should not blow them up to fill the canvas. */
 const MAX_ZOOM = 1;
 
+/**
+ * Fastest the instance-state clock may tick.
+ *
+ * The tick length is a fraction of the server-owned freshness window, so a
+ * misconfigured control plane (`INSTANCE_STATE_STALE_AFTER_S=0`, or a value
+ * under a second) would otherwise schedule a near-zero interval: the page
+ * would re-render and the graph rebuild in a continuous loop. One tick per
+ * second is the most an absurd window is allowed to cost.
+ */
+const INSTANCE_STATE_TICK_FLOOR_MS = 1_000;
+
 // Must be stable: React Flow remounts every node when this object changes.
 const nodeTypes = {
   endpoint: EndpointNode,
@@ -262,11 +273,14 @@ function RoutingFlowCanvas() {
   // stores the wall-clock read and `getState` ages against it, which makes the
   // reading a real input of the graph memo: a tick that merely re-rendered the
   // page left the memo holding states it had already judged current, so a
-  // silent instance kept showing its last state until the next event.
+  // silent instance kept showing its last state until the next event. The
+  // window is the server's, so the interval is floored: a control plane that
+  // advertises a sub-second window must not turn this clock into a loop.
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     const staleWindow = Math.min(instanceStateStaleMs, fallbackStateStaleMs);
-    const id = setInterval(() => setNow(Date.now()), Math.min(staleWindow / 6, 15_000));
+    const tickMs = Math.max(INSTANCE_STATE_TICK_FLOOR_MS, Math.min(staleWindow / 6, 15_000));
+    const id = setInterval(() => setNow(Date.now()), tickMs);
     return () => clearInterval(id);
   }, [instanceStateStaleMs, fallbackStateStaleMs]);
 

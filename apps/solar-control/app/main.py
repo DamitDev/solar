@@ -51,8 +51,10 @@ async def lifespan(app: FastAPI):
     logger.info("Starting Solar Control v%s ...", __version__)
 
     # Fail fast on liveness settings that cannot work together: the failure mode
-    # is silent (live requests reaped between beats, or a ceiling that never
-    # applies) and only shows up as requests vanishing from the routing view.
+    # is silent (live requests reaped between beats, a ceiling that never
+    # applies, or a non-positive instance-state window that blanks the view and
+    # spins the client's aging clock) and only shows up as the routing view
+    # misbehaving.
     liveness_error = settings.liveness_invariant_error()
     if liveness_error:
         raise RuntimeError(liveness_error)

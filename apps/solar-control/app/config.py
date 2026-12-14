@@ -233,7 +233,7 @@ class Settings(BaseSettings):
     )
 
     def liveness_invariant_error(self) -> str | None:
-        """Why the request-liveness settings cannot work together, or None.
+        """Why the startup settings cannot work together, or None.
 
         A stale window that does not clear two heartbeat intervals reaps live
         requests between two beats; an entry ceiling below the stale window can
@@ -244,7 +244,17 @@ class Settings(BaseSettings):
         itinerary are covered by that re-stamp and deliberately do not multiply
         this static check. All fail silently at runtime, so they are checked
         once at startup instead.
+
+        The instance-state window is checked here too, because clients derive
+        their aging clock from it: a non-positive value blanks the routing view
+        and turns that clock into a continuous re-render loop.
         """
+        if self.instance_state_stale_after_s <= 0:
+            return (
+                "INSTANCE_STATE_STALE_AFTER_S must be greater than 0, otherwise "
+                "no instance state can ever be current and the routing view's "
+                "aging clock collapses to a continuous re-render"
+            )
         if self.active_request_stale_after_s <= 2 * self.active_request_heartbeat_s:
             return (
                 "ACTIVE_REQUEST_STALE_AFTER_S must be greater than "

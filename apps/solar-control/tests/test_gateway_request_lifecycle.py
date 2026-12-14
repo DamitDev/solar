@@ -479,6 +479,23 @@ def test_liveness_invariant_rejects_a_ceiling_below_the_longest_route_timeout():
     assert above.liveness_invariant_error() is None
 
 
+def test_liveness_invariant_rejects_a_non_positive_instance_state_window():
+    """The routing view owns no freshness constant: it ages instance states
+    with the window this control plane advertises, and sizes its own clock from
+    a fraction of it. A window of zero (or less) means nothing can ever be
+    current, and the client's clock collapses into a continuous re-render -- so
+    it is a startup error rather than a quietly broken view."""
+    zero = Settings(instance_state_stale_after_s=0.0)
+    error = zero.liveness_invariant_error() or ""
+    assert "INSTANCE_STATE_STALE_AFTER_S" in error
+
+    negative = Settings(instance_state_stale_after_s=-1.0)
+    assert "INSTANCE_STATE_STALE_AFTER_S" in (negative.liveness_invariant_error() or "")
+
+    # Any positive window is legal; the client floors its own tick.
+    assert Settings(instance_state_stale_after_s=0.5).liveness_invariant_error() is None
+
+
 @pytest.mark.anyio
 async def test_cancellation_before_placement_cleans_up_the_entry():
     """The window between the start broadcast and the first placement step: the
