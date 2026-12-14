@@ -11,6 +11,7 @@ import {
   getCatalogStatusColor,
   getGpuTypeBadgeClass,
   getGpuTypeLabel,
+  getHitRatio,
   getIntentOwnership,
   getIntentPhaseColor,
   getMemoryColor,
@@ -73,6 +74,30 @@ describe('formatHitRatio', () => {
     expect(formatHitRatio(512, null)).toBe('—');
     expect(formatHitRatio(512, undefined)).toBe('—');
     expect(formatHitRatio(512, Number.NaN)).toBe('—');
+  });
+});
+
+describe('getHitRatio', () => {
+  it('returns the cached fraction when both inputs are measured', () => {
+    expect(getHitRatio(512, 1024)).toBe(0.5);
+  });
+
+  it('keeps a real zero-hit ratio as 0, not unknown', () => {
+    expect(getHitRatio(0, 1024)).toBe(0);
+  });
+
+  it('returns null when cached tokens were not attributed', () => {
+    expect(getHitRatio(null, 1024)).toBeNull();
+    expect(getHitRatio(undefined, 1024)).toBeNull();
+    expect(getHitRatio(Number.NaN, 1024)).toBeNull();
+  });
+
+  it('returns null when there is no positive denominator to divide by', () => {
+    expect(getHitRatio(512, 0)).toBeNull();
+    expect(getHitRatio(512, null)).toBeNull();
+    expect(getHitRatio(512, undefined)).toBeNull();
+    expect(getHitRatio(512, Number.NaN)).toBeNull();
+    expect(getHitRatio(512, -1)).toBeNull();
   });
 });
 

@@ -81,8 +81,14 @@ describe('BreakdownTable', () => {
     expect(labelColumn()).toEqual(['solver-v4:9b', 'qwen3.6:35b', 'iris-bert:110m']);
   });
 
-  it('keeps the hit ratio column out of the By Model and By Host tables', () => {
+  it('keeps the hit ratio column out of the By Model table', () => {
     render(<BreakdownTable title="By Model" labelHeading="Model" rows={rows} />);
+
+    expect(screen.queryByRole('columnheader', { name: /Hit ratio/ })).not.toBeInTheDocument();
+  });
+
+  it('keeps the hit ratio column out of the By Host table', () => {
+    render(<BreakdownTable title="By Host" labelHeading="Host" rows={rows} />);
 
     expect(screen.queryByRole('columnheader', { name: /Hit ratio/ })).not.toBeInTheDocument();
   });

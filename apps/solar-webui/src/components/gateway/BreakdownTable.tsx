@@ -1,7 +1,7 @@
 import { useMemo } from 'react';
 import { SortHeader } from '@/components/tables/SortHeader';
 import { SortColumn, useTableSort } from '@/hooks/useTableSort';
-import { formatHitRatio, formatTokenCount } from '@/lib/utils';
+import { formatHitRatio, formatTokenCount, getHitRatio } from '@/lib/utils';
 
 /** The shape "By Model" and "By Host" share, once the label is resolved. */
 export interface BreakdownRow {
@@ -61,9 +61,10 @@ export function BreakdownTable({
             {
               key: 'hit_ratio',
               // The aggregate over the key's measured rows, never the mean of
-              // the per-request ratios. No measured denominator means no ratio
-              // at all, so the row sorts as absent rather than as 0%.
-              value: (r: BreakdownRow) => (r.token_in_measured ? r.token_cached / r.token_in_measured : null),
+              // the per-request ratios. getHitRatio owns the dash rule, so a
+              // row with no measured denominator sorts as absent rather than
+              // as 0%.
+              value: (r: BreakdownRow) => getHitRatio(r.token_cached, r.token_in_measured),
               numeric: true,
             },
           ]
