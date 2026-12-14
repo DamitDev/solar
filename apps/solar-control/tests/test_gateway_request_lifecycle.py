@@ -7,6 +7,7 @@ what makes per-user counts and long-running visibility work end to end.
 
 import asyncio
 from contextlib import ExitStack, asynccontextmanager, contextmanager
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -53,6 +54,80 @@ async def test_request_start_stores_identity_and_arms_the_heartbeat():
     # The ceiling the heartbeat and the snapshot builder both honour.
     assert kwargs["deadline"]
     assert "r1" in gateway._request_heartbeats
+
+    gateway._stop_request_heartbeat("r1")
+
+
+@pytest.mark.anyio
+async def test_a_routed_event_restamps_the_deadline_and_keeps_the_entry_live():
+    """A virtual request walks several targets and each target clears its own
+    attempts, so the static ceiling covers only one segment. Every routed event
+    re-stamps the entry's deadline; without it a request that is still placing
+    attempts is dropped the moment the first segment's ceiling passes."""
+    from app.services.routing_snapshot_builder import _is_live
+
+    gateway = OpenAIGateway()
+    now = datetime.now(timezone.utc)
+    entry = {
+        "request_id": "r1",
+        "model": "qwen-7b",
+        "timestamp": now.isoformat(),
+        "last_seen_at": now.isoformat(),
+        "deadline": (now - timedelta(seconds=5)).isoformat(),
+    }
+    # The first segment's ceiling already passed: the entry is only kept if the
+    # routed event below extends it.
+    assert _is_live(entry, now, 60.0) is False
+
+    async def update(request_id, **kwargs):
+        entry.update({key: value for key, value in kwargs.items() if value is not None})
+        return dict(entry)
+
+    with (
+        patch("app.gateway.routing_store.update_request", update),
+        patch.object(OpenAIGateway, "_schedule_concurrency_emit", MagicMock()),
+    ):
+        await gateway._update_active_registry(
+            WSMessageType.REQUEST_ROUTED,
+            {
+                "request_id": "r1",
+                "host_id": "h1",
+                "instance_id": "i1",
+                "resolved_model": "qwen-7b",
+                "attempt": 2,
+            },
+        )
+
+    assert datetime.fromisoformat(entry["deadline"]) > now
+    assert _is_live(entry, datetime.now(timezone.utc), 60.0) is True
+
+    gateway._stop_request_heartbeat("r1")
+
+
+@pytest.mark.anyio
+async def test_a_routed_event_restarts_the_heartbeat_task():
+    """The heartbeat task's own monotonic ceiling has to move with the Redis
+    deadline, or a virtual request that keeps routing still dies at the first
+    segment's ceiling inside the serving replica."""
+    gateway = OpenAIGateway()
+    original = asyncio.create_task(asyncio.sleep(60))
+    gateway._request_heartbeats["r1"] = original
+
+    with (
+        patch("app.gateway.routing_store.update_request", AsyncMock()),
+        patch.object(OpenAIGateway, "_schedule_concurrency_emit", MagicMock()),
+    ):
+        await gateway._update_active_registry(
+            WSMessageType.REQUEST_REROUTE,
+            {"request_id": "r1", "host_id": "h1", "instance_id": "i1"},
+        )
+
+    replacement = gateway._request_heartbeats["r1"]
+    assert replacement is not original
+    await asyncio.sleep(0)  # let the cancelled task's done-callback run
+    assert original.cancelled()
+    # The old task's done-callback must not pop the replacement by identity.
+    assert gateway._request_heartbeats.get("r1") is replacement
 
     gateway._stop_request_heartbeat("r1")
 
@@ -363,6 +438,43 @@ def test_liveness_invariant_rejects_a_stale_window_below_two_beats():
         active_request_max_age_s=2100.0,
     )
     assert healthy.liveness_invariant_error() is None
+
+
+def test_liveness_invariant_default_covers_one_route_segment():
+    """The static ceiling covers one segment only: the longest single route
+    timeout plus margin. A request that keeps routing (new attempt, new virtual
+    target) re-stamps its deadline on every routed/reroute, so the bound is not
+    multiplied by ROUTE_MAX_ATTEMPTS or by the target count."""
+    default = Settings()
+    longest = max(default.route_total_timeout_s, default.audio_route_total_timeout_s)
+    assert default.active_request_max_age_s == 2100.0
+    assert default.active_request_max_age_s > longest
+    assert default.liveness_invariant_error() is None
+
+
+def test_liveness_invariant_rejects_a_ceiling_below_the_longest_route_timeout():
+    """A ceiling below one full audio attempt would reap a live transcription;
+    one second above it is accepted. Attempts and virtual targets are covered by
+    the routed/reroute re-stamp, not by this static check."""
+    below = Settings(
+        route_total_timeout_s=600.0,
+        audio_route_total_timeout_s=1860.0,
+        active_request_heartbeat_s=20.0,
+        active_request_stale_after_s=60.0,
+        active_request_max_age_s=1859.0,
+    )
+    error = below.liveness_invariant_error() or ""
+    assert "longest route timeout" in error
+    assert "ROUTE_MAX_ATTEMPTS" not in error
+
+    above = Settings(
+        route_total_timeout_s=600.0,
+        audio_route_total_timeout_s=1860.0,
+        active_request_heartbeat_s=20.0,
+        active_request_stale_after_s=60.0,
+        active_request_max_age_s=1861.0,
+    )
+    assert above.liveness_invariant_error() is None
 
 
 @pytest.mark.anyio

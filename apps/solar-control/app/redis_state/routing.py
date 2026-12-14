@@ -252,10 +252,16 @@ class RoutingStore:
         resolved_model: str | None = None,
         attempt: int | None = None,
         endpoint_id: str | None = None,
+        deadline: str | None = None,
         ttl: int | None = None,
     ) -> dict[str, Any] | None:
         """Merge routing details (host/instance/resolved_model/attempt) into an
         in-flight request (``request_routed`` / ``request_reroute``).
+
+        ``deadline`` re-stamps the entry's no-progress ceiling: a request that
+        keeps routing (a new attempt, a new virtual target) must outlive the
+        static one-segment bound, so the gateway passes a fresh ceiling on every
+        routed/reroute and the snapshot's ``_is_live`` sees the extended window.
 
         The merge is a Lua script rather than exists-then-write, because the
         terminal delete can land between the two and leave a hash with only the
@@ -273,6 +279,7 @@ class RoutingStore:
                 "resolved_model": resolved_model,
                 "attempt": attempt,
                 "endpoint_id": endpoint_id,
+                "deadline": deadline,
             }.items()
             if value is not None
         }

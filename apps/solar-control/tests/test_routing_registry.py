@@ -261,6 +261,30 @@ async def test_update_request_merges_routed_fields(fake_redis):
 
 
 @pytest.mark.anyio
+async def test_update_request_merges_a_new_deadline(fake_redis):
+    """A routed/reroute merge re-stamps the entry's ceiling: the hash carries
+    the new deadline, so the snapshot's ``_is_live`` sees the extended window."""
+    store = RoutingStore()
+    first = "2026-01-01T00:00:00+00:00"
+    extended = "2026-01-01T01:00:00+00:00"
+    await store.create_request(
+        "req-1",
+        model="model-x",
+        endpoint="/v1",
+        client_ip="",
+        timestamp="ts",
+        deadline=first,
+    )
+
+    updated = await store.update_request("req-1", deadline=extended)
+
+    assert updated is not None
+    assert updated["deadline"] == extended
+    # The merge is additive: the start fields survive the re-stamp.
+    assert updated["model"] == "model-x"
+
+
+@pytest.mark.anyio
 async def test_update_request_missing_returns_none(fake_redis):
     store = RoutingStore()
     assert await store.update_request("nope", host_id="host-1") is None

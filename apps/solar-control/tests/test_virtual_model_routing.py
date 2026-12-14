@@ -1,5 +1,6 @@
 """Tests for virtual model routing in the gateway (S-060)."""
 
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -11,6 +12,7 @@ from app.gateway import (
     UpstreamServiceError,
     VirtualModelUnavailableError,
 )
+from app.models import WSMessageType
 from app.models.virtual_model import (
     VirtualModelContract,
     VirtualModelResponse,
@@ -549,6 +551,149 @@ class TestResolveVirtual:
         # last target tried; its connection error is the answer.
         assert not isinstance(excinfo.value, UpstreamServiceError)
         assert "b-second:8b" in str(excinfo.value)
+
+    @pytest.mark.anyio
+    async def test_every_target_and_attempt_start_re_stamps_the_deadline(self, gateway):
+        """The static ceiling covers one segment; a virtual request walks several
+        targets with several attempts each. Every attempt start emits
+        ``request_routed`` and every retry ``request_reroute`` — the two events
+        the registry choke point re-stamps the deadline on — so replaying them
+        pins the dynamic cover for the whole itinerary."""
+        registry = {
+            "a-first:8b": [_inst()],
+            "b-second:8b": [_inst()],
+        }
+
+        class _Resp:
+            status = 504
+
+            def __init__(self):
+                self.headers = {"Content-Type": "application/json"}
+
+            async def text(self):
+                return '{"error": {"message": "upstream timeout"}}'
+
+        class _Ctx:
+            def __init__(self, resp):
+                self._resp = resp
+
+            async def __aenter__(self):
+                return self._resp
+
+            async def __aexit__(self, *exc):
+                return False
+
+        def post(url, **_kwargs):
+            if "a-first" in url:
+                return _Ctx(_Resp())
+            raise aiohttp.ClientConnectionError("second target refused the connection")
+
+        async def fake_find(
+            model, fe, attempted, retry, patterns, contract_filter=None
+        ):
+            return SimpleNamespace(
+                host_id=f"h-{model}",
+                instance_id=f"i-{model}",
+                model_alias=model,
+                context_size=4096,
+                capabilities=None,
+                url=f"http://{model.replace(':', '-')}:9999",
+                api_key=f"key-{model}",
+                served_model_name=None,
+                supported_endpoints=["/v1/chat/completions"],
+                backend_type="sglang",
+            )
+
+        null_cm = AsyncMock()
+        null_cm.__aenter__ = AsyncMock(return_value=None)
+        null_cm.__aexit__ = AsyncMock(return_value=False)
+
+        emitted: list[tuple[str, dict]] = []
+
+        async def capture(event, **_kwargs):
+            emitted.append((event["type"], dict(event["data"])))
+
+        with (
+            patch.object(gateway, "_ensure_session", AsyncMock()),
+            patch.object(gateway, "session", MagicMock(post=post)),
+            patch(
+                "app.services.virtual_model_cache.virtual_model_cache.get_all",
+                return_value=[_vm("team", ("a-first:8b", "b-second:8b"))],
+            ),
+            patch(
+                "app.redis_state.registry_store.get_registry",
+                new=AsyncMock(return_value=registry),
+            ),
+            patch(
+                "app.gateway.OpenAIGateway._find_instance_or_retry",
+                side_effect=fake_find,
+            ),
+            patch.object(gateway, "_broadcast_routing_event", capture),
+            patch.object(gateway, "_emit_error", AsyncMock()),
+            patch("app.gateway.host_db.get_host", AsyncMock(return_value=None)),
+            patch.object(gateway, "_routing_context", return_value=null_cm),
+            patch(
+                "app.gateway.health_store.mark_healthy", AsyncMock(return_value=True)
+            ),
+            patch("app.gateway.health_store.mark_failed", AsyncMock(return_value=None)),
+            patch(
+                "app.gateway.routing_store.get_host_active", AsyncMock(return_value=0)
+            ),
+            patch("app.gateway.routing_store.get_weight", AsyncMock(return_value=0.0)),
+            patch("app.gateway.settings.route_max_attempts", 2),
+            pytest.raises(ValueError),
+        ):
+            await gateway.route_request(
+                "team",
+                "/v1/chat/completions",
+                {"model": "team"},
+            )
+
+        segments = [
+            (event_type, data)
+            for event_type, data in emitted
+            if event_type
+            in (WSMessageType.REQUEST_ROUTED, WSMessageType.REQUEST_REROUTE)
+        ]
+        # Two attempts on each target, each preceded by its routed event; a
+        # reroute follows every failed attempt, including the last one before
+        # the itinerary advances. Every one of these is a re-stamp point.
+        assert [
+            (event_type, data["model"], data["attempt"])
+            for event_type, data in segments
+        ] == [
+            (WSMessageType.REQUEST_ROUTED, "a-first:8b", 1),
+            (WSMessageType.REQUEST_REROUTE, "a-first:8b", 1),
+            (WSMessageType.REQUEST_ROUTED, "a-first:8b", 2),
+            (WSMessageType.REQUEST_REROUTE, "a-first:8b", 2),
+            (WSMessageType.REQUEST_ROUTED, "b-second:8b", 1),
+            (WSMessageType.REQUEST_REROUTE, "b-second:8b", 1),
+            (WSMessageType.REQUEST_ROUTED, "b-second:8b", 2),
+            (WSMessageType.REQUEST_REROUTE, "b-second:8b", 2),
+        ]
+
+        updates: list[dict] = []
+
+        async def record_update(request_id, **kwargs):
+            updates.append(kwargs)
+            return {"request_id": request_id}
+
+        with (
+            patch("app.gateway.routing_store.update_request", record_update),
+            patch.object(OpenAIGateway, "_schedule_concurrency_emit", MagicMock()),
+        ):
+            for event_type, data in segments:
+                await gateway._update_active_registry(event_type, data)
+
+        now = datetime.now(timezone.utc)
+        assert len(updates) == len(segments)
+        for kwargs in updates:
+            deadline = kwargs.get("deadline")
+            assert deadline
+            assert datetime.fromisoformat(deadline) > now
+
+        for request_id in {data["request_id"] for _event, data in segments}:
+            gateway._stop_request_heartbeat(request_id)
 
     @pytest.mark.anyio
     async def test_route_request_sends_the_resolved_name(self, gateway):

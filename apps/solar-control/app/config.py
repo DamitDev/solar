@@ -159,11 +159,16 @@ class Settings(BaseSettings):
     # away in one window instead of waiting out the Redis TTL).
     active_request_heartbeat_s: float = 20.0
     active_request_stale_after_s: float = 60.0
-    # Absolute ceiling on a registry entry, heartbeat or not. The heartbeat is
-    # what keeps a long generation visible, so nothing else bounds an entry
+    # No-progress ceiling on a registry entry, heartbeat or not. The heartbeat
+    # is what keeps a long generation visible, so nothing else bounds an entry
     # whose terminal event was never emitted; this does, and it is what stops a
-    # leaked entry from living forever. Must clear both route timeouts (600 s
-    # streaming, 1860 s audio) with room to spare.
+    # leaked entry from living forever. It bounds one route segment only: a
+    # request that keeps routing re-stamps its deadline (and restarts its
+    # heartbeat task) on every request_routed / request_reroute, which covers
+    # the per-target attempts and a virtual model's whole target itinerary.
+    # Both are runtime data, so neither can enter the static check below.
+    # 2100 s clears the longest single route timeout (audio: 1860 s) with 240 s
+    # of headroom.
     active_request_max_age_s: float = 2100.0
 
     # Authoritative snapshot push: one replica (elected with a Redis lock) emits
@@ -232,9 +237,13 @@ class Settings(BaseSettings):
 
         A stale window that does not clear two heartbeat intervals reaps live
         requests between two beats; an entry ceiling below the stale window can
-        never apply, and a ceiling below the longest route timeout makes the
-        heartbeat drop a request that is still running. All fail silently at
-        runtime, so they are checked once at startup instead.
+        never apply, and a ceiling below the longest single route timeout makes
+        the heartbeat drop a request that is still running. The ceiling is a
+        no-progress bound, re-stamped by every ``request_routed`` /
+        ``request_reroute``, so per-target attempts and a virtual model's target
+        itinerary are covered by that re-stamp and deliberately do not multiply
+        this static check. All fail silently at runtime, so they are checked
+        once at startup instead.
         """
         if self.active_request_stale_after_s <= 2 * self.active_request_heartbeat_s:
             return (

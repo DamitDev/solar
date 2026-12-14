@@ -1684,8 +1684,11 @@ class OpenAIGateway:
         """Apply an incoming routing event to the per-request active registry.
 
         This is also where request liveness is maintained: a start arms the
-        heartbeat that keeps a long generation visible, and a terminal event
-        disarms it before deleting the entry.
+        heartbeat that keeps a long generation visible, every routed/reroute
+        re-stamps the entry's no-progress ceiling and restarts that heartbeat
+        (a request can outlive one segment by taking another attempt or moving
+        to the next virtual target), and a terminal event disarms it before
+        deleting the entry.
         """
         request_id = data.get("request_id")
         if not request_id:
@@ -1720,8 +1723,13 @@ class OpenAIGateway:
                 resolved_model=data.get("resolved_model"),
                 attempt=data.get("attempt"),
                 endpoint_id=endpoint_id,
+                deadline=(
+                    datetime.now(timezone.utc)
+                    + timedelta(seconds=settings.active_request_max_age_s)
+                ).isoformat(),
                 ttl=ttl,
             )
+            self._refresh_request_heartbeat(request_id)
         elif event_type in (
             WSMessageType.REQUEST_SUCCESS,
             WSMessageType.REQUEST_ERROR,
@@ -1759,6 +1767,22 @@ class OpenAIGateway:
 
         task.add_done_callback(_forget)
 
+    def _refresh_request_heartbeat(self, request_id: str) -> None:
+        """Restart a live request's heartbeat window at a new ceiling.
+
+        Every ``request_routed`` / ``request_reroute`` re-stamps the Redis
+        deadline, so this task's monotonic ceiling has to restart with it:
+        otherwise a request that keeps routing (a new attempt, a new virtual
+        target) is still dropped by the original deadline even though the entry
+        is live. Popping before cancelling is what keeps the old task's
+        done-callback from removing the replacement — its identity check
+        compares against whatever is registered now.
+        """
+        previous = self._request_heartbeats.pop(request_id, None)
+        if previous is not None and not previous.done():
+            previous.cancel()
+        self._start_request_heartbeat(request_id)
+
     def _stop_request_heartbeat(self, request_id: str) -> None:
         task = self._request_heartbeats.pop(request_id, None)
         if task is not None and not task.done():
@@ -1772,10 +1796,13 @@ class OpenAIGateway:
         a ghost. A transient Redis error skips a beat rather than dropping the
         request from the live view.
 
-        The loop also stops at the entry's absolute ceiling. That is the case the
-        heartbeat cannot detect by itself: if the terminal event was never
+        The loop also stops at the entry's no-progress ceiling. That is the case
+        the heartbeat cannot detect by itself: if the terminal event was never
         emitted, every touch succeeds and the entry — plus this task — would live
-        for as long as the replica does.
+        for as long as the replica does. A request that keeps routing restarts
+        this window instead (``_refresh_request_heartbeat`` replaces the task on
+        every routed/reroute), so the ceiling only reaps an entry that has gone
+        silent.
         """
         interval = max(0.1, settings.active_request_heartbeat_s)
         ttl = self._request_ttl_s()
