@@ -293,7 +293,6 @@ function RoutingFlowCanvas() {
       showAllHosts,
       previousHosts: shownHostsRef.current,
     });
-    shownHostsRef.current = next.shownHosts;
     return next;
   }, [
     hosts,
@@ -307,6 +306,13 @@ function RoutingFlowCanvas() {
     searching,
     showAllHosts,
   ]);
+
+  // Recorded after commit, never during render: a render React throws away must
+  // not leave the sticky host set from a graph nobody saw, or the next
+  // committed graph would keep hosts that were never on screen.
+  useEffect(() => {
+    shownHostsRef.current = graph.shownHosts;
+  }, [graph]);
 
   const layout = useStableLayout(graph);
   const nodes = useMemo(() => toFlowNodes(graph, layout, trace), [graph, layout, trace]);

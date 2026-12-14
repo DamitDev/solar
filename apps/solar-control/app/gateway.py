@@ -190,6 +190,9 @@ class OpenAIGateway:
         # Coalesced routing_concurrency broadcast, so a burst of starts costs
         # one registry scan instead of one per request.
         self._concurrency_task: asyncio.Task | None = None
+        # A registry change that arrived after the running scan read the
+        # registry; the completion callback runs one more emit for it.
+        self._concurrency_dirty = False
         # instance_key -> split-less miss count; the effective skip window is
         # _NEGATIVE_BACKOFF_BASE_S doubled per miss, capped at
         # _NEGATIVE_CACHE_TTL_S. See _fill_usage_gaps.
@@ -1931,10 +1934,35 @@ class OpenAIGateway:
     def _schedule_concurrency_emit(self) -> None:
         current = self._concurrency_task
         if current is not None and not current.done():
+            # The running task may already be past its registry scan, so its
+            # payload cannot include this change. Dropping it here would leave
+            # the last terminal event's `name xN` badge stale until the next
+            # request event or the 15 s snapshot; remember it and let the
+            # completion callback run one more scan.
+            self._concurrency_dirty = True
             return
-        self._concurrency_task = self._spawn_task(
+        self._concurrency_dirty = False
+        task = self._spawn_task(
             self._emit_concurrency_soon(), name="routing_concurrency"
         )
+        self._concurrency_task = task
+        task.add_done_callback(self._concurrency_emit_done)
+
+    def _concurrency_emit_done(self, task: asyncio.Task) -> None:
+        """Run one follow-up emit for a change that arrived mid-scan.
+
+        Scheduled from the done callback rather than from inside the running
+        coroutine so the follow-up starts only after the previous scan and its
+        broadcast finished — never re-entering itself. ``_schedule_concurrency_emit``
+        clears the flag as it spawns, so a change that lands during the follow-up
+        arms another one; the payload is absolute registry state, so repeats are
+        idempotent on the client.
+        """
+        if task.cancelled():
+            self._concurrency_dirty = False
+            return
+        if self._concurrency_dirty:
+            self._schedule_concurrency_emit()
 
     async def _emit_concurrency_soon(self) -> None:
         """Emit the per-model/per-user counts after the debounce window.

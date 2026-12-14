@@ -815,3 +815,63 @@ async def test_concurrency_emit_still_reaches_a_connected_client(monkeypatch):
 
     listing.assert_awaited_once()
     broadcast.assert_awaited_once()
+
+
+@pytest.mark.anyio
+async def test_concurrency_emit_rescans_when_a_change_lands_past_the_scan(
+    monkeypatch,
+):
+    """A change that lands once the emit has scanned must still reach the client.
+
+    ``_schedule_concurrency_emit`` coalesces a burst into one task, but a
+    registry change arriving while that task is already past ``list_requests``
+    used to be dropped outright: the task is not ``done()`` yet, so nothing
+    re-scanned and the last ``name xN`` badge on /routing stayed stale until the
+    next request event or the 15 s snapshot. The change has to leave a dirty
+    mark that runs exactly one follow-up scan.
+    """
+    from app.socketio_app import webui_handlers
+
+    monkeypatch.setattr(settings, "routing_concurrency_debounce_ms", 0)
+    gateway = OpenAIGateway()
+    listing = AsyncMock(return_value=[])
+    scanned = asyncio.Event()
+    release = asyncio.Event()
+    broadcasts: list[dict] = []
+
+    async def broadcast(payload):
+        broadcasts.append(payload)
+        if len(broadcasts) == 1:
+            # The first emit has its counts; hold it here so the terminal
+            # change below provably lands after the scan, not before it.
+            scanned.set()
+            await release.wait()
+
+    with (
+        patch("app.gateway.routing_store.list_requests", listing),
+        patch.object(webui_handlers, "broadcast_routing_concurrency", broadcast),
+    ):
+        gateway._schedule_concurrency_emit()
+        first = gateway._concurrency_task
+        assert first is not None
+        await asyncio.wait_for(scanned.wait(), 1)
+        assert not first.done()
+
+        # A terminal event deletes its entry now and asks for an emit; the
+        # running task has already read the registry, so this is a lost update
+        # unless it is remembered. A second event in the same window must
+        # coalesce into the same single follow-up, not queue one each.
+        gateway._schedule_concurrency_emit()
+        gateway._schedule_concurrency_emit()
+        release.set()
+        await asyncio.wait_for(first, 1)
+
+        for _ in range(100):
+            if listing.await_count >= 2:
+                break
+            await asyncio.sleep(0.001)
+        # Settle: an unwanted second re-run would land in here.
+        await asyncio.sleep(0.02)
+
+    assert listing.await_count == 2
+    assert len(broadcasts) == 2
