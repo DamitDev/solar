@@ -24,6 +24,7 @@ from app.database.hosts import host_db
 from app.models import HostStatus, RegistryEntry, WSMessageType
 from app.models.virtual_model import VirtualModelContract
 from app.redis_state import health_store, host_store, registry_store, routing_store
+from app.redis_state.routing import request_ttl_s
 from app.services.model_access import filter_aliases_for_patterns
 from app.services.model_list_cache import model_list_cache
 from app.services.virtual_model_cache import virtual_model_cache
@@ -1728,8 +1729,12 @@ class OpenAIGateway:
     # ── Request liveness & concurrency ────────────────────────
 
     def _request_ttl_s(self) -> int:
-        """Registry TTL: three heartbeats of slack, never below 30 s."""
-        return max(30, int(settings.active_request_heartbeat_s * 3))
+        """Registry TTL: three heartbeats of slack, never below 30 s.
+
+        Delegates to the store's own fallback so an entry created with an
+        explicit ``ttl`` and one that omits it live exactly as long.
+        """
+        return request_ttl_s()
 
     def _start_request_heartbeat(self, request_id: str) -> None:
         existing = self._request_heartbeats.get(request_id)
@@ -1876,6 +1881,14 @@ class OpenAIGateway:
             started_at = datetime.fromisoformat(started) if started else None
         except (TypeError, ValueError):
             started_at = None
+        if started_at is not None and started_at.tzinfo is None:
+            # The registry stores the start stamp as an opaque string, so an
+            # entry written without an offset (seeded fixture, mixed-version
+            # write) parses naive. Subtracting it from an aware ``now`` raises
+            # TypeError — after the delete, inside a spawned task — which would
+            # kill the cleanup and lose the /gateway row. Same normalisation the
+            # snapshot's ``_is_live`` applies.
+            started_at = started_at.replace(tzinfo=timezone.utc)
         duration = (
             (datetime.now(timezone.utc) - started_at).total_seconds()
             if started_at is not None

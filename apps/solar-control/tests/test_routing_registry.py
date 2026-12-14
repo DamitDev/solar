@@ -16,10 +16,11 @@ from typing import Any
 
 import pytest
 
+from app.config import settings
 from app.redis_state.routing import (
     REQ_PREFIX,
-    REQ_TTL_S,
     RoutingStore,
+    request_ttl_s,
 )
 
 
@@ -149,7 +150,7 @@ async def test_create_request_persists_entry_and_issues_ttl(fake_redis):
     assert entry["api_key_id"] == "key-1"
     assert entry["api_key_name"] == "team-alpha"
     assert entry["last_seen_at"] == "2026-09-02T10:00:00+00:00"
-    assert (f"{REQ_PREFIX}req-1", REQ_TTL_S) in fake_redis.expire_calls
+    assert (f"{REQ_PREFIX}req-1", request_ttl_s()) in fake_redis.expire_calls
 
 
 @pytest.mark.anyio
@@ -201,6 +202,29 @@ async def test_create_request_honors_custom_ttl(fake_redis):
     )
 
     assert (f"{REQ_PREFIX}req-1", 60) in fake_redis.expire_calls
+
+
+@pytest.mark.anyio
+async def test_default_ttl_follows_the_heartbeat_window(fake_redis, monkeypatch):
+    """A caller that omits ``ttl`` gets the same lifetime the snapshot's liveness
+    window implies: three beats of slack, never below 30 s. The gateway passes
+    this value explicitly (``_request_ttl_s``); the store's own fallback has to
+    agree or an entry lives a different length than its freshness rule implies.
+    """
+    monkeypatch.setattr(settings, "active_request_heartbeat_s", 25.0)
+    store = RoutingStore()
+    await store.create_request(
+        "req-1", model="m", endpoint="/v1", client_ip="", timestamp="ts"
+    )
+    assert (f"{REQ_PREFIX}req-1", 75) in fake_redis.expire_calls
+
+    # A tiny heartbeat never yields a TTL so short that a slow beat drops a
+    # live request.
+    monkeypatch.setattr(settings, "active_request_heartbeat_s", 1.0)
+    await store.create_request(
+        "req-2", model="m", endpoint="/v1", client_ip="", timestamp="ts"
+    )
+    assert (f"{REQ_PREFIX}req-2", 30) in fake_redis.expire_calls
 
 
 @pytest.mark.anyio
@@ -275,7 +299,7 @@ async def test_touch_request_refreshes_last_seen_and_ttl(fake_redis):
     entry = await store.get_request("req-1")
     assert entry is not None
     assert entry["last_seen_at"] != "2026-01-01T00:00:00+00:00"
-    assert (f"{REQ_PREFIX}req-1", REQ_TTL_S) in fake_redis.expire_calls
+    assert (f"{REQ_PREFIX}req-1", request_ttl_s()) in fake_redis.expire_calls
 
 
 @pytest.mark.anyio

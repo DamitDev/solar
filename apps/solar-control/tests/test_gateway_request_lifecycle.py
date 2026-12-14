@@ -179,6 +179,41 @@ async def test_abandoned_request_deletes_the_entry_and_reports_once():
 
 
 @pytest.mark.anyio
+async def test_abandoned_request_tolerates_a_naive_registry_timestamp():
+    """A registry stamp without an offset (seeded entry, mixed-version write) must
+    not break the duration arithmetic: the entry is already deleted by then, so a
+    TypeError here kills the spawned cleanup and the /gateway row is never sent.
+    """
+    gateway = OpenAIGateway()
+    emit = AsyncMock()
+    with (
+        patch(
+            "app.gateway.routing_store.get_request",
+            AsyncMock(
+                return_value={
+                    "request_id": "r1",
+                    # No offset: naive, exactly what the snapshot's _is_live
+                    # normalises before it does the same subtraction.
+                    "timestamp": "2026-12-07T10:00:00",
+                }
+            ),
+        ),
+        patch("app.gateway.routing_store.delete_request", AsyncMock(return_value=1)),
+        patch.object(OpenAIGateway, "_emit_error", emit),
+    ):
+        await gateway._finish_abandoned_request(
+            "r1", "qwen-7b", "ep-1", reason="Client disconnected"
+        )
+
+    emit.assert_awaited_once()
+    emitted = emit.await_args
+    assert emitted is not None
+    duration = emitted.args[3]
+    assert isinstance(duration, float)
+    assert duration >= 0
+
+
+@pytest.mark.anyio
 async def test_abandoned_request_is_a_no_op_when_the_terminal_event_landed():
     """A path that emits and then re-raises must not produce a second error."""
     gateway = OpenAIGateway()

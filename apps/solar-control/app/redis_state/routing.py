@@ -23,6 +23,8 @@ import json
 from datetime import datetime, timezone
 from typing import Any
 
+from app.config import settings
+
 from .connection import redis_client
 
 ACTIVE_PREFIX = "solar:active:"
@@ -33,9 +35,17 @@ REQ_PREFIX = "solar:active-req:v2:"
 # TTL for active counters - auto-cleanup if a replica crashes mid-request
 ACTIVE_TTL_S = 300
 
-# Per-request registry TTL. Refreshed by the heartbeat; three beats of slack so a
-# busy event loop or a slow Redis round-trip cannot drop a live request.
-REQ_TTL_S = 90
+
+def request_ttl_s() -> int:
+    """Fallback registry TTL for a caller that omits ``ttl``.
+
+    Same rule the gateway passes explicitly (``_request_ttl_s``): three beats of
+    slack so a busy event loop or a slow Redis round-trip cannot drop a live
+    request, never below 30 s. Derived rather than fixed so an entry's lifetime
+    matches the liveness window the snapshot implies at the configured beat.
+    """
+    return max(30, int(settings.active_request_heartbeat_s * 3))
+
 
 # Only touch an entry that still exists: a heartbeat that re-created a key after
 # a terminal delete on another replica would resurrect a ghost.
@@ -190,7 +200,7 @@ class RoutingStore:
         fields["request_id"] = request_id
         pipe = r.pipeline()
         pipe.hset(key, mapping=fields)
-        pipe.expire(key, ttl or REQ_TTL_S)
+        pipe.expire(key, ttl or request_ttl_s())
         await pipe.execute()
 
     async def create_request(
@@ -273,7 +283,7 @@ class RoutingStore:
             1,
             key,
             json.dumps(fields),
-            ttl or REQ_TTL_S,
+            ttl or request_ttl_s(),
         )
         if not merged:
             return None
@@ -289,7 +299,7 @@ class RoutingStore:
         r = redis_client()
         now = datetime.now(timezone.utc).isoformat()
         touched = await r.eval(
-            _TOUCH_SCRIPT, 1, self._req_key(request_id), now, ttl or REQ_TTL_S
+            _TOUCH_SCRIPT, 1, self._req_key(request_id), now, ttl or request_ttl_s()
         )
         return bool(touched)
 
