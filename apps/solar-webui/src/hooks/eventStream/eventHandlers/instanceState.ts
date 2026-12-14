@@ -69,9 +69,9 @@ export function applyRoutingSnapshot(snap: RoutingState, ctx: DispatchContext): 
     });
     return acc;
   }, new Map());
-  // A snapshot that was built before a request finished would otherwise put it
-  // back as processing for a full interval; the terminal row the client already
-  // holds wins until its removal timer fires.
+  // A snapshot built before a request finished would otherwise put it back as
+  // processing for a full interval, so it may not resurrect a request the
+  // client already saw finish: drop the id from the incoming map.
   ctx.setRequests((prev) => {
     for (const [requestId, request] of prev) {
       if ((request.status === 'success' || request.status === 'error') && requestMap.has(requestId)) {
@@ -88,7 +88,10 @@ export function applyRoutingSnapshot(snap: RoutingState, ctx: DispatchContext): 
   ctx.setInstanceStates(() => states);
 
   if (Array.isArray(snap.endpoints)) {
-    ctx.setEndpoints(() => snap.endpoints);
+    // Null means the server could not read the endpoint table; keep the list
+    // the client already holds instead of clearing the column.
+    const endpoints = snap.endpoints;
+    ctx.setEndpoints(() => endpoints);
   }
   ctx.setAggregates(snap.aggregates ?? null);
   // Counts ride in the snapshot, so a fresh or reconnecting client starts with

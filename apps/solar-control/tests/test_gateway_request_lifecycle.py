@@ -14,7 +14,7 @@ import pytest
 
 from app.config import Settings, settings
 from app.gateway import OpenAIGateway, VirtualModelUnavailableError
-from app.models import WSMessageType
+from app.models import RegistryEntry, WSMessageType
 
 
 def _start_payload() -> dict:
@@ -406,6 +406,67 @@ def _participants(*rooms):
         return iter([("sid-1", "eio-1")] if room in accepted else [])
 
     return SimpleNamespace(get_participants=get_participants)
+
+
+@pytest.mark.anyio
+async def test_stream_upstream_rejection_is_reported_once():
+    """The streaming non-200 branch emits its own terminal row; the attempt
+    loop's catch-all must not report the same upstream failure a second time
+    (two rows for one request on /gateway)."""
+    gateway = OpenAIGateway()
+    emit = AsyncMock()
+
+    class _Response:
+        status = 400
+
+        def __init__(self) -> None:
+            self.headers = {"Content-Type": "application/json"}
+
+        async def text(self) -> str:
+            return '{"error": {"message": "bad request"}}'
+
+    class _Post:
+        async def __aenter__(self):
+            return _Response()
+
+        async def __aexit__(self, *exc):
+            return False
+
+    fake_session = SimpleNamespace(post=lambda *a, **k: _Post())
+    instance = RegistryEntry(
+        host_id="h1",
+        instance_id="i1",
+        url="http://up",
+        api_key="k",
+        model_alias="qwen-7b",
+    )
+
+    @asynccontextmanager
+    async def _ctx(*_a, **_k):
+        yield
+
+    with (
+        patch.object(OpenAIGateway, "_ensure_session", AsyncMock()),
+        patch.object(OpenAIGateway, "_broadcast_routing_event", AsyncMock()),
+        patch.object(
+            OpenAIGateway,
+            "_resolve_virtual",
+            AsyncMock(return_value=(None, None, None)),
+        ),
+        patch.object(
+            OpenAIGateway, "_find_instance_or_retry", AsyncMock(return_value=instance)
+        ),
+        patch.object(OpenAIGateway, "_routing_context", _ctx),
+        patch.object(OpenAIGateway, "_emit_error", emit),
+        patch("app.gateway.host_db.get_host", AsyncMock(return_value=None)),
+        pytest.raises(ValueError),
+    ):
+        gateway.session = fake_session  # type: ignore[assignment]
+        stream = gateway.stream_request("qwen-7b", "/v1/chat/completions", {})
+        async for _ in stream:  # pragma: no cover - no body on a 400
+            pass
+
+    emit.assert_awaited_once()
 
 
 @pytest.mark.anyio

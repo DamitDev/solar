@@ -149,7 +149,7 @@ beforeEach(() => {
   spyGetRoutingState([endpoint('e1', 'prod'), endpoint('e2', 'dev')]);
 });
 
-function spyGetRoutingState(endpoints: ApiEndpoint[], activeRequests: RoutingState['active_requests'] = []) {
+function spyGetRoutingState(endpoints: ApiEndpoint[] | null, activeRequests: RoutingState['active_requests'] = []) {
   vi.spyOn(solarClient, 'getRoutingState').mockResolvedValue({
     schema_version: 1,
     generated_at: '2026-08-13T12:00:00Z',
@@ -183,6 +183,21 @@ describe('RoutingFlow endpoints', () => {
 
     expect(solarClient.getRoutingState).toHaveBeenCalled();
     await waitFor(() => expect(nodeIds()).toContain('endpoint:e1'));
+  });
+
+  it('keeps the endpoints the client already has when the snapshot could not read the table', async () => {
+    // A failed endpoint read arrives as null, not as an empty list: one bad
+    // poll during an outage must not blank a column the client already holds.
+    spyGetRoutingState(null);
+    setConnected(false);
+    vi.useFakeTimers();
+    await renderPage();
+    await act(async () => void vi.advanceTimersByTime(10000));
+    await act(() => Promise.resolve());
+    vi.useRealTimers();
+
+    expect(solarClient.getRoutingState).toHaveBeenCalled();
+    await waitFor(() => expect(nodeIds()).toEqual(expect.arrayContaining(['endpoint:e1', 'endpoint:e2'])));
   });
 
   it('supplies the active requests from the routed snapshot when the socket is down', async () => {

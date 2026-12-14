@@ -151,7 +151,7 @@ describe('applyRoutingSnapshot ordering and partial payloads', () => {
     const { ctx, state } = makeCtx();
     state.endpoints = [{ id: 'ep1', name: 'prod' }] as never[];
 
-    applyRoutingSnapshot(snapshot({ endpoints: null as never }), ctx);
+    applyRoutingSnapshot(snapshot({ endpoints: null }), ctx);
 
     expect(state.endpoints).toHaveLength(1);
   });

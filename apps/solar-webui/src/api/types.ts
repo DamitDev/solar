@@ -848,7 +848,12 @@ export interface RoutingState {
   instance_states: RoutingStateInstance[];
   active_requests: RoutingStateActiveRequest[];
   aggregates?: RoutingStateAggregates;
-  endpoints: ApiEndpoint[];
+  /**
+   * ApiEndpoint records (same shape as the `endpoints_update` payload). Null
+   * means the endpoint table could not be read, so a client keeps the list it
+   * already has instead of clearing the endpoint column.
+   */
+  endpoints: ApiEndpoint[] | null;
   pending_hosts?: Array<Record<string, unknown>>;
 }
 

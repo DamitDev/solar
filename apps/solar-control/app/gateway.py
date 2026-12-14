@@ -89,6 +89,16 @@ class UpstreamServiceError(ValueError):
         super().__init__(f"Upstream {status_code}: {body}")
 
 
+class _ErrorAlreadyReported(ValueError):
+    """This request's terminal ``request_error`` has already been emitted.
+
+    Raised by an attempt branch that reported the failure inline, so the
+    attempt loop's catch-all re-raises instead of reporting it again: a second
+    terminal event queues a second /gateway row for one request. Subclasses
+    ValueError so the request funnels keep answering exactly as before.
+    """
+
+
 @dataclass
 class MultipartUpload:
     """A multipart upload relayed to the host as a raw body.
@@ -2416,8 +2426,12 @@ class OpenAIGateway:
                                                 "Content-Type", "application/json"
                                             ),
                                         )
-                                    raise ValueError(msg)
+                                    raise _ErrorAlreadyReported(msg)
 
+                        except _ErrorAlreadyReported:
+                            # The branch above already emitted this request's
+                            # terminal error; report it once, not twice.
+                            raise
                         except asyncio.TimeoutError as timeout_error:
                             # A gateway-side timeout means the instance never
                             # answered within the route's budget. Record a 504
@@ -2797,8 +2811,12 @@ class OpenAIGateway:
                                     api_key_id=api_key_id,
                                     api_key_name=api_key_name,
                                 )
-                                raise ValueError(msg)
+                                raise _ErrorAlreadyReported(msg)
 
+                    except _ErrorAlreadyReported:
+                        # Already emitted as this request's terminal row by the
+                        # non-200 branch above; do not report it a second time.
+                        raise
                     except (aiohttp.ClientConnectionError, asyncio.TimeoutError) as e:
                         await health_store.mark_failed(
                             instance.host_id,

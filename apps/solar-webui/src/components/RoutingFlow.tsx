@@ -211,8 +211,12 @@ function RoutingFlowCanvas() {
   );
   const requestList = useMemo(() => Array.from(requests.values()), [requests]);
 
+  // A snapshot built while the endpoint table was unreadable carries null, not
+  // an empty list, so one failed read during an outage keeps the endpoints the
+  // client already holds instead of blanking the column (the same rule
+  // applyRoutingSnapshot applies to the WS snapshot).
   const endpoints = useMemo(
-    () => (isConnected ? eventEndpoints : (fallback?.endpoints ?? [])),
+    () => (isConnected ? eventEndpoints : (fallback?.endpoints ?? eventEndpoints)),
     [isConnected, eventEndpoints, fallback],
   );
 
