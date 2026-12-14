@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import solarClient from '@/api/client';
 import { ApiEndpoint, HostWithInstances, Instance, RoutingState, RoutingStateAggregates } from '@/api/types';
-import { RequestState } from '@/hooks/eventStream/useEventStream';
+import { InstanceStateData, RequestState } from '@/hooks/eventStream/useEventStream';
 
 /**
  * React Flow needs a measured container, which jsdom cannot give it, so the
@@ -54,7 +54,7 @@ vi.mock('reactflow', () => ({
 vi.mock('reactflow/dist/style.css', () => ({}));
 
 const eventStream = {
-  getInstanceState: () => null,
+  getInstanceState: (_hostId: string, _instanceId: string): InstanceStateData | null => null,
   endpoints: [] as ApiEndpoint[],
   isConnected: true,
   concurrency: {} as Record<string, { api_key_id: string | null; api_key_name: string | null; count: number }[]>,
@@ -145,6 +145,7 @@ beforeEach(() => {
   routingEvents.aggregates = null;
   routingEvents.snapshotListener = null;
   eventStream.concurrency = {};
+  eventStream.getInstanceState = () => null;
   instancesHook.hosts = [
     host('h1', 'alpha', [instance('i1', 'chat', 'qwen3.6:35b'), instance('i2', 'embed', 'iris:110m')]),
     host('h2', 'beta', [instance('i3', 'chat', 'qwen3.6:35b')]),
@@ -276,6 +277,27 @@ describe('RoutingFlow instance-state freshness', () => {
     clickNode('model:chat');
 
     expect(canvas().getAttribute('data-busy')).toContain('host:chat:h1');
+  });
+
+  it('retires a state that ages out on the clock while the fleet is idle', async () => {
+    // No event arrives to re-render the page, so the tick is the only thing
+    // that can re-evaluate isCurrentState and drop a state past the window.
+    // The reported stamp is fixed: a real stream repeats the same state object
+    // until the host reports again, it does not re-stamp it on every read.
+    const reportedAt = new Date(Date.now() - 30_000).toISOString();
+    eventStream.getInstanceState = (hostId, instanceId) =>
+      hostId === 'h1' && instanceId === 'i1' ? { busy: true, active_slots: 1, reported_at: reportedAt } : null;
+
+    vi.useFakeTimers();
+    await renderPage();
+    clickNode('model:chat');
+    expect(canvas().getAttribute('data-busy')).toContain('host:chat:h1');
+
+    // Reported 30 s ago against a 60 s window, so 40 s of clock moves it out.
+    await act(async () => void vi.advanceTimersByTime(40_000));
+    vi.useRealTimers();
+
+    expect(canvas().getAttribute('data-busy')).not.toContain('host:chat:h1');
   });
 });
 

@@ -31,6 +31,9 @@ function makeCtx() {
     setConcurrency: (counts: typeof state.concurrency) => {
       state.concurrency = counts;
     },
+    concurrencyStampRef: {
+      current: 0,
+    },
     setInstanceStateStaleMs: (ms: number) => {
       state.instanceStateStaleMs = ms;
     },
@@ -183,6 +186,153 @@ describe('applyRoutingSnapshot ordering and partial payloads', () => {
 
     expect(state.endpoints).toHaveLength(1);
   });
+
+  it('keeps an instance state the client received after the snapshot was stamped', () => {
+    const { ctx, state } = makeCtx();
+    // The host's idle delta landed after the server stamped this snapshot but
+    // before its instance-state read: the payload still carries the older busy
+    // state, and serving it would show a busy instance until the next tick.
+    state.instanceStates = new Map([
+      [
+        'h1:i1',
+        {
+          busy: false,
+          active_slots: 0,
+          reported_at: '2026-12-07T10:00:05Z',
+          received_at: Date.now(),
+        },
+      ],
+    ]);
+
+    applyRoutingSnapshot(
+      snapshot({
+        instance_states: [
+          {
+            host_id: 'h1',
+            instance_id: 'i1',
+            timestamp: '2026-12-07T10:00:00Z',
+            data: { busy: true, active_slots: 1 },
+          },
+        ],
+      }),
+      ctx,
+    );
+
+    expect(state.instanceStates.get('h1:i1')).toMatchObject({ busy: false, active_slots: 0 });
+  });
+
+  it('replaces an instance state the client holds from before the snapshot stamp', () => {
+    const { ctx, state } = makeCtx();
+    state.instanceStates = new Map([
+      ['h1:i1', { busy: false, active_slots: 0, reported_at: '2026-12-07T09:59:50Z', received_at: Date.now() }],
+    ]);
+
+    applyRoutingSnapshot(
+      snapshot({
+        instance_states: [
+          {
+            host_id: 'h1',
+            instance_id: 'i1',
+            timestamp: '2026-12-07T10:00:00Z',
+            data: { busy: true, active_slots: 1 },
+          },
+        ],
+      }),
+      ctx,
+    );
+
+    expect(state.instanceStates.get('h1:i1')).toMatchObject({ busy: true, active_slots: 1 });
+  });
+
+  it('keeps the payload copy when the entry itself is newer than the client copy', () => {
+    const { ctx, state } = makeCtx();
+    // The instance-state read ran after the stamp and saw a report from 10:00:03;
+    // the client still holds the earlier one, so the payload is the newer truth
+    // even though the client's copy is newer than generated_at.
+    state.instanceStates = new Map([
+      ['h1:i1', { busy: true, active_slots: 1, reported_at: '2026-12-07T10:00:01Z', received_at: Date.now() }],
+    ]);
+
+    applyRoutingSnapshot(
+      snapshot({
+        instance_states: [
+          {
+            host_id: 'h1',
+            instance_id: 'i1',
+            timestamp: '2026-12-07T10:00:03Z',
+            data: { busy: false, active_slots: 0 },
+          },
+        ],
+      }),
+      ctx,
+    );
+
+    expect(state.instanceStates.get('h1:i1')).toMatchObject({ busy: false, active_slots: 0 });
+  });
+
+  it('does not revert a request the client saw routed back to queued', () => {
+    const { ctx, state } = makeCtx();
+    // request_routed landed after the stamp; the payload was scanned before it,
+    // so its copy of r1 still says queued and carries no host.
+    state.requests = new Map([
+      [
+        'r1',
+        {
+          request_id: 'r1',
+          status: 'processing',
+          resolved_model: 'qwen-7b',
+          host_id: 'h1',
+          host_name: 'box-a',
+          instance_id: 'i1',
+          timestamp: '2026-12-07T10:00:00Z',
+        },
+      ],
+    ]);
+
+    applyRoutingSnapshot(
+      snapshot({
+        active_requests: [
+          {
+            request_id: 'r1',
+            model: 'qwen-7b',
+            status: 'queued',
+            timestamp: '2026-12-07T10:00:00Z',
+          },
+        ],
+      }),
+      ctx,
+    );
+
+    expect(state.requests.get('r1')).toMatchObject({
+      status: 'processing',
+      host_id: 'h1',
+      instance_id: 'i1',
+      host_name: 'box-a',
+    });
+  });
+
+  it('lets the snapshot route a request the client still has queued', () => {
+    const { ctx, state } = makeCtx();
+    state.requests = new Map([['r1', { request_id: 'r1', status: 'pending', timestamp: '2026-12-07T10:00:00Z' }]]);
+
+    applyRoutingSnapshot(
+      snapshot({
+        active_requests: [
+          {
+            request_id: 'r1',
+            model: 'qwen-7b',
+            host_id: 'h1',
+            instance_id: 'i1',
+            status: 'processing',
+            timestamp: '2026-12-07T10:00:00Z',
+          },
+        ],
+      }),
+      ctx,
+    );
+
+    expect(state.requests.get('r1')).toMatchObject({ status: 'processing', host_id: 'h1' });
+  });
 });
 
 describe('handleRoutingConcurrency', () => {
@@ -203,5 +353,52 @@ describe('handleRoutingConcurrency', () => {
     handleRoutingConcurrency({ type: 'routing_concurrency', data: {} }, ctx);
 
     expect(state.concurrency).toEqual(counts);
+  });
+
+  it('ignores a payload a newer scan has already overtaken', () => {
+    const { ctx, state } = makeCtx();
+    // Two debounced scans racing on the wire: the delayed one is older, and
+    // applying it in arrival order would show a stale `name xN` until the next
+    // event or snapshot.
+    const newer = { 'qwen-7b': [{ api_key_id: 'k1', api_key_name: 'team-alpha', count: 5 }] };
+    const older = { 'qwen-7b': [{ api_key_id: 'k1', api_key_name: 'team-alpha', count: 2 }] };
+
+    handleRoutingConcurrency(
+      { type: 'routing_concurrency', data: { generated_at: '2026-12-07T10:00:05Z', by_model_user: newer } },
+      ctx,
+    );
+    handleRoutingConcurrency(
+      { type: 'routing_concurrency', data: { generated_at: '2026-12-07T10:00:01Z', by_model_user: older } },
+      ctx,
+    );
+
+    expect(state.concurrency).toEqual(newer);
+  });
+
+  it('does not let a snapshot older than the last applied event overwrite the counts', () => {
+    const { ctx, state } = makeCtx();
+    const counts = { 'qwen-7b': [{ api_key_id: 'k1', api_key_name: 'team-alpha', count: 5 }] };
+
+    handleRoutingConcurrency(
+      { type: 'routing_concurrency', data: { generated_at: '2026-12-07T10:00:10Z', by_model_user: counts } },
+      ctx,
+    );
+    // Snapshot stamped at 10:00:00, carrying the count from its older read.
+    applyRoutingSnapshot(snapshot(), ctx);
+
+    expect(state.concurrency).toEqual(counts);
+  });
+
+  it('applies the counts of a snapshot newer than the last applied event', () => {
+    const { ctx, state } = makeCtx();
+    const counts = { 'qwen-7b': [{ api_key_id: 'k1', api_key_name: 'team-alpha', count: 5 }] };
+
+    handleRoutingConcurrency(
+      { type: 'routing_concurrency', data: { generated_at: '2026-12-07T10:00:05Z', by_model_user: counts } },
+      ctx,
+    );
+    applyRoutingSnapshot(snapshot({ generated_at: '2026-12-07T10:00:10Z' }), ctx);
+
+    expect(state.concurrency).toEqual(aggregates.by_model_user);
   });
 });

@@ -258,11 +258,15 @@ function RoutingFlowCanvas() {
 
   // Instance states age out client-side (isCurrentState), and when the fleet
   // is idle no event would otherwise trigger the re-render that drops them --
-  // so re-evaluate on a slow clock instead of waiting for traffic.
-  const [, tickClock] = useState(0);
+  // so re-evaluate on a slow clock instead of waiting for traffic. The tick
+  // stores the wall-clock read and `getState` ages against it, which makes the
+  // reading a real input of the graph memo: a tick that merely re-rendered the
+  // page left the memo holding states it had already judged current, so a
+  // silent instance kept showing its last state until the next event.
+  const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     const staleWindow = Math.min(instanceStateStaleMs, fallbackStateStaleMs);
-    const id = setInterval(() => tickClock((n) => n + 1), Math.min(staleWindow / 6, 15_000));
+    const id = setInterval(() => setNow(Date.now()), Math.min(staleWindow / 6, 15_000));
     return () => clearInterval(id);
   }, [instanceStateStaleMs, fallbackStateStaleMs]);
 
@@ -270,12 +274,12 @@ function RoutingFlowCanvas() {
     (hostId: string, instanceId: string): InstanceStateData | null | undefined => {
       if (isConnected) {
         const state = getInstanceState(hostId, instanceId);
-        return isCurrentState(state, Date.now(), instanceStateStaleMs) ? state : null;
+        return isCurrentState(state, now, instanceStateStaleMs) ? state : null;
       }
       const state = fallbackStates.get(`${hostId}:${instanceId}`) ?? null;
-      return isCurrentState(state, Date.now(), fallbackStateStaleMs) ? state : null;
+      return isCurrentState(state, now, fallbackStateStaleMs) ? state : null;
     },
-    [isConnected, getInstanceState, fallbackStates, instanceStateStaleMs, fallbackStateStaleMs],
+    [isConnected, getInstanceState, fallbackStates, instanceStateStaleMs, fallbackStateStaleMs, now],
   );
 
   // A search is already a narrow answer, so showing its hosts costs nothing

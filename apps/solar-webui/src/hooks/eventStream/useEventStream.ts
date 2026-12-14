@@ -239,6 +239,9 @@ export function useEventStream(handlers: EventHandlers = {}) {
   // absolute state. The routing page renders these instead of counting the
   // browser's own request Map, which is only ever a partial view.
   const [concurrency, setConcurrency] = useState<Record<string, ModelUserCount[]>>({});
+  // Stamp of the newest count state applied (snapshot or event), so a delayed
+  // payload cannot replace a newer one. A plain ref: it never renders.
+  const concurrencyStampRef = useRef(0);
   // One freshness rule for instance state, owned by the server and advertised
   // in every snapshot; the client only ages local deltas with it.
   const [instanceStateStaleMs, setInstanceStateStaleMs] = useState<number>(DEFAULT_INSTANCE_STATE_STALE_MS);
@@ -348,6 +351,7 @@ export function useEventStream(handlers: EventHandlers = {}) {
       setApiKeys,
       setAggregates,
       setConcurrency,
+      concurrencyStampRef,
       setInstanceStateStaleMs,
       awaitingSnapshotRef,
       gatewayFilterRef,

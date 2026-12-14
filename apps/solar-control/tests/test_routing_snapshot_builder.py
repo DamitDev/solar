@@ -482,6 +482,75 @@ async def test_by_model_user_counts_and_management_bucket():
 
 
 @_cm
+async def test_renamed_api_key_is_one_bucket_under_its_latest_name():
+    """A key renamed while requests are in flight is still one identity.
+
+    Buckets keyed by ``(api_key_id, api_key_name)`` split the count across two
+    rows with the same id: the model's users line rendered the same key twice
+    and ``nodes.tsx`` got duplicate React keys from it. The id is the identity;
+    the name is display only, so the entry with the greatest heartbeat wins.
+    """
+    now = datetime.now(timezone.utc)
+    requests = [
+        _active_request(
+            request_id="r1",
+            model="qwen-7b",
+            api_key_id="k1",
+            api_key_name="old-name",
+            last_seen_at=(now - timedelta(seconds=20)).isoformat(),
+        ),
+        _active_request(
+            request_id="r2",
+            model="qwen-7b",
+            api_key_id="k1",
+            api_key_name="new-name",
+            last_seen_at=now.isoformat(),
+        ),
+    ]
+    overrides = {
+        "app.services.routing_snapshot_builder.routing_store.list_requests": AsyncMock(
+            return_value=requests
+        )
+    }
+    with _patched(**overrides):
+        snap = await build_routing_snapshot()
+
+    qwen = snap.aggregates.by_model_user["qwen-7b"]
+    assert [(c.api_key_id, c.api_key_name, c.count) for c in qwen] == [
+        ("k1", "new-name", 2)
+    ]
+    assert snap.aggregates.by_model["qwen-7b"] == 2
+
+
+@_cm
+async def test_renamed_api_key_without_heartbeats_is_still_one_bucket():
+    """Entries predating the heartbeat (mixed-version rollout) have no stamp to
+    order the names by; they must still collapse to the one id, never to two
+    rows the client would key on identically."""
+    requests = [
+        _active_request(
+            request_id="r1", model="qwen-7b", api_key_id="k1", api_key_name="a-name"
+        ),
+        _active_request(
+            request_id="r2", model="qwen-7b", api_key_id="k1", api_key_name="b-name"
+        ),
+    ]
+    overrides = {
+        "app.services.routing_snapshot_builder.routing_store.list_requests": AsyncMock(
+            return_value=requests
+        )
+    }
+    with _patched(**overrides):
+        snap = await build_routing_snapshot()
+
+    qwen = snap.aggregates.by_model_user["qwen-7b"]
+    assert len(qwen) == 1
+    assert qwen[0].api_key_id == "k1"
+    assert qwen[0].count == 2
+    assert qwen[0].api_key_name in {"a-name", "b-name"}
+
+
+@_cm
 async def test_model_user_counts_follow_the_resolved_model():
     """A request routed through a virtual model counts under the model served,
     matching ``by_model``."""

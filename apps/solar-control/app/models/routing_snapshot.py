@@ -91,8 +91,11 @@ class ActiveRequestEntry(BaseModel):
 class ModelUserCount(BaseModel):
     """Concurrent in-flight requests for one API key on one model.
 
-    ``api_key_id``/``api_key_name`` are null for management-key traffic, which
-    the WebUI labels explicitly rather than showing an empty name.
+    One entry per API key *id*: a key renamed while requests are in flight stays
+    a single bucket, and ``api_key_name`` is the name its most recent request
+    reported (display only). ``api_key_id``/``api_key_name`` are null for
+    management-key traffic, which the WebUI labels explicitly rather than
+    showing an empty name.
     """
 
     api_key_id: str | None = None
@@ -120,7 +123,7 @@ class RequestAggregates(BaseModel):
         default_factory=dict,
         description=(
             "model (resolved_model || model) -> per-API-key in-flight counts, "
-            "ordered by count desc then name"
+            "one entry per api_key_id, ordered by count desc then name"
         ),
     )
 

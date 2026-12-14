@@ -189,6 +189,25 @@ def live_entries(
     return [entry for entry in entries if _is_live(entry, moment, stale_after)]
 
 
+def _entry_moment(entry: dict[str, Any]) -> datetime | None:
+    """When a registry entry last spoke, for ordering two entries of one key.
+
+    ``last_seen_at`` is the request's heartbeat and the field that says which
+    copy of a renamed key is the current one; ``timestamp`` (the start) is the
+    fallback for entries written before the heartbeat existed.
+    """
+    raw = entry.get("last_seen_at") or entry.get("timestamp")
+    if not raw:
+        return None
+    try:
+        moment = datetime.fromisoformat(raw)
+    except (ValueError, TypeError):
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment
+
+
 def build_model_user_counts(
     entries: list[dict[str, Any]],
 ) -> dict[str, list[ModelUserCount]]:
@@ -198,31 +217,49 @@ def build_model_user_counts(
     model lands under the model actually served, exactly like ``by_model``.
     Management traffic (no api_key_id) is a real bucket with a null identity;
     the WebUI labels it rather than the server inventing a display name.
+
+    The bucket is the key's id alone. Keying on ``(api_key_id, api_key_name)``
+    split a key renamed while requests were in flight into two rows carrying the
+    same id: the model node rendered that key twice (``name x1`` each, and
+    duplicate React keys in ``nodes.tsx``) instead of one ``name xN``. The name
+    is display only, so the entry with the latest heartbeat wins it; entries
+    with no stamp at all (mixed-version rollout) keep the first name seen
+    instead of inventing an order.
     """
-    tallies: dict[str, Counter[tuple[str | None, str | None]]] = {}
+    tallies: dict[str, Counter[str | None]] = {}
+    names: dict[tuple[str, str | None], tuple[datetime | None, str | None]] = {}
     for entry in entries:
         model = entry.get("resolved_model") or entry.get("model")
         if not model:
             continue
-        identity = (entry.get("api_key_id"), entry.get("api_key_name"))
-        tallies.setdefault(model, Counter())[identity] += 1
+        api_key_id = entry.get("api_key_id")
+        tallies.setdefault(model, Counter())[api_key_id] += 1
+        moment = _entry_moment(entry)
+        current = names.get((model, api_key_id))
+        if current is None or (
+            moment is not None and (current[0] is None or moment > current[0])
+        ):
+            names[(model, api_key_id)] = (moment, entry.get("api_key_name"))
 
     result: dict[str, list[ModelUserCount]] = {}
     for model, counts in tallies.items():
+        latest = {api_key_id: names[(model, api_key_id)][1] for api_key_id in counts}
         # Count desc, then named keys before the anonymous management bucket,
         # then name/id so equal counts keep a stable order.
         ordered = sorted(
             counts.items(),
             key=lambda item: (
                 -item[1],
-                item[0][1] is None,
-                item[0][1] or "",
-                item[0][0] or "",
+                latest[item[0]] is None,
+                latest[item[0]] or "",
+                item[0] or "",
             ),
         )
         result[model] = [
-            ModelUserCount(api_key_id=api_key_id, api_key_name=name, count=count)
-            for (api_key_id, name), count in ordered
+            ModelUserCount(
+                api_key_id=api_key_id, api_key_name=latest[api_key_id], count=count
+            )
+            for api_key_id, count in ordered
         ]
     return result
 
