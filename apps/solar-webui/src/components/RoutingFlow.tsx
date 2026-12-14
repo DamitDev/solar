@@ -238,14 +238,25 @@ function RoutingFlowCanvas() {
 
   const fallbackStates = useMemo(() => snapshotInstanceStates(fallback), [fallback]);
 
+  // The REST mirror advertises the same `instance_state_stale_after_s` the WS
+  // snapshot does, but a client that loads with the socket down never applies
+  // that snapshot -- so the polled states age with the window the poll carries,
+  // falling back to the context value only when it carries none. One freshness
+  // rule, whichever transport delivered the state.
+  const fallbackStateStaleMs =
+    typeof fallback?.instance_state_stale_after_s === 'number'
+      ? fallback.instance_state_stale_after_s * 1000
+      : instanceStateStaleMs;
+
   // Instance states age out client-side (isCurrentState), and when the fleet
   // is idle no event would otherwise trigger the re-render that drops them --
   // so re-evaluate on a slow clock instead of waiting for traffic.
   const [, tickClock] = useState(0);
   useEffect(() => {
-    const id = setInterval(() => tickClock((n) => n + 1), Math.min(instanceStateStaleMs / 6, 15_000));
+    const staleWindow = Math.min(instanceStateStaleMs, fallbackStateStaleMs);
+    const id = setInterval(() => tickClock((n) => n + 1), Math.min(staleWindow / 6, 15_000));
     return () => clearInterval(id);
-  }, [instanceStateStaleMs]);
+  }, [instanceStateStaleMs, fallbackStateStaleMs]);
 
   const getState = useCallback(
     (hostId: string, instanceId: string): InstanceStateData | null | undefined => {
@@ -254,9 +265,9 @@ function RoutingFlowCanvas() {
         return isCurrentState(state, Date.now(), instanceStateStaleMs) ? state : null;
       }
       const state = fallbackStates.get(`${hostId}:${instanceId}`) ?? null;
-      return isCurrentState(state, Date.now(), instanceStateStaleMs) ? state : null;
+      return isCurrentState(state, Date.now(), fallbackStateStaleMs) ? state : null;
     },
-    [isConnected, getInstanceState, fallbackStates, instanceStateStaleMs],
+    [isConnected, getInstanceState, fallbackStates, instanceStateStaleMs, fallbackStateStaleMs],
   );
 
   // A search is already a narrow answer, so showing its hosts costs nothing

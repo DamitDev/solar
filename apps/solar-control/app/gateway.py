@@ -1910,25 +1910,25 @@ class OpenAIGateway:
 
         The payload is absolute state recomputed from the registry, so a
         duplicate emission from two replicas is idempotent on the client.
+
+        No local-participant gate here, deliberately. ``get_participants`` only
+        reports the clients connected to the replica it is called on, while the
+        Redis manager fans the emit out to every replica: API traffic and the
+        browser can land on different pods, so a local-only check would starve
+        the viewers attached elsewhere until the next 15 s snapshot. Unlike
+        ``_snapshot_tick`` — which every replica runs on its own timer — this
+        emit is triggered only on the replica that handled the request, so it
+        must go out unconditionally.
         """
         from app.services.routing_snapshot_builder import (
             build_model_user_counts,
             live_entries,
         )
-        from app.socketio_app.webui_handlers import (
-            broadcast_routing_concurrency,
-            sio,
-        )
+        from app.socketio_app.webui_handlers import broadcast_routing_concurrency
 
         delay = max(0.0, settings.routing_concurrency_debounce_ms) / 1000.0
         await asyncio.sleep(delay)
         try:
-            # Nothing is watching: skip the registry scan entirely. Counting the
-            # namespace's room ``None`` is the same test _snapshot_tick uses —
-            # BaseManager.pre_connect puts every connected client there, and
-            # nothing enters a namespace-named room.
-            if not any(True for _ in sio.manager.get_participants("/webui", None)):
-                return
             entries = live_entries(await routing_store.list_requests())
             counts = build_model_user_counts(entries)
             await broadcast_routing_concurrency(
@@ -2262,7 +2262,7 @@ class OpenAIGateway:
                             request_id,
                             model,
                             endpoint_id,
-                            reason=f"{type(exc).__name__}: {exc}",
+                            reason=_abandon_reason(exc),
                             client_ip=client_ip,
                             api_key_id=api_key_id,
                             api_key_name=api_key_name,
@@ -2660,7 +2660,7 @@ class OpenAIGateway:
                         request_id,
                         model,
                         endpoint_id,
-                        reason=f"{type(exc).__name__}: {exc}",
+                        reason=_abandon_reason(exc),
                         client_ip=client_ip,
                         api_key_id=api_key_id,
                         api_key_name=api_key_name,

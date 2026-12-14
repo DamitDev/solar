@@ -362,6 +362,79 @@ async def test_cancellation_before_placement_cleans_up_the_entry():
 
 
 @pytest.mark.anyio
+async def test_cancellation_during_route_placement_reports_a_client_disconnect():
+    """A cancel inside placement is the client going away, exactly like one
+    before placement: the cleanup must say so, not `CancelledError: `."""
+    gateway = OpenAIGateway()
+    schedule = MagicMock()
+
+    async def _fake_broadcast(self, event, **_kwargs):
+        if event["type"] == WSMessageType.REQUEST_START:
+            task = asyncio.get_running_loop().create_task(asyncio.sleep(0))
+            self._request_heartbeats[event["data"]["request_id"]] = task
+
+    with (
+        patch.object(OpenAIGateway, "_broadcast_routing_event", _fake_broadcast),
+        patch.object(OpenAIGateway, "_ensure_session", AsyncMock(return_value=None)),
+        patch.object(
+            OpenAIGateway,
+            "_resolve_virtual",
+            AsyncMock(return_value=(None, None, None)),
+        ),
+        patch.object(
+            OpenAIGateway,
+            "_find_instance_or_retry",
+            AsyncMock(side_effect=asyncio.CancelledError),
+        ),
+        patch.object(OpenAIGateway, "_schedule_abandoned_request", schedule),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        gateway.session = object()  # type: ignore[assignment]
+        await gateway.route_request("qwen-7b", "/v1/chat/completions", {})
+
+    reasons = [call.kwargs["reason"] for call in schedule.call_args_list]
+    assert reasons
+    assert set(reasons) == {"Client disconnected"}
+
+
+@pytest.mark.anyio
+async def test_cancellation_during_stream_placement_reports_a_client_disconnect():
+    """The streaming placement handler has the same rule: a cancel there is the
+    client disconnecting, not a named server fault."""
+    gateway = OpenAIGateway()
+    schedule = MagicMock()
+
+    async def _fake_broadcast(self, event, **_kwargs):
+        if event["type"] == WSMessageType.REQUEST_START:
+            task = asyncio.get_running_loop().create_task(asyncio.sleep(0))
+            self._request_heartbeats[event["data"]["request_id"]] = task
+
+    with (
+        patch.object(OpenAIGateway, "_broadcast_routing_event", _fake_broadcast),
+        patch.object(OpenAIGateway, "_ensure_session", AsyncMock(return_value=None)),
+        patch.object(
+            OpenAIGateway,
+            "_resolve_virtual",
+            AsyncMock(return_value=(None, None, None)),
+        ),
+        patch.object(
+            OpenAIGateway,
+            "_find_instance_or_retry",
+            AsyncMock(side_effect=asyncio.CancelledError),
+        ),
+        patch.object(OpenAIGateway, "_schedule_abandoned_request", schedule),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        gateway.session = object()  # type: ignore[assignment]
+        stream = gateway.stream_request("qwen-7b", "/v1/chat/completions", {})
+        await stream.__anext__()
+
+    reasons = [call.kwargs["reason"] for call in schedule.call_args_list]
+    assert reasons
+    assert set(reasons) == {"Client disconnected"}
+
+
+@pytest.mark.anyio
 async def test_racing_abandoned_cleanups_report_once():
     """Both cleanups may read the entry before either deletes it. The delete is
     the atomic claim, so exactly one wins and /gateway gets one error row."""
@@ -470,14 +543,21 @@ async def test_stream_upstream_rejection_is_reported_once():
 
 
 @pytest.mark.anyio
-async def test_concurrency_emit_skips_the_scan_when_nobody_is_connected(
+async def test_concurrency_emit_scans_and_broadcasts_without_local_participants(
     monkeypatch,
 ):
+    """A request handled by a replica with no browser on it must still push.
+
+    `get_participants` only reports the clients connected to this replica, while
+    the Redis manager fans the emit out to every replica: API traffic and the
+    browser can land on different pods, so a local-only gate starves viewers
+    attached elsewhere until the next snapshot tick.
+    """
     from app.socketio_app import webui_handlers
 
     monkeypatch.setattr(settings, "routing_concurrency_debounce_ms", 0)
     gateway = OpenAIGateway()
-    listing = AsyncMock()
+    listing = AsyncMock(return_value=[])
     broadcast = AsyncMock()
     with (
         patch("app.gateway.routing_store.list_requests", listing),
@@ -486,8 +566,8 @@ async def test_concurrency_emit_skips_the_scan_when_nobody_is_connected(
     ):
         await gateway._emit_concurrency_soon()
 
-    listing.assert_not_awaited()
-    broadcast.assert_not_awaited()
+    listing.assert_awaited_once()
+    broadcast.assert_awaited_once()
 
 
 @pytest.mark.anyio

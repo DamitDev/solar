@@ -23,6 +23,10 @@ vi.mock('reactflow', () => ({
     <div
       data-testid="react-flow"
       data-nodes={nodes.map((node) => node.id).join(',')}
+      data-busy={nodes
+        .filter((node) => (node.data.state as { busy?: boolean } | null | undefined)?.busy)
+        .map((node) => node.id)
+        .join(',')}
       data-edges={String(edges.length)}
       data-dimmed={nodes
         .filter((node) => node.data.dimmed)
@@ -219,6 +223,59 @@ describe('RoutingFlow endpoints', () => {
     await waitFor(() =>
       expect(within(screen.getByTestId('request-ticker')).getAllByText('chat').length).toBeGreaterThan(0),
     );
+  });
+});
+
+describe('RoutingFlow instance-state freshness', () => {
+  const bootState = (ageMs: number): RoutingState['instance_states'][number] => ({
+    host_id: 'h1',
+    instance_id: 'i1',
+    timestamp: new Date(Date.now() - ageMs).toISOString(),
+    data: { busy: true, phase: 'prefill', prefill_progress: 0.5, active_slots: 0 },
+  });
+
+  function spyRoutingStateWithStates(states: RoutingState['instance_states'], staleAfterS?: number) {
+    vi.spyOn(solarClient, 'getRoutingState').mockResolvedValue({
+      schema_version: 1,
+      generated_at: '2026-08-13T12:00:00Z',
+      ...(staleAfterS === undefined ? {} : { instance_state_stale_after_s: staleAfterS }),
+      instance_states: states,
+      active_requests: [],
+      aggregates: { by_instance: {}, by_host: {}, by_model: {}, by_endpoint: {}, queued: 0, processing: 0, errored: 0 },
+      endpoints: [endpoint('e1', 'prod')],
+    } as RoutingState);
+  }
+
+  async function pollOnceWhileDown() {
+    setConnected(false);
+    vi.useFakeTimers();
+    await renderPage();
+    await act(async () => void vi.advanceTimersByTime(10000));
+    await act(() => Promise.resolve());
+    vi.useRealTimers();
+  }
+
+  it('ages the REST fallback states with the window the polled snapshot advertises', async () => {
+    // A client that loads with the socket down never applies the WS snapshot,
+    // so the window the poll advertises is the only freshness rule it can
+    // honour: 15 s is inside the 60 s context default, outside a 1 s server
+    // window.
+    spyRoutingStateWithStates([bootState(15_000)], 1);
+    await pollOnceWhileDown();
+
+    clickNode('model:chat');
+
+    expect(nodeIds()).toContain('host:chat:h1');
+    expect(canvas().getAttribute('data-busy')).not.toContain('host:chat:h1');
+  });
+
+  it('keeps the context window when the snapshot does not advertise one', async () => {
+    spyRoutingStateWithStates([bootState(15_000)]);
+    await pollOnceWhileDown();
+
+    clickNode('model:chat');
+
+    expect(canvas().getAttribute('data-busy')).toContain('host:chat:h1');
   });
 });
 
