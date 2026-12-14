@@ -140,7 +140,12 @@ class RoutingSnapshot(BaseModel):
 
     schema_version: int = SCHEMA_VERSION
     generated_at: str = Field(
-        ..., description="ISO 8601 timestamp when the snapshot was composed"
+        ...,
+        description=(
+            "ISO 8601 timestamp stamped when composition began, before the "
+            "reads: a delta newer than it is known not to be covered by this "
+            "snapshot"
+        ),
     )
     instance_state_stale_after_s: float = Field(
         default=60.0,

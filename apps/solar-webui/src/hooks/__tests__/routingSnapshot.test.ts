@@ -147,6 +147,34 @@ describe('applyRoutingSnapshot ordering and partial payloads', () => {
     expect(state.requests.has('r1')).toBe(false);
   });
 
+  it('keeps a request that started after the snapshot was stamped', () => {
+    const { ctx, state } = makeCtx();
+    // request_start landed while the server was scanning the registry for this
+    // snapshot: the request postdates the stamp, so the payload cannot have
+    // seen it. Wiping it here would blank the request from the ticker and the
+    // graph until its next event.
+    state.requests = new Map([
+      ['r-late', { request_id: 'r-late', status: 'pending', timestamp: '2026-12-07T10:00:05Z' }],
+    ]);
+
+    applyRoutingSnapshot(snapshot(), ctx);
+
+    expect(state.requests.get('r-late')).toMatchObject({ request_id: 'r-late', status: 'pending' });
+  });
+
+  it('drops a request older than the stamp that the server no longer reports', () => {
+    const { ctx, state } = makeCtx();
+    // Older than generated_at, so the scan did cover it: the server dropping it
+    // is the newer truth and the client copy is a ghost.
+    state.requests = new Map([
+      ['r-old', { request_id: 'r-old', status: 'processing', timestamp: '2026-12-07T09:59:59Z' }],
+    ]);
+
+    applyRoutingSnapshot(snapshot(), ctx);
+
+    expect(state.requests.has('r-old')).toBe(false);
+  });
+
   it('keeps the endpoint column when the server could not read it', () => {
     const { ctx, state } = makeCtx();
     state.endpoints = [{ id: 'ep1', name: 'prod' }] as never[];

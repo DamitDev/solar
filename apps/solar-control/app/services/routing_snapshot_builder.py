@@ -325,7 +325,14 @@ async def build_routing_snapshot() -> RoutingSnapshot:
     Never raises for a failing data source where it can degrade gracefully
     (endpoints); Redis/DB reads that fail upstream propagate so the caller can
     decide how to surface the outage.
+
+    ``generated_at`` is stamped before the reads, not after: the WebUI applies a
+    routing delta that lands while this build runs, and a stamp taken at the end
+    would claim coverage of a registry read it never saw, so the older payload
+    would wipe the delta. Stamped first, a request whose own timestamp is newer
+    than it is known not to be covered and the client keeps it.
     """
+    generated_at = datetime.now(timezone.utc)
     hosts = await _build_hosts()
     instance_states = await _build_instance_states()
     active_requests, aggregates = await _build_active_requests_and_aggregates()
@@ -333,7 +340,7 @@ async def build_routing_snapshot() -> RoutingSnapshot:
     pending_hosts = await host_store.get_all_pending()
 
     return RoutingSnapshot(
-        generated_at=datetime.now(timezone.utc).isoformat(),
+        generated_at=generated_at.isoformat(),
         instance_state_stale_after_s=settings.instance_state_stale_after_s,
         hosts=hosts,
         instance_states=instance_states,

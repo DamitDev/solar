@@ -293,7 +293,7 @@ describe('buildFlowGraph snapshot aggregates', () => {
     });
   });
 
-  it('ignores error requests when weighting the hops', () => {
+  it('paints a hop the aggregates report as busy with the active tone', () => {
     const graph = buildFlowGraph({
       hosts,
       endpoints,

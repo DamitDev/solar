@@ -101,6 +101,33 @@ async def test_empty_snapshot_shapes():
 
 
 @_cm
+async def test_generated_at_is_stamped_before_the_data_reads():
+    """The client tells a raced delta apart by this stamp.
+
+    A stamp taken at the end of the build claims coverage of a registry read it
+    never saw: a ``request_start`` applied while the build ran would be wiped by
+    the older payload. Stamped first, "newer than generated_at" means "not
+    covered by this snapshot", which is what the WebUI keeps a request on.
+    """
+    read_at: list[datetime] = []
+
+    async def _list_requests():
+        read_at.append(datetime.now(timezone.utc))
+        return []
+
+    overrides = {
+        "app.services.routing_snapshot_builder.routing_store.list_requests": AsyncMock(
+            side_effect=_list_requests
+        )
+    }
+    with _patched(**overrides):
+        snap = await build_routing_snapshot()
+
+    assert read_at, "the builder must read the request registry"
+    assert datetime.fromisoformat(snap.generated_at) <= read_at[0]
+
+
+@_cm
 async def test_hosts_compiled_with_status_drain_and_health():
     h = _host(host_id="host-1", name="box-a")
     overrides = {

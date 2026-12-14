@@ -72,10 +72,30 @@ export function applyRoutingSnapshot(snap: RoutingState, ctx: DispatchContext): 
   // A snapshot built before a request finished would otherwise put it back as
   // processing for a full interval, so it may not resurrect a request the
   // client already saw finish: drop the id from the incoming map.
+  //
+  // The same race runs the other way for a request that starts while the server
+  // is reading the registry: the delta is applied first, then the older payload
+  // replaces the map and the request vanishes from the ticker and the graph
+  // until its next event. The server stamps `generated_at` before those reads,
+  // so a still-active request the client holds whose own timestamp is newer
+  // than the stamp is known not to be covered here and is carried over. A
+  // client-only ghost then survives at most one interval, which the bounded
+  // reconciliation allows.
+  const generatedAt = Date.parse(snap.generated_at ?? '');
   ctx.setRequests((prev) => {
     for (const [requestId, request] of prev) {
       if ((request.status === 'success' || request.status === 'error') && requestMap.has(requestId)) {
         requestMap.delete(requestId);
+      }
+    }
+    if (Number.isFinite(generatedAt)) {
+      for (const [requestId, request] of prev) {
+        if (requestMap.has(requestId)) continue;
+        if (request.status === 'success' || request.status === 'error' || request.removing) continue;
+        const started = Date.parse(request.timestamp);
+        if (Number.isFinite(started) && started > generatedAt) {
+          requestMap.set(requestId, request);
+        }
       }
     }
     return requestMap;
