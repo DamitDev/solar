@@ -174,6 +174,42 @@ export function formatTokenCount(count: number | undefined | null): string {
   return rounded.replace(/\.0$/, '');
 }
 
+/**
+ * Prompt-cache hit ratio as a fraction, or null when it is unknown.
+ *
+ * Covers both places the ratio is shown. For a single request (the Requests
+ * table) `cachedTokens` is the cache-hit portion of that request's full input
+ * (`promptTokens`). For an aggregate (the By User breakdown) `cachedTokens` is
+ * the summed cached tokens of the cache-aware success rows and `promptTokens`
+ * their summed measured prompt tokens. A null/undefined/NaN `cachedTokens`
+ * means the split was never attributed (not a cache-aware backend), so the
+ * ratio is unknown — not 0%. Same for a missing, non-numeric or non-positive
+ * `promptTokens`, where there is nothing to divide by. Mirrors the page-level
+ * Cache hit card, whose denominator counts only the rows that carry a measured
+ * `cached_tokens`.
+ */
+export function getHitRatio(
+  cachedTokens: number | undefined | null,
+  promptTokens: number | undefined | null,
+): number | null {
+  if (cachedTokens === undefined || cachedTokens === null || isNaN(cachedTokens)) {
+    return null;
+  }
+  if (promptTokens === undefined || promptTokens === null || isNaN(promptTokens) || promptTokens <= 0) {
+    return null;
+  }
+  return cachedTokens / promptTokens;
+}
+
+/** `getHitRatio` as a percentage with one decimal, or a dash when unknown. */
+export function formatHitRatio(
+  cachedTokens: number | undefined | null,
+  promptTokens: number | undefined | null,
+): string {
+  const ratio = getHitRatio(cachedTokens, promptTokens);
+  return ratio === null ? '—' : `${(ratio * 100).toFixed(1)}%`;
+}
+
 export function formatBytes(bytes: number | undefined | null): string {
   if (bytes === undefined || bytes === null || isNaN(bytes)) return '—';
   if (bytes === 0) return '0 B';

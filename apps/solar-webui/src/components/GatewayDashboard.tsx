@@ -5,7 +5,7 @@ import { ApiEndpoint, GatewayStats, GatewayRequestSummary } from '@/api/types';
 import { useEventStreamContext } from '@/context/EventStreamContext';
 import { useFallbackPolling } from '@/hooks/useFallbackPolling';
 import { mergeRealtimeStats } from '@/lib/gatewayStats';
-import { formatTokenCount } from '@/lib/utils';
+import { formatHitRatio, formatTokenCount } from '@/lib/utils';
 import { Sparkline } from './charts/Sparkline';
 import { NORD, seriesColor } from './charts/chartTheme';
 import { useGatewayTimeseries } from '@/hooks/useGatewayTimeseries';
@@ -173,6 +173,7 @@ export function GatewayDashboard() {
         endpoint_label: u.endpoint_name ?? undefined,
         completed: u.completed,
         token_in: u.token_in,
+        token_in_measured: u.token_in_measured,
         token_cached: u.token_cached,
         token_out: u.token_out,
         avg_duration_s: u.avg_duration_s,
@@ -655,10 +656,10 @@ export function GatewayDashboard() {
                 <th className="text-left px-3 py-2">Model</th>
                 <th className="text-left px-3 py-2">Status</th>
                 <th className="text-left px-3 py-2">Host</th>
-                <th className="w-[6%] text-left px-3 py-2">Input</th>
                 <th className="w-[5%] text-left px-3 py-2">Miss</th>
                 <th className="w-[5%] text-left px-3 py-2">Hit</th>
                 <th className="w-[6%] text-left px-3 py-2">Output</th>
+                <th className="w-[7%] text-left px-3 py-2 whitespace-nowrap overflow-hidden">Hit ratio</th>
                 <th className="w-[7%] text-left px-3 py-2 whitespace-nowrap overflow-hidden">Duration</th>
                 <th className="w-[6%] text-left px-3 py-2 whitespace-nowrap overflow-hidden">Attempts</th>
               </tr>
@@ -723,14 +724,21 @@ export function GatewayDashboard() {
                         {r.host_name || r.host_id || '—'}
                       </span>
                     </td>
-                    <td className="px-3 py-2">{formatTokenCount(r.prompt_tokens)}</td>
-                    <td className="px-3 py-2">
+                    <td
+                      className="px-3 py-2"
+                      title={
+                        r.cached_tokens == null && r.prompt_tokens != null
+                          ? `${formatTokenCount(r.prompt_tokens)} prompt tokens (cache split not attributed)`
+                          : undefined
+                      }
+                    >
                       {r.cached_tokens != null && r.prompt_tokens != null
                         ? formatTokenCount(r.prompt_tokens - r.cached_tokens)
                         : '—'}
                     </td>
                     <td className="px-3 py-2">{r.cached_tokens != null ? formatTokenCount(r.cached_tokens) : '—'}</td>
                     <td className="px-3 py-2">{formatTokenCount(r.completion_tokens)}</td>
+                    <td className="px-3 py-2">{formatHitRatio(r.cached_tokens, r.prompt_tokens)}</td>
                     <td className="px-3 py-2">{r.duration_s?.toFixed(2)}s</td>
                     <td className="px-3 py-2">{r.attempts}</td>
                   </tr>
@@ -792,6 +800,7 @@ export function GatewayDashboard() {
         labelHeading="User"
         rows={userRows}
         showEndpoint
+        showHitRatio
         showTokens
         defaultSort={{ key: 'tokens', direction: 'desc' }}
       />

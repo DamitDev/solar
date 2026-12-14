@@ -25,7 +25,9 @@ type Split = 'status' | 'endpoint' | 'model' | 'host';
 const METRICS: Array<{ id: Metric; label: string }> = [
   { id: 'requests', label: 'Requests' },
   { id: 'tokens', label: 'Tokens' },
-  { id: 'latency', label: 'Latency' },
+  // The value is avg_duration_s (wall-clock request duration), so it is
+  // labelled Duration; the metric id stays 'latency' for the chart plumbing.
+  { id: 'latency', label: 'Duration' },
 ];
 
 const SPLITS: Array<{ id: Split; label: string }> = [

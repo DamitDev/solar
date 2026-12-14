@@ -313,7 +313,7 @@ export function EndpointCard({
           Tokens: {totalTokens.toLocaleString()}
           {u?.total_cached_tokens ? ` (hit ${u.total_cached_tokens.toLocaleString()})` : ''}
         </div>
-        <div className="text-nord-4">Avg latency: {avgLatency}s</div>
+        <div className="text-nord-4">Avg duration: {avgLatency}s</div>
       </div>
 
       <div className="mt-4 space-y-2">

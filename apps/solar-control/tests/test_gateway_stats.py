@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+from sqlalchemy.dialects import postgresql
 
 from app.database.logs import GatewayLogger
 from app.gateway import OpenAIGateway
@@ -39,6 +40,8 @@ class _FakeSession:
 
     def __init__(self, results):
         self._results = list(results)
+        # Keep every statement so a test can compile the SQL it was handed.
+        self.statements = []
 
     async def __aenter__(self):
         return self
@@ -47,6 +50,7 @@ class _FakeSession:
         return False
 
     async def execute(self, stmt):
+        self.statements.append(stmt)
         return _Result(self._results.pop(0))
 
 
@@ -102,6 +106,7 @@ def _user_row(
     api_key_name,
     completed=1,
     token_in=0,
+    token_in_measured=0,
     token_cached=0,
     token_out=0,
     endpoint_name=None,
@@ -112,6 +117,7 @@ def _user_row(
         endpoint_name=endpoint_name,
         completed=completed,
         token_in=token_in,
+        token_in_measured=token_in_measured,
         token_cached=token_cached,
         token_out=token_out,
         avg_duration_s=1.0,
@@ -158,6 +164,73 @@ async def test_users_breakdown_groups_by_api_key():
     assert by_name["alice"]["endpoint_name"] == "UI Test Endpoint"
     # NULL name snapshot falls back to the key id for the label
     assert stats["users"][1]["api_key_name"] == "22222222-2222-2222-2222-222222222222"
+
+
+@pytest.mark.anyio
+async def test_user_breakdown_carries_the_measured_denominator():
+    """Each users[] entry exposes the denominator the By User hit ratio divides
+    by: prompt tokens over that key's cache-aware rows only, the same rule the
+    page-level rate uses. Unattributed input must not dilute the ratio, and a
+    key with no cache-aware success reports 0 (the WebUI shows a dash, not 0%)."""
+    logger = GatewayLogger()
+    results = [
+        _agg_row(completed=5, token_in_total=1200, p_count=5, c_count=5),
+        [_model_row("m1", completed=5)],
+        [_host_row("h1", completed=5)],
+        [
+            # 300 cached of 500 measured prompt tokens; the other 200 came
+            # from a NULL-cached_tokens row that stays out of the denominator.
+            _user_row(
+                "k1",
+                "alice",
+                completed=3,
+                token_in=700,
+                token_in_measured=500,
+                token_cached=300,
+            ),
+            # Cache-aware but nothing hit: a real 0%, distinguishable from
+            # the unmeasured case only by its non-zero denominator.
+            _user_row(
+                "k2",
+                "bob",
+                completed=1,
+                token_in=300,
+                token_in_measured=300,
+                token_cached=0,
+            ),
+            # No cache-aware success at all.
+            _user_row(
+                "k3",
+                "carol",
+                completed=1,
+                token_in=200,
+                token_in_measured=0,
+                token_cached=0,
+            ),
+        ],
+        0,
+    ]
+
+    session = _FakeSession(results)
+    with patch("app.database.logs.get_session_factory", lambda: lambda: session):
+        stats = await logger.read_stats(START, END)
+
+    by_name = {u["api_key_name"]: u for u in stats["users"]}
+    assert by_name["alice"]["token_in"] == 700
+    assert by_name["alice"]["token_in_measured"] == 500
+    assert by_name["alice"]["token_cached"] == 300
+    assert by_name["bob"]["token_in_measured"] == 300
+    assert by_name["carol"]["token_in_measured"] == 0
+
+    # The denominator is computed in SQL, so pin it there: canned rows alone
+    # cannot prove the users[] aggregate actually drops unattributed requests.
+    # agg, models, hosts, users, reroutes -- the By User SELECT is the fourth.
+    user_sql = str(session.statements[3].compile(dialect=postgresql.dialect()))
+    assert "AS token_in_measured" in user_sql
+    assert (
+        "sum(gateway_requests.prompt_tokens) "
+        "FILTER (WHERE gateway_requests.cached_tokens IS NOT NULL)" in user_sql
+    )
 
 
 @pytest.mark.anyio
