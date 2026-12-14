@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+from sqlalchemy.dialects import postgresql
 
 from app.database.logs import GatewayLogger
 from app.gateway import OpenAIGateway
@@ -39,6 +40,8 @@ class _FakeSession:
 
     def __init__(self, results):
         self._results = list(results)
+        # Keep every statement so a test can compile the SQL it was handed.
+        self.statements = []
 
     async def __aenter__(self):
         return self
@@ -47,6 +50,7 @@ class _FakeSession:
         return False
 
     async def execute(self, stmt):
+        self.statements.append(stmt)
         return _Result(self._results.pop(0))
 
 
@@ -207,7 +211,8 @@ async def test_user_breakdown_carries_the_measured_denominator():
         0,
     ]
 
-    with _patch_session(results):
+    session = _FakeSession(results)
+    with patch("app.database.logs.get_session_factory", lambda: lambda: session):
         stats = await logger.read_stats(START, END)
 
     by_name = {u["api_key_name"]: u for u in stats["users"]}
@@ -216,6 +221,16 @@ async def test_user_breakdown_carries_the_measured_denominator():
     assert by_name["alice"]["token_cached"] == 300
     assert by_name["bob"]["token_in_measured"] == 300
     assert by_name["carol"]["token_in_measured"] == 0
+
+    # The denominator is computed in SQL, so pin it there: canned rows alone
+    # cannot prove the users[] aggregate actually drops unattributed requests.
+    # agg, models, hosts, users, reroutes -- the By User SELECT is the fourth.
+    user_sql = str(session.statements[3].compile(dialect=postgresql.dialect()))
+    assert "AS token_in_measured" in user_sql
+    assert (
+        "sum(gateway_requests.prompt_tokens) "
+        "FILTER (WHERE gateway_requests.cached_tokens IS NOT NULL)" in user_sql
+    )
 
 
 @pytest.mark.anyio

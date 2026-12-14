@@ -724,7 +724,14 @@ export function GatewayDashboard() {
                         {r.host_name || r.host_id || '—'}
                       </span>
                     </td>
-                    <td className="px-3 py-2">
+                    <td
+                      className="px-3 py-2"
+                      title={
+                        r.cached_tokens == null && r.prompt_tokens != null
+                          ? `${formatTokenCount(r.prompt_tokens)} prompt tokens (cache split not attributed)`
+                          : undefined
+                      }
+                    >
                       {r.cached_tokens != null && r.prompt_tokens != null
                         ? formatTokenCount(r.prompt_tokens - r.cached_tokens)
                         : '—'}
