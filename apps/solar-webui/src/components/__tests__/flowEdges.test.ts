@@ -23,6 +23,7 @@ function graphOf(edges: FlowGraphEdge[]): FlowGraph {
     aliases: [],
     instanceCount: 0,
     aliasByInstance: new Map(),
+    shownHosts: new Map(),
   };
 }
 

@@ -448,7 +448,14 @@ export function useEventStream(handlers: EventHandlers = {}) {
           }
           solarClient
             .getRoutingState()
-            .then((snap) => applyRoutingSnapshot(snap, ctx))
+            .then((snap) => {
+              // The gate can disarm while this request is in flight: the WS
+              // snapshot may land first (or the socket may reconnect and
+              // deliver one). Applying this older reply then would replace the
+              // newer base, so a reply the gate no longer wants is dropped.
+              if (!awaitingSnapshotRef.current) return;
+              applyRoutingSnapshot(snap, ctx);
+            })
             .catch((err) => {
               console.warn('EventStream: snapshot fallback failed', err);
             });

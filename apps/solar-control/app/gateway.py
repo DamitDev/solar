@@ -183,6 +183,10 @@ class OpenAIGateway:
         # registry past the point where a fixed TTL would have dropped it; a
         # crashed replica simply stops beating and its entries go stale.
         self._request_heartbeats: dict[str, asyncio.Task] = {}
+        # request_id -> the reason its abandoned-request cleanup was scheduled
+        # with. The first schedule owns the terminal report; the entry is
+        # dropped when the cleanup task finishes.
+        self._abandon_scheduled: dict[str, str | None] = {}
         # Coalesced routing_concurrency broadcast, so a burst of starts costs
         # one registry scan instead of one per request.
         self._concurrency_task: asyncio.Task | None = None
@@ -1817,14 +1821,23 @@ class OpenAIGateway:
         The registry entry then survives, and the heartbeat keeps refreshing it
         forever because touching an existing key always succeeds.
 
-        The cleanup is idempotent: the terminal delete is the atomic claim, so
-        exactly one caller sees a removed entry and reports. A path that emits
-        and then re-raises may schedule the cleanup twice (the heartbeat is
-        still registered until the spawned task runs), and both cleanups run
-        the same delete — but the loser reads 0 and stays silent, so the
-        /gateway error surface gets one row, not two.
+        One cleanup per request per replica: the first schedule claims the
+        request in ``_abandon_scheduled`` and every later call returns without
+        spawning a task. That matters on the streaming path, which schedules a
+        silent cleanup (``reason=None``) when the body finished and then reaches
+        the enclosing ``finally`` while the heartbeat is still registered
+        (the spawned task has not run yet) — without the claim the ``finally``
+        would schedule a second, loud cleanup, and whichever task won the
+        registry delete would decide whether a completed request got an error
+        row. First reason wins, so the silent one does.
+
+        The atomic delete stays the guard across replicas: a cleanup on another
+        replica deletes the key first and this one reads 0 and stays silent.
         """
-        self._spawn_task(
+        if request_id in self._abandon_scheduled:
+            return
+        self._abandon_scheduled[request_id] = reason
+        task = self._spawn_task(
             self._finish_abandoned_request(
                 request_id,
                 model,
@@ -1837,6 +1850,11 @@ class OpenAIGateway:
             ),
             name=f"abandoned:{request_id}",
         )
+
+        def _forget(done: asyncio.Task, rid: str = request_id) -> None:
+            self._abandon_scheduled.pop(rid, None)
+
+        task.add_done_callback(_forget)
 
     async def _finish_abandoned_request(
         self,
@@ -2546,9 +2564,10 @@ class OpenAIGateway:
         finally:
             # Every exit that never reached a terminal event leaves a registry
             # entry whose heartbeat keeps refreshing it, so only the ceiling
-            # would reap it. The heartbeat registry is the exact test (a
-            # terminal emit pops it synchronously) and the cleanup no-ops when
-            # the entry is already gone, so a double schedule is harmless.
+            # would reap it. The heartbeat registry is the cheap test (a
+            # terminal emit pops it synchronously); the schedule itself is
+            # idempotent per request, so a path that already cleaned up here
+            # keeps its own (first) reason and this call is a no-op.
             if request_id in self._request_heartbeats:
                 self._schedule_abandoned_request(
                     request_id,
@@ -2899,9 +2918,10 @@ class OpenAIGateway:
         finally:
             # Every exit that never reached a terminal event leaves a registry
             # entry whose heartbeat keeps refreshing it, so only the ceiling
-            # would reap it. The heartbeat registry is the exact test (a
-            # terminal emit pops it synchronously) and the cleanup no-ops when
-            # the entry is already gone, so a double schedule is harmless.
+            # would reap it. The heartbeat registry is the cheap test (a
+            # terminal emit pops it synchronously); the schedule itself is
+            # idempotent per request, so the silent cleanup the streaming path
+            # already scheduled above keeps its reason and this call is a no-op.
             if request_id in self._request_heartbeats:
                 self._schedule_abandoned_request(
                     request_id,

@@ -373,6 +373,42 @@ describe('buildFlowGraph fan-out cap', () => {
     expect(drawn).toContain(hostNodeId('chat', 'h28'));
   });
 
+  const drawnHostIds = (graph: ReturnType<typeof buildWide>) =>
+    graph.nodes.filter((node) => node.kind === 'host').map((node) => node.id);
+
+  it('does not swap a drawn host out when the load moves to another host', () => {
+    // h28 is busy, so the first build gives it a box; the rest fill by name.
+    const first = buildWide({
+      aggregates: emptyAggregates({ by_instance: { 'h28:i28': 2 }, by_host: { h28: 2 } }),
+    });
+    const before = drawnHostIds(first);
+    expect(before).toContain(hostNodeId('chat', 'h28'));
+
+    // The load moves to h10, which was not drawn. Re-picking from load would
+    // trade one box on screen for another, change the node-id list and make
+    // useStableLayout relayout the whole block mid-traffic.
+    const moved = buildWide({
+      aggregates: emptyAggregates({ by_instance: { 'h10:i10': 2 }, by_host: { h10: 2 } }),
+      previousHosts: first.shownHosts,
+    });
+
+    expect(drawnHostIds(moved)).toEqual(before);
+    expect(drawnHostIds(moved)).not.toContain(hostNodeId('chat', 'h10'));
+  });
+
+  it('fills a freed slot when the model runs on fewer hosts', () => {
+    const first = buildWide();
+    const before = drawnHostIds(first);
+
+    // h0 left the model, so its slot goes to the next host the ranking finds.
+    const shrunk = buildWide({ hosts: wide.slice(1), previousHosts: first.shownHosts });
+    const after = drawnHostIds(shrunk);
+
+    expect(after).toHaveLength(MAX_HOSTS_PER_MODEL);
+    expect(after).not.toContain(hostNodeId('chat', 'h0'));
+    expect(after.filter((id) => !before.includes(id))).toHaveLength(1);
+  });
+
   it('still reads alphabetically once the interesting hosts are chosen', () => {
     const names = buildWide()
       .nodes.filter((node) => node.kind === 'host')

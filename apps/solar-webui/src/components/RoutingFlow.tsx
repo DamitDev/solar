@@ -274,22 +274,39 @@ function RoutingFlowCanvas() {
   // and saves opening each match by hand.
   const searching = search.trim().length > 0;
 
-  const graph = useMemo(
-    () =>
-      buildFlowGraph({
-        hosts,
-        endpoints,
-        getInstanceState: getState,
-        aggregates: graphAggregates,
-        concurrency,
-        search,
-        runningOnly,
-        expanded,
-        expandAll: searching,
-        showAllHosts,
-      }),
-    [hosts, endpoints, getState, graphAggregates, concurrency, search, runningOnly, expanded, searching, showAllHosts],
-  );
+  // Hosts drawn per model on the previous build. The fan-out cap prefers what
+  // is already on screen, so a host that picks up traffic does not displace one
+  // mid-stream and force a relayout; it waits for a free slot.
+  const shownHostsRef = useRef<Map<string, string[]>>(new Map());
+
+  const graph = useMemo(() => {
+    const next = buildFlowGraph({
+      hosts,
+      endpoints,
+      getInstanceState: getState,
+      aggregates: graphAggregates,
+      concurrency,
+      search,
+      runningOnly,
+      expanded,
+      expandAll: searching,
+      showAllHosts,
+      previousHosts: shownHostsRef.current,
+    });
+    shownHostsRef.current = next.shownHosts;
+    return next;
+  }, [
+    hosts,
+    endpoints,
+    getState,
+    graphAggregates,
+    concurrency,
+    search,
+    runningOnly,
+    expanded,
+    searching,
+    showAllHosts,
+  ]);
 
   const layout = useStableLayout(graph);
   const nodes = useMemo(() => toFlowNodes(graph, layout, trace), [graph, layout, trace]);

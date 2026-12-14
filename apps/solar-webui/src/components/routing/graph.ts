@@ -130,6 +130,11 @@ export interface FlowGraph {
   instanceCount: number;
   /** `hostId:instanceId` to alias, so a routed request can find its model. */
   aliasByInstance: Map<string, string>;
+  /**
+   * Host ids drawn per expanded alias. Feed this back as `previousHosts` on the
+   * next build so the visible host set stays put while traffic moves.
+   */
+  shownHosts: Map<string, string[]>;
 }
 
 export interface BuildGraphOptions {
@@ -149,6 +154,12 @@ export interface BuildGraphOptions {
   expandAll?: boolean;
   /** Aliases drawn host by host, past the usual cap. */
   showAllHosts?: ReadonlySet<string>;
+  /**
+   * Host ids drawn for each alias on the previous build (the `shownHosts` of
+   * the previous graph). The cap keeps the drawn hosts sticky: a host that
+   * starts taking traffic is only given a box when a slot is free.
+   */
+  previousHosts?: ReadonlyMap<string, readonly string[]>;
 }
 
 export function endpointNodeId(endpointId: string): string {
@@ -191,6 +202,7 @@ export function buildFlowGraph({
   expanded,
   expandAll = false,
   showAllHosts,
+  previousHosts,
 }: BuildGraphOptions): FlowGraph {
   const cells = buildCells({ hosts, getInstanceState, aggregates, search, runningOnly });
   const models = groupByAlias(cells);
@@ -199,6 +211,7 @@ export function buildFlowGraph({
 
   const nodes: FlowGraphNode[] = [];
   const edges: FlowGraphEdge[] = [];
+  const shownHosts = new Map<string, string[]>();
 
   endpoints.forEach((endpoint, index) => {
     const inFlight = traffic.byEndpoint.get(endpoint.id) ?? 0;
@@ -276,7 +289,15 @@ export function buildFlowGraph({
     if (!isExpanded) continue;
 
     const all = [...bindings.values()];
-    const shown = showAllHosts?.has(alias) ? all : pickInteresting(all);
+    // Sticky on purpose: the cap keeps the hosts already on screen, so traffic
+    // moving between hosts never changes the node-id list (which would make
+    // useStableLayout relay out the whole block mid-stream). The interesting
+    // rule only fills the free slots -- a changed host set, not a changed load.
+    const shown = showAllHosts?.has(alias) ? all : pickInteresting(all, previousHosts?.get(alias));
+    shownHosts.set(
+      alias,
+      shown.map((binding) => binding.hostId),
+    );
     const hidden = all.filter((binding) => !shown.includes(binding));
 
     for (const binding of [...shown].sort((a, b) => collator.compare(a.hostName, b.hostName))) {
@@ -342,7 +363,7 @@ export function buildFlowGraph({
     });
   }
 
-  return { nodes, edges, aliases, instanceCount: cells.length, aliasByInstance: aliasOfCell };
+  return { nodes, edges, aliases, instanceCount: cells.length, aliasByInstance: aliasOfCell, shownHosts };
 }
 
 function bindingKey(alias: string, hostId: string): string {
@@ -350,12 +371,33 @@ function bindingKey(alias: string, hostId: string): string {
 }
 
 /**
- * The hosts worth a box of their own: anything failing or working, then the
- * rest by name. Whatever does not make the cut is still counted, just rolled
- * into one node -- twenty idle hosts say the same thing twenty times.
+ * The hosts worth a box of their own: whatever the previous build already drew,
+ * then anything failing or working, then the rest by name. Whatever does not
+ * make the cut is still counted, just rolled into one node -- twenty idle hosts
+ * say the same thing twenty times.
+ *
+ * The `previous` set is what makes the column traffic-stable: load is part of
+ * the ranking, so re-picking from scratch on every snapshot swapped a host in
+ * and out as requests arrived and left, which changed the node ids and made
+ * `useStableLayout` run dagre mid-traffic. Kept hosts win over the ranking, and
+ * the ranking only fills the slots the previous set left free (a host that left
+ * the model, or a model that grew).
  */
-function pickInteresting(bindings: HostBinding[]): HostBinding[] {
+function pickInteresting(bindings: HostBinding[], previous: readonly string[] = []): HostBinding[] {
   if (bindings.length <= MAX_HOSTS_PER_MODEL) return bindings;
+
+  const byHostId = new Map(bindings.map((binding) => [binding.hostId, binding]));
+  const kept: HostBinding[] = [];
+  for (const hostId of previous) {
+    const binding = byHostId.get(hostId);
+    if (!binding) continue;
+    byHostId.delete(hostId);
+    kept.push(binding);
+    if (kept.length === MAX_HOSTS_PER_MODEL) break;
+  }
+
+  const free = MAX_HOSTS_PER_MODEL - kept.length;
+  if (free <= 0) return kept;
 
   const score = (binding: HostBinding) => {
     if (binding.cells.some((cell) => cell.inFlight > 0)) return 1;
@@ -365,9 +407,11 @@ function pickInteresting(bindings: HostBinding[]): HostBinding[] {
     return 5;
   };
 
-  return [...bindings]
+  const ranked = [...byHostId.values()]
     .sort((a, b) => score(a) - score(b) || collator.compare(a.hostName, b.hostName))
-    .slice(0, MAX_HOSTS_PER_MODEL);
+    .slice(0, free);
+
+  return [...kept, ...ranked];
 }
 
 function groupByAlias(cells: InstanceCell[]): Map<string, Map<string, HostBinding>> {

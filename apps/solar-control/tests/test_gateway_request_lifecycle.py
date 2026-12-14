@@ -6,7 +6,7 @@ what makes per-user counts and long-running visibility work end to end.
 """
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager, contextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -504,6 +504,199 @@ async def test_racing_abandoned_cleanups_report_once():
 
     assert delete.await_count == 2
     emit.assert_awaited_once()
+
+
+class _StreamingUpstream:
+    """A fake aiohttp session whose 200 body relays one SSE event.
+
+    ``block`` keeps the event unterminated and the body open instead of
+    finishing it, which is where a real client disconnect lands: the relay is
+    still reading the upstream, so nothing has been yielded yet.
+    """
+
+    def __init__(self, *, block: bool = False) -> None:
+        self.block = block
+        self.posts = 0
+
+    def post(self, *_args, **_kwargs):
+        upstream = self
+
+        class _Response:
+            status = 200
+
+            async def text(self) -> str:
+                return ""
+
+            @property
+            def content(self):
+                async def gen():
+                    yield b'data: {"choices": []}\n'
+                    if upstream.block:
+                        await asyncio.Event().wait()
+                    yield b"\n"
+
+                return gen()
+
+        class _Post:
+            async def __aenter__(self):
+                upstream.posts += 1
+                return _Response()
+
+            async def __aexit__(self, *exc):
+                return False
+
+        return _Post()
+
+
+@asynccontextmanager
+async def _no_routing_context(*_a, **_k):
+    yield
+
+
+@contextmanager
+def _stream_gateway(upstream: _StreamingUpstream):
+    """Patch `stream_request` down to the streaming relay of a fake upstream."""
+    gateway = OpenAIGateway()
+    instance = RegistryEntry(
+        host_id="h1",
+        instance_id="i1",
+        url="http://up",
+        api_key="k",
+        model_alias="qwen-7b",
+    )
+
+    async def _fake_broadcast(self, event, **_kwargs):
+        if event["type"] == WSMessageType.REQUEST_START:
+            # The real path starts the heartbeat right after create_request; a
+            # long sleep is enough for the membership guard under test.
+            task = asyncio.get_running_loop().create_task(asyncio.sleep(60))
+            self._request_heartbeats[event["data"]["request_id"]] = task
+
+    with ExitStack() as stack:
+        stack.enter_context(
+            patch.object(OpenAIGateway, "_broadcast_routing_event", _fake_broadcast)
+        )
+        stack.enter_context(patch.object(OpenAIGateway, "_ensure_session", AsyncMock()))
+        stack.enter_context(
+            patch.object(
+                OpenAIGateway,
+                "_resolve_virtual",
+                AsyncMock(return_value=(None, None, None)),
+            )
+        )
+        stack.enter_context(
+            patch.object(
+                OpenAIGateway,
+                "_find_instance_or_retry",
+                AsyncMock(return_value=instance),
+            )
+        )
+        stack.enter_context(
+            patch.object(OpenAIGateway, "_routing_context", _no_routing_context)
+        )
+        stack.enter_context(
+            patch.object(OpenAIGateway, "_fill_usage_gaps", AsyncMock(return_value={}))
+        )
+        stack.enter_context(
+            patch("app.gateway.host_db.get_host", AsyncMock(return_value=None))
+        )
+        stack.enter_context(patch("app.gateway.health_store.mark_healthy", AsyncMock()))
+        gateway.session = upstream  # type: ignore[assignment]
+        yield gateway, instance
+
+
+@pytest.mark.anyio
+async def test_completed_stream_disconnect_reports_nothing():
+    """A stream that delivered its whole body must not get an error row.
+
+    The relay finishes the body, then the client goes away before the success
+    event lands: the streaming handler schedules a silent cleanup
+    (``reason=None``) and the enclosing ``finally`` schedules a second one with
+    "Client disconnected" while the first spawned task has not run yet (the
+    heartbeat is still registered). Both used to race for the registry delete,
+    so the loud one could win and write a spurious /gateway row for a request
+    that had already completed.
+    """
+    emit = AsyncMock()
+    reads: list[str] = []
+    deletes: list[str] = []
+
+    async def read_entry(request_id):
+        reads.append(request_id)
+        if len(reads) == 1:
+            # Give a sibling cleanup the chance to read the same entry before
+            # this one deletes it, so the ordering is not the thing under test.
+            for _ in range(5):
+                await asyncio.sleep(0)
+        return {"request_id": request_id, "timestamp": _start_payload()["timestamp"]}
+
+    async def delete_entry(request_id):
+        deletes.append(request_id)
+        return 1 if len(deletes) == 1 else 0
+
+    with (
+        _stream_gateway(_StreamingUpstream()) as (gateway, _instance),
+        patch.object(
+            OpenAIGateway,
+            "_emit_success",
+            AsyncMock(side_effect=asyncio.CancelledError),
+        ),
+        patch.object(OpenAIGateway, "_emit_error", emit),
+        patch("app.gateway.routing_store.get_request", read_entry),
+        patch("app.gateway.routing_store.delete_request", delete_entry),
+    ):
+        stream = gateway.stream_request("qwen-7b", "/v1/chat/completions", {})
+        with pytest.raises(asyncio.CancelledError):
+            async for _ in stream:
+                pass
+        for _ in range(20):
+            await asyncio.sleep(0)
+
+    for task in list(gateway._request_heartbeats.values()):
+        task.cancel()
+
+    # One cleanup owns the request: the first (silent) schedule.
+    assert len(deletes) == 1
+    assert reads == deletes
+    emit.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_mid_stream_disconnect_still_reports_the_client_gone():
+    """A client that leaves mid-stream must still produce exactly one row."""
+    emit = AsyncMock()
+    deletes: list[str] = []
+
+    async def read_entry(request_id):
+        await asyncio.sleep(0)
+        return {"request_id": request_id, "timestamp": _start_payload()["timestamp"]}
+
+    async def delete_entry(request_id):
+        deletes.append(request_id)
+        return 1 if len(deletes) == 1 else 0
+
+    with (
+        _stream_gateway(_StreamingUpstream(block=True)) as (gateway, _instance),
+        patch.object(OpenAIGateway, "_emit_error", emit),
+        patch("app.gateway.routing_store.get_request", read_entry),
+        patch("app.gateway.routing_store.delete_request", delete_entry),
+    ):
+        stream = gateway.stream_request("qwen-7b", "/v1/chat/completions", {})
+        task = asyncio.create_task(stream.__anext__())
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        for _ in range(20):
+            await asyncio.sleep(0)
+
+    for task in list(gateway._request_heartbeats.values()):
+        task.cancel()
+
+    assert len(deletes) == 1
+    emit.assert_awaited_once()
+    assert emit.await_args is not None
+    assert emit.await_args.args[2] == "Client disconnected"
 
 
 def _participants(*rooms):
