@@ -35,11 +35,13 @@ vi.mock('@/api/client', () => ({
     getControlSocketIOUrl: () => 'http://control',
     getSocketIOPath: () => '/socket.io',
     getManagementApiKey: () => 'key',
+    getRoutingState: vi.fn(),
   },
 }));
 
 // ---- the unit under test -------------------------------------------------
 
+import solarClient from '@/api/client';
 import { useEventStream } from '@/hooks/eventStream/useEventStream';
 
 function snapshotPayload(overrides: Partial<any> = {}) {
@@ -115,6 +117,31 @@ describe('useEventStream snapshot consumer', () => {
     expect(result.current.requests.get('fresh')?.host_id).toBe('h2');
   });
 
+  it('labels a live request with the API key that started it', () => {
+    const { result } = renderHook(() => useEventStream());
+    act(() => {
+      triggerConnect();
+    });
+    act(() => {
+      emit('routing_snapshot', snapshotPayload());
+    });
+    act(() => {
+      emit('request_start', {
+        request_id: 'named',
+        model: 'm',
+        timestamp: new Date().toISOString(),
+        api_key_id: 'k1',
+        api_key_name: 'team-alpha',
+      });
+    });
+
+    // The start payload carries the identity; dropping it here would make the
+    // ticker call every named key "management key" until the next snapshot.
+    expect(result.current.requests.get('named')).toEqual(
+      expect.objectContaining({ api_key_id: 'k1', api_key_name: 'team-alpha' }),
+    );
+  });
+
   it('does not wipe applied snapshot state when connect fires again', () => {
     const { result } = renderHook(() => useEventStream());
     act(() => {
@@ -187,6 +214,56 @@ describe('useEventStream snapshot consumer', () => {
       emit('request_start', { request_id: 'fresh', timestamp: new Date().toISOString() });
     });
     expect(result.current.requests.get('fresh')?.status).toBe('pending');
+  });
+});
+
+describe('useEventStream snapshot watchdog', () => {
+  beforeEach(() => {
+    socketHandlers = {};
+    connectCallback = null;
+    vi.clearAllMocks();
+  });
+
+  it('drops a REST fallback reply that loses the race to a later snapshot', async () => {
+    let resolveRest!: (snap: any) => void;
+    vi.mocked(solarClient.getRoutingState).mockImplementation(
+      () => new Promise((resolve) => (resolveRest = resolve)) as any,
+    );
+    vi.useFakeTimers();
+    try {
+      const { result } = renderHook(() => useEventStream());
+      act(() => {
+        triggerConnect();
+      });
+      // Tick 1 asks the server for a fresh snapshot; tick 2 falls back to REST
+      // while the delta gate is still armed.
+      act(() => void vi.advanceTimersByTime(30_000));
+      act(() => void vi.advanceTimersByTime(30_000));
+      expect(solarClient.getRoutingState).toHaveBeenCalledTimes(1);
+
+      // The WS snapshot lands first and disarms the gate.
+      act(() => {
+        emit('routing_snapshot', snapshotPayload());
+      });
+      expect(result.current.endpoints).toEqual([{ id: 'ep1', name: 'Default' }]);
+
+      // The older REST reply resolves afterwards. Applying it would replace the
+      // newer base with a request list from before the snapshot.
+      await act(async () => {
+        resolveRest(
+          snapshotPayload({
+            endpoints: [{ id: 'ep-stale', name: 'Stale' }],
+            active_requests: [],
+          }),
+        );
+        await Promise.resolve();
+      });
+
+      expect(result.current.endpoints).toEqual([{ id: 'ep1', name: 'Default' }]);
+      expect(result.current.requests.get('req-running')).toBeDefined();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

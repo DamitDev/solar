@@ -92,11 +92,7 @@ async def test_emit_error_caps_the_record_and_keeps_the_raised_error_full():
     assert str(excinfo.value) == full_error
     assert len(full_error) > _MAX_UPSTREAM_ERROR_CHARS + len(CANARY)
 
-    # The ValueError path emits twice — the upstream branch's terminal
-    # _emit_error, then the outer except-Exception replay with str(e).
-    # Both copies are capped at 200 and both lose the padding tail.
-    assert emitted == [
-        full_error[:_MAX_UPSTREAM_ERROR_CHARS],
-        full_error[:_MAX_UPSTREAM_ERROR_CHARS],
-    ]
+    # One upstream failure, one terminal row: the branch's own _emit_error is
+    # the report, and the re-raise must not replay it for the catch-all.
+    assert emitted == [full_error[:_MAX_UPSTREAM_ERROR_CHARS]]
     assert all(_TAIL not in message for message in emitted)

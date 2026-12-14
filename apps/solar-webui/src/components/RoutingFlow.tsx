@@ -2,12 +2,13 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import ReactFlow, {
   Background,
   BackgroundVariant,
+  BaseEdge,
   Controls,
-  Edge,
-  MarkerType,
+  EdgeProps,
   MiniMap,
   Node,
   ReactFlowProvider,
+  getBezierPath,
   type ReactFlowState,
   useReactFlow,
   useStore,
@@ -24,23 +25,116 @@ import { InstanceStateData, RequestState } from '@/hooks/eventStream/useEventStr
 import { cn } from '@/lib/utils';
 import { RequestTicker } from './routing/RequestTicker';
 import { SummaryBar } from './routing/SummaryBar';
-import { FlowGraph, ModelNodeData, aliasOfRequest, buildFlowGraph, traceRequest, traceThrough } from './routing/graph';
+import {
+  BuildGraphOptions,
+  FlowGraph,
+  ModelNodeData,
+  aliasOfRequest,
+  buildFlowGraph,
+  traceRequest,
+  traceThrough,
+} from './routing/graph';
 import { Bounds, LayoutResult, atLeast, boundsOf, layoutGraph } from './routing/layout';
+import { RoutingEdgeData, toFlowEdges } from './routing/flowEdges';
 import { EndpointNode, GatewayNode, HostNode, ModelNode, OverflowNode } from './routing/nodes';
 import {
-  INSTANCE_STATE_STALE_MS,
   isCurrentState,
   snapshotInstanceStates,
   snapshotRequests,
   summarizeFlow,
-  terminalRequests,
   tickerRequests,
 } from './routing/workload';
 
-const EDGE_COLORS = { idle: '#434C5E', ready: '#4C566A', active: '#88C0D0', error: '#BF616A' } as const;
+/**
+ * Length of the straight run that ends every edge.
+ *
+ * Every edge into a box lands on the same centred port, so this is what makes
+ * the bundle arrive as one horizontal line rather than as five curves fanning
+ * into the border at their own angle.
+ */
+const EDGE_LANDING = 20;
+
+/**
+ * One bezier per edge, ending on a short horizontal run, with the arrowhead
+ * drawn as a polygon sized by the traffic entering the target box.
+ *
+ * A box that several edges flow into gets its head drawn once per edge at the
+ * same point: they coincide pixel-for-pixel, so it reads as a single head that
+ * grows with the bundle instead of as a row of small ones.
+ */
+function RoutingEdge({
+  id,
+  sourceX,
+  sourceY,
+  targetX,
+  targetY,
+  sourcePosition,
+  targetPosition,
+  style,
+  label,
+  data,
+}: EdgeProps<RoutingEdgeData>) {
+  const { headSize = 0, headColor, dimmed = false } = data ?? ({} as RoutingEdgeData);
+  const span = Math.max(0, targetX - sourceX);
+  // Never let the head swallow the gap it is arriving across.
+  const head = headSize > 0 ? Math.min(headSize, Math.max(6, span * 0.35)) : 0;
+  // Stop the stroke inside the head rather than at its tip: a stroke drawn to
+  // the point shows through the antialiased edges of the triangle and makes the
+  // tip look blunt.
+  const stop = targetX - head * 0.55;
+  const landing = Math.min(EDGE_LANDING, Math.max(0, (stop - sourceX) / 2));
+  const [curve, labelX, labelY] = getBezierPath({
+    sourceX,
+    sourceY,
+    sourcePosition,
+    targetX: stop - landing,
+    targetY,
+    targetPosition,
+  });
+  const half = head * 0.55;
+  return (
+    <>
+      <BaseEdge
+        id={id}
+        path={`${curve} L ${stop},${targetY}`}
+        style={style}
+        interactionWidth={12}
+        labelX={labelX}
+        labelY={labelY}
+        label={label}
+        labelStyle={{ fill: '#D8DEE9', fontSize: 10 }}
+        labelShowBg
+        labelBgStyle={{ fill: '#2E3440' }}
+        labelBgPadding={[4, 2]}
+        labelBgBorderRadius={3}
+      />
+      {head > 0 && (
+        <polygon
+          points={`${targetX},${targetY} ${targetX - head},${targetY - half} ${targetX - head},${targetY + half}`}
+          fill={headColor}
+          opacity={dimmed ? 0.1 : 1}
+          className="pointer-events-none"
+        />
+      )}
+    </>
+  );
+}
+
+const EDGE_TYPES = { routing: RoutingEdge };
 
 /** Framing a couple of boxes should not blow them up to fill the canvas. */
 const MAX_ZOOM = 1;
+
+/**
+ * Fastest the instance-state clock may tick.
+ *
+ * The tick length is a fraction of the server-owned freshness window, so a
+ * misconfigured control plane (`INSTANCE_STATE_STALE_AFTER_S=0`, or a value
+ * under a second) would otherwise schedule a near-zero interval: the page
+ * would re-render and the graph rebuild in a continuous loop. One tick per
+ * second is the most an absurd window is allowed to cost.
+ */
+const INSTANCE_STATE_TICK_FLOOR_MS = 1_000;
 
 // Must be stable: React Flow remounts every node when this object changes.
 const nodeTypes = {
@@ -91,13 +185,14 @@ export function RoutingFlow() {
 }
 
 function RoutingFlowCanvas() {
+  const { requests: wsRequests, aggregates: wsAggregates } = useRoutingEventsContext();
   const {
-    requests: wsRequests,
-    removeRequest,
-    registerRoutingSnapshotHandler,
-    aggregates: wsAggregates,
-  } = useRoutingEventsContext();
-  const { getInstanceState, endpoints: eventEndpoints, isConnected } = useEventStreamContext();
+    getInstanceState,
+    endpoints: eventEndpoints,
+    isConnected,
+    concurrency: wsConcurrency,
+    instanceStateStaleMs,
+  } = useEventStreamContext();
   const { hosts, loading } = useInstances();
   const { fitBounds } = useReactFlow();
   const canvas = { width: useStore(canvasWidth), height: useStore(canvasHeight) };
@@ -123,25 +218,11 @@ function RoutingFlowCanvas() {
     { enabled: !isConnected, intervalMs: 10000 },
   );
 
-  // The authoritative snapshot only carries in-flight requests, so right after
-  // a (re)connect the ticker would sit empty until the first delta flows. Each
-  // fresh snapshot backfills the recent terminal history so finished-and-failed
-  // requests show immediately, alongside the snapshot's live aggregates.
-  const [recentTerminal, setRecentTerminal] = useState<RequestState[]>([]);
-  const backfillTerminal = useCallback(() => {
-    solarClient
-      .getRecentGatewayEvents({ to: new Date().toISOString(), limit: 40, types: 'request_error' })
-      .then((res) => setRecentTerminal(terminalRequests(res.items ?? [])))
-      .catch((err) => console.error('Failed to backfill recent events:', err));
-  }, []);
-
-  // Connected: refill on every authoritative WS snapshot applied.
-  useEffect(() => registerRoutingSnapshotHandler(backfillTerminal), [registerRoutingSnapshotHandler, backfillTerminal]);
-  // Disconnected: the fallback poll applies a new snapshot each tick, so keep
-  // the terminal history in step with it too.
-  useEffect(() => {
-    if (!isConnected && fallback) backfillTerminal();
-  }, [isConnected, fallback, backfillTerminal]);
+  // The authoritative snapshot only carries in-flight requests, so the ticker
+  // is fed straight from the request Map: a finished request leaves as soon as
+  // its terminal event lands, and a missed one is dropped by the next
+  // reconciliation snapshot. No client-side error history lives here — that
+  // surface is /gateway's Errors & Reroutes panel.
 
   const requests = useMemo(
     () => (isConnected ? wsRequests : snapshotRequests(fallback)),
@@ -149,8 +230,12 @@ function RoutingFlowCanvas() {
   );
   const requestList = useMemo(() => Array.from(requests.values()), [requests]);
 
+  // A snapshot built while the endpoint table was unreadable carries null, not
+  // an empty list, so one failed read during an outage keeps the endpoints the
+  // client already holds instead of blanking the column (the same rule
+  // applyRoutingSnapshot applies to the WS snapshot).
   const endpoints = useMemo(
-    () => (isConnected ? eventEndpoints : (fallback?.endpoints ?? [])),
+    () => (isConnected ? eventEndpoints : (fallback?.endpoints ?? eventEndpoints)),
     [isConnected, eventEndpoints, fallback],
   );
 
@@ -163,56 +248,123 @@ function RoutingFlowCanvas() {
     [isConnected, wsAggregates, fallback],
   );
   const graphAggregates = useMemo(() => aggregates ?? createEmptyAggregates(), [aggregates]);
+  // Connected mode reads the live per-user counts off the socket; the REST
+  // fallback carries the same numbers inside its snapshot aggregates.
+  const concurrency = useMemo(
+    () => (isConnected ? wsConcurrency : (fallback?.aggregates?.by_model_user ?? {})),
+    [isConnected, wsConcurrency, fallback],
+  );
 
   const fallbackStates = useMemo(() => snapshotInstanceStates(fallback), [fallback]);
 
+  // The REST mirror advertises the same `instance_state_stale_after_s` the WS
+  // snapshot does, but a client that loads with the socket down never applies
+  // that snapshot -- so the polled states age with the window the poll carries,
+  // falling back to the context value only when it carries none. One freshness
+  // rule, whichever transport delivered the state.
+  const fallbackStateStaleMs =
+    typeof fallback?.instance_state_stale_after_s === 'number'
+      ? fallback.instance_state_stale_after_s * 1000
+      : instanceStateStaleMs;
+
   // Instance states age out client-side (isCurrentState), and when the fleet
   // is idle no event would otherwise trigger the re-render that drops them --
-  // so re-evaluate on a slow clock instead of waiting for traffic.
-  const [, tickClock] = useState(0);
+  // so re-evaluate on a slow clock instead of waiting for traffic. The tick
+  // stores the wall-clock read and `getState` ages against it, which makes the
+  // reading a real input of the graph memo: a tick that merely re-rendered the
+  // page left the memo holding states it had already judged current, so a
+  // silent instance kept showing its last state until the next event. The
+  // window is the server's, so the interval is floored: a control plane that
+  // advertises a sub-second window must not turn this clock into a loop.
+  const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
-    const id = setInterval(() => tickClock((n) => n + 1), Math.min(INSTANCE_STATE_STALE_MS / 6, 15_000));
+    const staleWindow = Math.min(instanceStateStaleMs, fallbackStateStaleMs);
+    const tickMs = Math.max(INSTANCE_STATE_TICK_FLOOR_MS, Math.min(staleWindow / 6, 15_000));
+    const id = setInterval(() => setNow(Date.now()), tickMs);
     return () => clearInterval(id);
-  }, []);
+  }, [instanceStateStaleMs, fallbackStateStaleMs]);
 
   const getState = useCallback(
     (hostId: string, instanceId: string): InstanceStateData | null | undefined => {
       if (isConnected) {
         const state = getInstanceState(hostId, instanceId);
-        return isCurrentState(state) ? state : null;
+        return isCurrentState(state, now, instanceStateStaleMs) ? state : null;
       }
       const state = fallbackStates.get(`${hostId}:${instanceId}`) ?? null;
-      return isCurrentState(state) ? state : null;
+      return isCurrentState(state, now, fallbackStateStaleMs) ? state : null;
     },
-    [isConnected, getInstanceState, fallbackStates],
+    [isConnected, getInstanceState, fallbackStates, instanceStateStaleMs, fallbackStateStaleMs, now],
   );
 
   // A search is already a narrow answer, so showing its hosts costs nothing
   // and saves opening each match by hand.
   const searching = search.trim().length > 0;
 
-  const graph = useMemo(
-    () =>
-      buildFlowGraph({
-        hosts,
-        requests: requestList,
-        endpoints,
-        getInstanceState: getState,
-        aggregates: graphAggregates,
-        search,
-        runningOnly,
-        expanded,
-        expandAll: searching,
-        showAllHosts,
-      }),
-    [hosts, requestList, endpoints, getState, graphAggregates, search, runningOnly, expanded, searching, showAllHosts],
-  );
+  // Hosts drawn per model on the previous build. The fan-out cap prefers what
+  // is already on screen, so a host that picks up traffic does not displace one
+  // mid-stream and force a relayout; it waits for a free slot.
+  const shownHostsRef = useRef<Map<string, string[]>>(new Map());
+
+  // The traced request's id, when the trace came from the ticker. The graph
+  // needs it to draw that request's host even if the cap hid it; keying the
+  // memo on the id (not on the trace object) keeps the rebuild finite.
+  const tracedRequestId = trace?.from === 'request' ? trace.origin : null;
+
+  const graph = useMemo(() => {
+    const options: BuildGraphOptions = {
+      hosts,
+      endpoints,
+      getInstanceState: getState,
+      aggregates: graphAggregates,
+      concurrency,
+      search,
+      runningOnly,
+      expanded,
+      expandAll: searching,
+      showAllHosts,
+      previousHosts: shownHostsRef.current,
+    };
+    const built = buildFlowGraph(options);
+    // The fan-out cap may have rolled the traced request's host into the
+    // overflow node, which would silently cut the trace at the model. Its alias
+    // is resolved exactly as the trace resolves it, and the host is forced into
+    // the graph so the last hop exists. Keyed on the request id, not on the
+    // `trace` object: the trace effect below rebuilds that object every time
+    // the graph moves, and a dependency on it would rebuild forever.
+    const traced = tracedRequestId ? requests.get(tracedRequestId) : undefined;
+    const tracedAlias = traced ? aliasOfRequest(built, traced) : null;
+    if (!traced?.host_id || !tracedAlias) return built;
+    return buildFlowGraph({
+      ...options,
+      forceHosts: new Map([[tracedAlias, [traced.host_id]]]),
+    });
+  }, [
+    hosts,
+    endpoints,
+    getState,
+    graphAggregates,
+    concurrency,
+    search,
+    runningOnly,
+    expanded,
+    searching,
+    showAllHosts,
+    tracedRequestId,
+    requests,
+  ]);
+
+  // Recorded after commit, never during render: a render React throws away must
+  // not leave the sticky host set from a graph nobody saw, or the next
+  // committed graph would keep hosts that were never on screen.
+  useEffect(() => {
+    shownHostsRef.current = graph.shownHosts;
+  }, [graph]);
 
   const layout = useStableLayout(graph);
   const nodes = useMemo(() => toFlowNodes(graph, layout, trace), [graph, layout, trace]);
   const edges = useMemo(() => toFlowEdges(graph, trace), [graph, trace]);
 
-  const ticker = useMemo(() => tickerRequests([...requestList, ...recentTerminal]), [requestList, recentTerminal]);
+  const ticker = useMemo(() => tickerRequests(requestList), [requestList]);
   const totals = useMemo(
     () => summarizeFlow(hosts, endpoints.length, graphAggregates),
     [hosts, endpoints.length, graphAggregates],
@@ -386,11 +538,12 @@ function RoutingFlowCanvas() {
       </div>
 
       <div className="flex-1 min-h-0 grid grid-cols-1 xl:grid-cols-[1fr_18rem] gap-3">
-        <div className="bg-nord-1 border border-nord-3 rounded overflow-hidden">
+        <div className="bg-nord-1 border border-nord-3 rounded overflow-hidden relative">
           <ReactFlow
             nodes={nodes}
             edges={edges}
             nodeTypes={nodeTypes}
+            edgeTypes={EDGE_TYPES}
             onNodeClick={onNodeClick}
             onPaneClick={() => setTrace(null)}
             nodesDraggable={false}
@@ -423,12 +576,7 @@ function RoutingFlowCanvas() {
           </ReactFlow>
         </div>
 
-        <RequestTicker
-          requests={ticker}
-          onDismiss={removeRequest}
-          onSelect={onRequestClick}
-          selectedId={trace?.origin}
-        />
+        <RequestTicker requests={ticker} onSelect={onRequestClick} selectedId={trace?.origin} />
       </div>
     </div>
   );
@@ -440,7 +588,7 @@ function RoutingFlowCanvas() {
  */
 function useStableLayout(graph: FlowGraph): LayoutResult {
   const cache = useRef<{ signature: string; result: LayoutResult } | null>(null);
-  const signature = graph.nodes.map((node) => node.id).join('|');
+  const signature = graph.nodes.map((node) => `${node.id}:${node.width}x${node.height}`).join('|');
   if (!cache.current || cache.current.signature !== signature) {
     cache.current = { signature, result: layoutGraph(graph) };
   }
@@ -462,43 +610,6 @@ function toFlowNodes(graph: FlowGraph, layout: LayoutResult, trace: Trace | null
     height: node.height,
     data: { ...node.data, dimmed: trace ? !trace.nodes.has(node.id) : false, selected: trace?.origin === node.id },
   }));
-}
-
-function toFlowEdges(graph: FlowGraph, trace: Trace | null): Edge[] {
-  return graph.edges.map((edge) => {
-    const traced = trace ? trace.edges.has(edge.id) : true;
-    // Quiet hops keep the endpoint's colour so a lane stays identifiable; busy
-    // and broken ones switch to the status colour, which matters more.
-    const stroke =
-      edge.tone === 'active' || edge.tone === 'error' ? EDGE_COLORS[edge.tone] : (edge.color ?? EDGE_COLORS[edge.tone]);
-    const label =
-      edge.inFlight > 0
-        ? String(edge.inFlight)
-        : edge.multiplicity && edge.multiplicity > 1
-          ? `×${edge.multiplicity}`
-          : undefined;
-
-    return {
-      id: edge.id,
-      source: edge.source,
-      target: edge.target,
-      animated: edge.tone === 'active' && traced,
-      label,
-      labelStyle: { fill: '#D8DEE9', fontSize: 10 },
-      labelBgStyle: { fill: '#2E3440' },
-      labelBgPadding: [3, 1] as [number, number],
-      style: {
-        stroke,
-        strokeWidth: edge.tone === 'active' ? Math.min(4, 1.5 + edge.inFlight * 0.5) : 1,
-        strokeDasharray: edge.tone === 'idle' ? '4 4' : undefined,
-        opacity: traced ? 1 : 0.1,
-      },
-      markerEnd:
-        edge.tone === 'active' || edge.tone === 'error'
-          ? { type: MarkerType.ArrowClosed, color: stroke, width: 14, height: 14 }
-          : undefined,
-    };
-  });
 }
 
 function miniMapColor(node: Node): string {

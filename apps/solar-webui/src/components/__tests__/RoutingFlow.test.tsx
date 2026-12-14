@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import solarClient from '@/api/client';
 import { ApiEndpoint, HostWithInstances, Instance, RoutingState, RoutingStateAggregates } from '@/api/types';
-import { RequestState } from '@/hooks/eventStream/useEventStream';
+import { InstanceStateData, RequestState } from '@/hooks/eventStream/useEventStream';
 
 /**
  * React Flow needs a measured container, which jsdom cannot give it, so the
@@ -23,6 +23,10 @@ vi.mock('reactflow', () => ({
     <div
       data-testid="react-flow"
       data-nodes={nodes.map((node) => node.id).join(',')}
+      data-busy={nodes
+        .filter((node) => (node.data.state as { busy?: boolean } | null | undefined)?.busy)
+        .map((node) => node.id)
+        .join(',')}
       data-edges={String(edges.length)}
       data-dimmed={nodes
         .filter((node) => node.data.dimmed)
@@ -49,10 +53,30 @@ vi.mock('reactflow', () => ({
 }));
 vi.mock('reactflow/dist/style.css', () => ({}));
 
+/**
+ * The page rebuilds its graph inside a memo keyed on the aging clock, so the
+ * number of builds is the honest measure of how often that clock re-renders
+ * the page: a test cannot watch an interval fire under fake timers any other
+ * way once React batches the state writes.
+ */
+const graphBuilds = vi.hoisted(() => ({ count: 0 }));
+vi.mock('@/components/routing/graph', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/components/routing/graph')>();
+  return {
+    ...actual,
+    buildFlowGraph: (...args: Parameters<typeof actual.buildFlowGraph>) => {
+      graphBuilds.count += 1;
+      return actual.buildFlowGraph(...args);
+    },
+  };
+});
+
 const eventStream = {
-  getInstanceState: () => null,
+  getInstanceState: (_hostId: string, _instanceId: string): InstanceStateData | null => null,
   endpoints: [] as ApiEndpoint[],
   isConnected: true,
+  concurrency: {} as Record<string, { api_key_id: string | null; api_key_name: string | null; count: number }[]>,
+  instanceStateStaleMs: 60_000,
 };
 
 const routingEvents = {
@@ -138,6 +162,8 @@ beforeEach(() => {
   routingEvents.requests = new Map();
   routingEvents.aggregates = null;
   routingEvents.snapshotListener = null;
+  eventStream.concurrency = {};
+  eventStream.getInstanceState = () => null;
   instancesHook.hosts = [
     host('h1', 'alpha', [instance('i1', 'chat', 'qwen3.6:35b'), instance('i2', 'embed', 'iris:110m')]),
     host('h2', 'beta', [instance('i3', 'chat', 'qwen3.6:35b')]),
@@ -146,7 +172,7 @@ beforeEach(() => {
   spyGetRoutingState([endpoint('e1', 'prod'), endpoint('e2', 'dev')]);
 });
 
-function spyGetRoutingState(endpoints: ApiEndpoint[], activeRequests: RoutingState['active_requests'] = []) {
+function spyGetRoutingState(endpoints: ApiEndpoint[] | null, activeRequests: RoutingState['active_requests'] = []) {
   vi.spyOn(solarClient, 'getRoutingState').mockResolvedValue({
     schema_version: 1,
     generated_at: '2026-08-13T12:00:00Z',
@@ -182,6 +208,21 @@ describe('RoutingFlow endpoints', () => {
     await waitFor(() => expect(nodeIds()).toContain('endpoint:e1'));
   });
 
+  it('keeps the endpoints the client already has when the snapshot could not read the table', async () => {
+    // A failed endpoint read arrives as null, not as an empty list: one bad
+    // poll during an outage must not blank a column the client already holds.
+    spyGetRoutingState(null);
+    setConnected(false);
+    vi.useFakeTimers();
+    await renderPage();
+    await act(async () => void vi.advanceTimersByTime(10000));
+    await act(() => Promise.resolve());
+    vi.useRealTimers();
+
+    expect(solarClient.getRoutingState).toHaveBeenCalled();
+    await waitFor(() => expect(nodeIds()).toEqual(expect.arrayContaining(['endpoint:e1', 'endpoint:e2'])));
+  });
+
   it('supplies the active requests from the routed snapshot when the socket is down', async () => {
     spyGetRoutingState(
       [endpoint('e1', 'prod')],
@@ -201,6 +242,105 @@ describe('RoutingFlow endpoints', () => {
     await waitFor(() =>
       expect(within(screen.getByTestId('request-ticker')).getAllByText('chat').length).toBeGreaterThan(0),
     );
+  });
+});
+
+describe('RoutingFlow instance-state freshness', () => {
+  const bootState = (ageMs: number): RoutingState['instance_states'][number] => ({
+    host_id: 'h1',
+    instance_id: 'i1',
+    timestamp: new Date(Date.now() - ageMs).toISOString(),
+    data: { busy: true, phase: 'prefill', prefill_progress: 0.5, active_slots: 0 },
+  });
+
+  function spyRoutingStateWithStates(states: RoutingState['instance_states'], staleAfterS?: number) {
+    vi.spyOn(solarClient, 'getRoutingState').mockResolvedValue({
+      schema_version: 1,
+      generated_at: '2026-08-13T12:00:00Z',
+      ...(staleAfterS === undefined ? {} : { instance_state_stale_after_s: staleAfterS }),
+      instance_states: states,
+      active_requests: [],
+      aggregates: { by_instance: {}, by_host: {}, by_model: {}, by_endpoint: {}, queued: 0, processing: 0, errored: 0 },
+      endpoints: [endpoint('e1', 'prod')],
+    } as RoutingState);
+  }
+
+  async function pollOnceWhileDown() {
+    setConnected(false);
+    vi.useFakeTimers();
+    await renderPage();
+    await act(async () => void vi.advanceTimersByTime(10000));
+    await act(() => Promise.resolve());
+    vi.useRealTimers();
+  }
+
+  it('ages the REST fallback states with the window the polled snapshot advertises', async () => {
+    // A client that loads with the socket down never applies the WS snapshot,
+    // so the window the poll advertises is the only freshness rule it can
+    // honour: 15 s is inside the 60 s context default, outside a 1 s server
+    // window.
+    spyRoutingStateWithStates([bootState(15_000)], 1);
+    await pollOnceWhileDown();
+
+    clickNode('model:chat');
+
+    expect(nodeIds()).toContain('host:chat:h1');
+    expect(canvas().getAttribute('data-busy')).not.toContain('host:chat:h1');
+  });
+
+  it('keeps the context window when the snapshot does not advertise one', async () => {
+    spyRoutingStateWithStates([bootState(15_000)]);
+    await pollOnceWhileDown();
+
+    clickNode('model:chat');
+
+    expect(canvas().getAttribute('data-busy')).toContain('host:chat:h1');
+  });
+
+  it('retires a state that ages out on the clock while the fleet is idle', async () => {
+    // No event arrives to re-render the page, so the tick is the only thing
+    // that can re-evaluate isCurrentState and drop a state past the window.
+    // The reported stamp is fixed: a real stream repeats the same state object
+    // until the host reports again, it does not re-stamp it on every read.
+    const reportedAt = new Date(Date.now() - 30_000).toISOString();
+    eventStream.getInstanceState = (hostId, instanceId) =>
+      hostId === 'h1' && instanceId === 'i1' ? { busy: true, active_slots: 1, reported_at: reportedAt } : null;
+
+    vi.useFakeTimers();
+    await renderPage();
+    clickNode('model:chat');
+    expect(canvas().getAttribute('data-busy')).toContain('host:chat:h1');
+
+    // Reported 30 s ago against a 60 s window, so 40 s of clock moves it out.
+    await act(async () => void vi.advanceTimersByTime(40_000));
+    vi.useRealTimers();
+
+    expect(canvas().getAttribute('data-busy')).not.toContain('host:chat:h1');
+  });
+
+  it('floors the aging clock so a tiny advertised window cannot rebuild in a spin', async () => {
+    // The tick is a sixth of the advertised window, and that window is the
+    // control plane's: a sub-second one (here 60 ms) would otherwise fire every
+    // 10 ms, re-rendering the page and rebuilding the graph without pause.
+    // Floored at a second, one window slice costs exactly one rebuild -- a
+    // misconfigured INSTANCE_STATE_STALE_AFTER_S degrades, it does not spin.
+    spyRoutingStateWithStates([], 0.06);
+    setConnected(false);
+    vi.useFakeTimers();
+    await renderPage();
+    await act(async () => void vi.advanceTimersByTime(10_000));
+    await act(() => Promise.resolve());
+
+    graphBuilds.count = 0;
+    // Sliced tick by tick: one batched second would hide any interval shorter
+    // than the slice, and the point is exactly how often the clock fires.
+    for (let i = 0; i < 100; i += 1) {
+      await act(async () => void vi.advanceTimersByTime(10));
+    }
+    const rebuilds = graphBuilds.count;
+    vi.useRealTimers();
+
+    expect(rebuilds).toBe(1);
   });
 });
 
@@ -442,49 +582,43 @@ describe('RoutingFlow at fleet scale', () => {
   });
 });
 
-describe('RoutingFlow ticker backfill', () => {
-  function spyRecentEvents(items: unknown[]) {
-    vi.spyOn(solarClient, 'getRecentGatewayEvents').mockResolvedValue({
-      from: '2026-08-13T11:00:00Z',
-      to: '2026-08-13T12:00:00Z',
-      types: ['request_error'],
-      items: items as never[],
-    });
-  }
+describe('RoutingFlow ticker', () => {
+  it('never backfills terminal error history: /gateway owns that surface', async () => {
+    const spy = vi.spyOn(solarClient, 'getRecentGatewayEvents');
+    await renderPage();
+    await waitFor(() => expect(nodeIds()).toContain('model:chat'));
+    act(() => routingEvents.snapshotListener?.({}));
 
-  it('backfills recent terminal events after a connected snapshot so the ticker is not empty', async () => {
-    spyRecentEvents([
-      { type: 'request_error', timestamp: '2026-08-13T12:00:00Z', data: { request_id: 'f1', model: 'chat' } },
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it('renders no API error surface even when the aggregates carry failures', async () => {
+    // /gateway owns request_error/request_reroute; this page must not grow a
+    // second, contradicting error readout.
+    routingEvents.aggregates = {
+      by_instance: {},
+      by_host: {},
+      by_model: {},
+      by_endpoint: {},
+      queued: 0,
+      processing: 2,
+      errored: 7,
+    };
+    await renderPage();
+
+    expect(screen.queryByText(/Failed/i)).toBeNull();
+    expect(screen.queryByText(/Errors/i)).toBeNull();
+    expect(screen.queryByText(/^7$/)).toBeNull();
+  });
+
+  it('lists live requests with their API key label', async () => {
+    routingEvents.requests = new Map([
+      ['r1', liveRequest({ model: 'chat', api_key_id: 'k1', api_key_name: 'team-alpha' })],
     ]);
     await renderPage();
     await waitFor(() => expect(nodeIds()).toContain('model:chat'));
 
-    act(() => routingEvents.snapshotListener?.({}));
-
-    await waitFor(() => expect(solarClient.getRecentGatewayEvents).toHaveBeenCalled());
-    expect(within(screen.getByTestId('request-ticker')).getAllByText('chat', { exact: false }).length).toBeGreaterThan(
-      0,
-    );
-  });
-
-  it('backfills terminal history from the fallback snapshot while the socket is down', async () => {
-    spyGetRoutingState(
-      [endpoint('e1', 'prod')],
-      [{ request_id: 'live', model: 'chat', host_id: 'h1', instance_id: 'i1', status: 'processing' }],
-    );
-    spyRecentEvents([
-      { type: 'request_error', timestamp: '2026-08-13T12:00:00Z', data: { request_id: 'f1', model: 'chat' } },
-    ]);
-    setConnected(false);
-    vi.useFakeTimers();
-    await renderPage();
-    await act(async () => void vi.advanceTimersByTime(10000));
-    await act(() => Promise.resolve());
-    vi.useRealTimers();
-
-    expect(solarClient.getRoutingState).toHaveBeenCalled();
-    await waitFor(() => expect(solarClient.getRecentGatewayEvents).toHaveBeenCalled());
     const ticker = screen.getByTestId('request-ticker');
-    expect(within(ticker).getAllByText('chat', { exact: false }).length).toBeGreaterThan(0);
+    expect(within(ticker).getByText(/team-alpha/)).toBeInTheDocument();
   });
 });

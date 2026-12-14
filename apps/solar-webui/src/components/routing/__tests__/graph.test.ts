@@ -73,7 +73,6 @@ const emptyAggregates = (over: Partial<RoutingStateAggregates> = {}): RoutingSta
 const build = (overrides: Partial<Parameters<typeof buildFlowGraph>[0]> = {}) =>
   buildFlowGraph({
     hosts,
-    requests: [],
     endpoints,
     getInstanceState: noState,
     aggregates: emptyAggregates(),
@@ -147,7 +146,6 @@ describe('buildFlowGraph', () => {
   it('drops the underlying model when the alias already says it', () => {
     const graph = buildFlowGraph({
       hosts: [host('h1', 'alpha', [instance('i1', 'qwen3.6:35b')])],
-      requests: [],
       endpoints,
       getInstanceState: noState,
       aggregates: emptyAggregates(),
@@ -192,20 +190,21 @@ describe('buildFlowGraph', () => {
     expect(graph.edges.find((edge) => edge.target === modelNodeId('chat'))!.inFlight).toBe(1);
   });
 
-  it('marks a hop carrying failures as an error, not as traffic', () => {
+  it('leaves failures out of the graph entirely: /gateway owns that surface', () => {
     const graph = build({
       expanded: new Set(['chat']),
-      requests: [request({ status: 'error', endpoint_id: 'e1', host_id: 'h1', instance_id: 'i1' })],
     });
 
     const edge = graph.edges.find((candidate) => candidate.target === hostNodeId('chat', 'h1'))!;
-    expect(edge).toMatchObject({ errors: 1, inFlight: 0, tone: 'error' });
+    // An error request carries no load and paints nothing red: the hop reads as
+    // the idle/ready hop it is, and /gateway keeps the failure.
+    expect(edge.inFlight).toBe(0);
+    expect(edge.tone).not.toBe('error');
   });
 
   it('separates a model with no running instance from one that is simply quiet', () => {
     const graph = buildFlowGraph({
       hosts: [host('h1', 'alpha', [instance('i1', 'chat'), instance('i2', 'dead', 'dead', 'failed')])],
-      requests: [],
       endpoints,
       getInstanceState: noState,
       aggregates: emptyAggregates(),
@@ -218,7 +217,6 @@ describe('buildFlowGraph', () => {
   it('collapses several instances of one model on one host into a single hop', () => {
     const graph = buildFlowGraph({
       hosts: [host('h1', 'alpha', [instance('i1', 'chat'), instance('i2', 'chat')])],
-      requests: [],
       endpoints,
       getInstanceState: noState,
       aggregates: emptyAggregates(),
@@ -232,7 +230,6 @@ describe('buildFlowGraph', () => {
   it('reports the worst instance status on the host, so a failure is visible', () => {
     const graph = buildFlowGraph({
       hosts: [host('h1', 'alpha', [instance('i1', 'chat'), instance('i2', 'chat', 'chat', 'failed')])],
-      requests: [],
       endpoints,
       getInstanceState: noState,
       aggregates: emptyAggregates(),
@@ -245,7 +242,6 @@ describe('buildFlowGraph', () => {
   it('prefers a busy instance when reporting host state', () => {
     const graph = buildFlowGraph({
       hosts: [host('h1', 'alpha', [instance('i1', 'chat'), instance('i2', 'chat')])],
-      requests: [],
       endpoints,
       getInstanceState: (_h, id) => ({ busy: id === 'i2', decode_tps: id === 'i2' ? 30 : 0 }) as InstanceStateData,
       aggregates: emptyAggregates(),
@@ -281,7 +277,6 @@ describe('buildFlowGraph snapshot aggregates', () => {
   it('weights the hops and gateway from the aggregates', () => {
     const graph = buildFlowGraph({
       hosts,
-      requests: [],
       endpoints,
       getInstanceState: noState,
       aggregates,
@@ -295,14 +290,12 @@ describe('buildFlowGraph snapshot aggregates', () => {
     expect(graph.nodes.find((node) => node.id === GATEWAY_NODE_ID)!.data).toMatchObject({
       queued: 1,
       processing: 4,
-      errored: 1,
     });
   });
 
-  it('keeps per-hop error tone from the request Map even with aggregates', () => {
+  it('paints a hop the aggregates report as busy with the active tone', () => {
     const graph = buildFlowGraph({
       hosts,
-      requests: [request({ status: 'error', endpoint_id: 'e1', host_id: 'h1', instance_id: 'i1' })],
       endpoints,
       getInstanceState: noState,
       aggregates,
@@ -310,19 +303,31 @@ describe('buildFlowGraph snapshot aggregates', () => {
     });
 
     const edge = graph.edges.find((candidate) => candidate.target === hostNodeId('chat', 'h1'))!;
-    expect(edge).toMatchObject({ inFlight: 2, errors: 1, tone: 'error' });
+    expect(edge).toMatchObject({ inFlight: 2, tone: 'active' });
   });
 
-  it('does not double-count the aggregate errored total from error requests', () => {
+  it('renders per-user concurrency on the model node', () => {
     const graph = buildFlowGraph({
       hosts,
-      requests: [request({ status: 'error', endpoint_id: 'e1' })],
       endpoints,
       getInstanceState: noState,
       aggregates,
+      concurrency: {
+        chat: [
+          { api_key_id: 'k1', api_key_name: 'team-alpha', count: 2 },
+          { api_key_id: null, api_key_name: null, count: 1 },
+        ],
+      },
     });
 
-    expect(graph.nodes.find((node) => node.id === GATEWAY_NODE_ID)!.data).toMatchObject({ errored: 1 });
+    expect(graph.nodes.find((node) => node.id === modelNodeId('chat'))!.data).toMatchObject({
+      users: [
+        { api_key_id: 'k1', label: 'team-alpha', count: 2 },
+        { api_key_id: null, label: 'management key', count: 1 },
+      ],
+    });
+    // A model with no per-user counts renders no user chips at all.
+    expect(graph.nodes.find((node) => node.id === modelNodeId('embed'))!.data).toMatchObject({ users: [] });
   });
 });
 
@@ -334,7 +339,6 @@ describe('buildFlowGraph fan-out cap', () => {
   const buildWide = (overrides: Partial<Parameters<typeof buildFlowGraph>[0]> = {}) =>
     buildFlowGraph({
       hosts: wide,
-      requests: [],
       endpoints,
       getInstanceState: noState,
       aggregates: emptyAggregates(),
@@ -369,6 +373,42 @@ describe('buildFlowGraph fan-out cap', () => {
     expect(drawn).toContain(hostNodeId('chat', 'h28'));
   });
 
+  const drawnHostIds = (graph: ReturnType<typeof buildWide>) =>
+    graph.nodes.filter((node) => node.kind === 'host').map((node) => node.id);
+
+  it('does not swap a drawn host out when the load moves to another host', () => {
+    // h28 is busy, so the first build gives it a box; the rest fill by name.
+    const first = buildWide({
+      aggregates: emptyAggregates({ by_instance: { 'h28:i28': 2 }, by_host: { h28: 2 } }),
+    });
+    const before = drawnHostIds(first);
+    expect(before).toContain(hostNodeId('chat', 'h28'));
+
+    // The load moves to h10, which was not drawn. Re-picking from load would
+    // trade one box on screen for another, change the node-id list and make
+    // useStableLayout relayout the whole block mid-traffic.
+    const moved = buildWide({
+      aggregates: emptyAggregates({ by_instance: { 'h10:i10': 2 }, by_host: { h10: 2 } }),
+      previousHosts: first.shownHosts,
+    });
+
+    expect(drawnHostIds(moved)).toEqual(before);
+    expect(drawnHostIds(moved)).not.toContain(hostNodeId('chat', 'h10'));
+  });
+
+  it('fills a freed slot when the model runs on fewer hosts', () => {
+    const first = buildWide();
+    const before = drawnHostIds(first);
+
+    // h0 left the model, so its slot goes to the next host the ranking finds.
+    const shrunk = buildWide({ hosts: wide.slice(1), previousHosts: first.shownHosts });
+    const after = drawnHostIds(shrunk);
+
+    expect(after).toHaveLength(MAX_HOSTS_PER_MODEL);
+    expect(after).not.toContain(hostNodeId('chat', 'h0'));
+    expect(after.filter((id) => !before.includes(id))).toHaveLength(1);
+  });
+
   it('still reads alphabetically once the interesting hosts are chosen', () => {
     const names = buildWide()
       .nodes.filter((node) => node.kind === 'host')
@@ -386,14 +426,13 @@ describe('buildFlowGraph fan-out cap', () => {
     const graph = buildWide({ aggregates: emptyAggregates({ by_instance, by_host }) });
     const edge = graph.edges.find((candidate) => candidate.target === overflowNodeId('chat'))!;
 
-    expect(edge).toMatchObject({ inFlight: 4, errors: 0, tone: 'active' });
+    expect(edge).toMatchObject({ inFlight: 4, tone: 'active' });
     expect(graph.nodes.find((node) => node.id === overflowNodeId('chat'))!.data).toMatchObject({ inFlight: 4 });
   });
 
   it('shows every host when asked for one model only', () => {
     const graph = buildFlowGraph({
       hosts: [...wide, host('hx', 'other', [instance('ix', 'embed')])],
-      requests: [],
       endpoints,
       getInstanceState: noState,
       aggregates: emptyAggregates(),
@@ -403,6 +442,126 @@ describe('buildFlowGraph fan-out cap', () => {
 
     expect(graph.nodes.filter((node) => node.kind === 'host')).toHaveLength(31);
     expect(graph.nodes.some((node) => node.kind === 'overflow')).toBe(false);
+  });
+});
+
+describe('buildFlowGraph non-traffic overrides', () => {
+  // Ten hosts, every instance running and quiet: the production shape, where a
+  // newcomer failure must still find a slot although the sticky set is full.
+  const wide = Array.from({ length: 10 }, (_, i) =>
+    host(`h${i}`, `host${String(i).padStart(2, '0')}`, [instance(`i${i}`, 'chat')]),
+  );
+
+  const buildWide = (overrides: Partial<Parameters<typeof buildFlowGraph>[0]> = {}) =>
+    buildFlowGraph({
+      hosts: wide,
+      endpoints,
+      getInstanceState: noState,
+      aggregates: emptyAggregates(),
+      expandAll: true,
+      ...overrides,
+    });
+
+  const drawnHostIds = (graph: ReturnType<typeof buildWide>) =>
+    graph.nodes.filter((node) => node.kind === 'host').map((node) => node.id);
+
+  it('gives a newly failing host a slot by dropping a quiet kept host', () => {
+    const first = buildWide();
+    const before = drawnHostIds(first);
+    expect(before).toHaveLength(MAX_HOSTS_PER_MODEL);
+    expect(before).not.toContain(hostNodeId('chat', 'h9'));
+
+    // h9 starts failing. The sticky set fills every slot, but a failure is a
+    // fact about the fleet, not about load: it must not hide behind the rollup.
+    // h0 carries traffic and is protected; h7 is the quiet kept host with the
+    // last name, so it gives up its slot.
+    const second = buildWide({
+      hosts: [...wide.slice(0, 9), host('h9', 'host09', [instance('i9', 'chat', 'chat', 'failed')])],
+      aggregates: emptyAggregates({ by_instance: { 'h0:i0': 2 }, by_host: { h0: 2 } }),
+      previousHosts: first.shownHosts,
+    });
+    const after = drawnHostIds(second);
+
+    expect(after).toHaveLength(MAX_HOSTS_PER_MODEL);
+    expect(after).toContain(hostNodeId('chat', 'h9'));
+    expect(after).toContain(hostNodeId('chat', 'h0'));
+    expect(after).not.toContain(hostNodeId('chat', 'h7'));
+  });
+
+  it('takes the slot from the least interesting kept host first', () => {
+    const first = buildWide();
+    // h5 runs nothing at all; h7 is merely quiet. Neither carries traffic, but
+    // the host with nothing running is the box that says the least, so it is
+    // the one that gives up its slot.
+    const withIdle = wide.map((h) =>
+      h.id === 'h5' ? host('h5', h.name, [instance('i5', 'chat', 'chat', 'stopped')]) : h,
+    );
+    const second = buildWide({
+      hosts: [...withIdle.slice(0, 9), host('h9', 'host09', [instance('i9', 'chat', 'chat', 'failed')])],
+      previousHosts: first.shownHosts,
+    });
+    const after = drawnHostIds(second);
+
+    expect(after).toContain(hostNodeId('chat', 'h9'));
+    expect(after).not.toContain(hostNodeId('chat', 'h5'));
+    expect(after).toContain(hostNodeId('chat', 'h7'));
+  });
+
+  it('draws the host of a traced request even when the cap hid it', () => {
+    const many = Array.from({ length: 30 }, (_, i) =>
+      host(`h${i}`, `host${String(i).padStart(2, '0')}`, [instance(`i${i}`, 'chat')]),
+    );
+    const first = buildFlowGraph({
+      hosts: many,
+      endpoints,
+      getInstanceState: noState,
+      aggregates: emptyAggregates(),
+      expandAll: true,
+    });
+    expect(first.shownHosts.get('chat')).not.toContain('h20');
+
+    // RoutingFlow resolves the traced request's alias with aliasOfRequest and
+    // passes its host through forceHosts, so the trace's last hop exists.
+    const routed = request({ endpoint_id: 'e1', host_id: 'h20', instance_id: 'i20' });
+    const alias = aliasOfRequest(first, routed);
+    expect(alias).toBe('chat');
+
+    const graph = buildFlowGraph({
+      hosts: many,
+      endpoints,
+      getInstanceState: noState,
+      aggregates: emptyAggregates(),
+      expandAll: true,
+      previousHosts: first.shownHosts,
+      forceHosts: new Map([['chat', ['h20']]]),
+    });
+    const trace = traceRequest(graph, routed, alias);
+
+    expect(drawnHostIds(graph)).toContain(hostNodeId('chat', 'h20'));
+    expect(trace.nodes.has(hostNodeId('chat', 'h20'))).toBe(true);
+  });
+
+  it('moves load between two running hosts without changing the drawn set', () => {
+    const busyOn = (hostId: string) =>
+      buildWide({
+        aggregates: emptyAggregates({
+          by_instance: { [`${hostId}:i${hostId.slice(1)}`]: 2 },
+          by_host: { [hostId]: 2 },
+        }),
+      });
+
+    const first = busyOn('h2');
+    const before = drawnHostIds(first);
+    expect(before).toHaveLength(MAX_HOSTS_PER_MODEL);
+
+    // The load moves to h9, which the sticky set does not draw. Re-picking from
+    // load would trade one box for another and relayout the block mid-traffic.
+    const moved = buildWide({
+      aggregates: emptyAggregates({ by_instance: { 'h9:i9': 2 }, by_host: { h9: 2 } }),
+      previousHosts: first.shownHosts,
+    });
+
+    expect(drawnHostIds(moved)).toEqual(before);
   });
 });
 

@@ -9,7 +9,7 @@ import {
   handleInitialStatus,
   handleInstancesUpdate,
 } from './hosts';
-import { handleInstanceState, handleLog, handleRoutingSnapshot } from './instanceState';
+import { handleInstanceState, handleLog, handleRoutingConcurrency, handleRoutingSnapshot } from './instanceState';
 import { handleIntentRemoved, handleIntentUpdate } from './intents';
 import { handlePullProgress } from './pulls';
 import {
@@ -29,6 +29,7 @@ export function buildRegistry(): Partial<Record<WSMessageType, RegisteredHandler
   return {
     initial_status: handleInitialStatus,
     routing_snapshot: handleRoutingSnapshot,
+    routing_concurrency: handleRoutingConcurrency,
     host_status: handleHostStatus,
     host_pending: handleHostPending,
     host_pending_removed: handleHostPendingRemoved,

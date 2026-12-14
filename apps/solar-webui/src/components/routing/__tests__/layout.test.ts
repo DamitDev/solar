@@ -41,7 +41,6 @@ function fleet(hostCount: number, instancesPerHost: (index: number) => number): 
 function graphFor(hosts: HostWithInstances[], expandAll = true): FlowGraph {
   return buildFlowGraph({
     hosts,
-    requests: [],
     endpoints: [
       { id: 'e1', name: 'prod' },
       { id: 'e2', name: 'dev' },

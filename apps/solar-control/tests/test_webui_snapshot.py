@@ -110,3 +110,67 @@ async def test_routing_snapshot_precedes_deltas():
 
     events = _emitted_event_names(mock_emit.call_args_list)
     assert events.index("routing_snapshot") < events.index("instances_update")
+
+
+def _manager_with(rooms: dict[object, list[tuple[str, str]]]):
+    """A Socket.IO manager stand-in: room -> participants."""
+
+    def get_participants(namespace, room):
+        return iter(rooms.get(room, []))
+
+    return SimpleNamespace(get_participants=get_participants)
+
+
+@_cm
+async def test_periodic_snapshot_counts_the_all_clients_room():
+    """A connected client lives in room None, not in a room named after the
+    namespace. Asking for the wrong room makes the whole reconciliation loop a
+    silent no-op, which is what shipped the first time."""
+    from app.socketio_app import webui_handlers
+
+    emit = AsyncMock()
+    manager = _manager_with({None: [("sid-1", "eio-1")]})
+    redis = SimpleNamespace(set=AsyncMock(return_value=True))
+    with (
+        patch.object(webui_handlers.sio, "manager", manager),
+        patch.object(webui_handlers, "_emit_snapshot", emit),
+        patch.object(webui_handlers, "redis_client", lambda: redis),
+    ):
+        await webui_handlers._snapshot_tick()
+
+    emit.assert_awaited_once()
+
+
+@_cm
+async def test_periodic_snapshot_skips_the_build_when_nobody_is_connected():
+    from app.socketio_app import webui_handlers
+
+    emit = AsyncMock()
+    redis = SimpleNamespace(set=AsyncMock(return_value=True))
+    with (
+        patch.object(webui_handlers.sio, "manager", _manager_with({})),
+        patch.object(webui_handlers, "_emit_snapshot", emit),
+        patch.object(webui_handlers, "redis_client", lambda: redis),
+    ):
+        await webui_handlers._snapshot_tick()
+
+    emit.assert_not_awaited()
+    redis.set.assert_not_awaited()
+
+
+@_cm
+async def test_periodic_snapshot_defers_to_the_replica_holding_the_lock():
+    from app.socketio_app import webui_handlers
+
+    emit = AsyncMock()
+    redis = SimpleNamespace(set=AsyncMock(return_value=False))
+    with (
+        patch.object(
+            webui_handlers.sio, "manager", _manager_with({None: [("sid-1", "e")]})
+        ),
+        patch.object(webui_handlers, "_emit_snapshot", emit),
+        patch.object(webui_handlers, "redis_client", lambda: redis),
+    ):
+        await webui_handlers._snapshot_tick()
+
+    emit.assert_not_awaited()

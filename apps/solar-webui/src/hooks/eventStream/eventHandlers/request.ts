@@ -8,6 +8,11 @@ export const handleRequestStart: RegisteredHandler = (event, ctx) => {
       model: event.data.model,
       endpoint: event.data.endpoint,
       endpoint_id: event.data.endpoint_id,
+      // Identity rides on the start payload so a request shows its owner
+      // immediately; without it the ticker labels every live request
+      // "management key" until the next reconciliation snapshot.
+      api_key_id: event.data.api_key_id,
+      api_key_name: event.data.api_key_name,
       status: 'pending',
       timestamp: event.data.timestamp,
       stream: event.data.stream,

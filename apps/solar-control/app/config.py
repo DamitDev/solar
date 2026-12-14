@@ -153,6 +153,35 @@ class Settings(BaseSettings):
     # 300 s Redis TTL is only the hard expiry, not a freshness guarantee).
     instance_state_stale_after_s: float = 60.0
 
+    # Per-request registry liveness. The replica handling a request heartbeats
+    # its entry this often; the snapshot drops an entry whose heartbeat is older
+    # than the stale window (a crashed replica stops beating, so its ghosts go
+    # away in one window instead of waiting out the Redis TTL).
+    active_request_heartbeat_s: float = 20.0
+    active_request_stale_after_s: float = 60.0
+    # No-progress ceiling on a registry entry, heartbeat or not. The heartbeat
+    # is what keeps a long generation visible, so nothing else bounds an entry
+    # whose terminal event was never emitted; this does, and it is what stops a
+    # leaked entry from living forever. It bounds one route segment only: a
+    # request that keeps routing re-stamps its deadline (and restarts its
+    # heartbeat task) on every request_routed / request_reroute, which covers
+    # the per-target attempts and a virtual model's whole target itinerary.
+    # Both are runtime data, so neither can enter the static check below.
+    # 2100 s clears the longest single route timeout (audio: 1860 s) with 240 s
+    # of headroom.
+    active_request_max_age_s: float = 2100.0
+
+    # Authoritative snapshot push: one replica (elected with a Redis lock) emits
+    # the full routing snapshot to /webui on this cadence, so a connected client
+    # reconciles against the server instead of drifting on deltas forever.
+    # 0 disables the periodic push (connect-time snapshots still happen).
+    routing_snapshot_interval_s: float = 15.0
+
+    # Coalescing window for the per-model/per-user concurrency event that keeps
+    # the live counts moving between snapshots. A burst of starts costs one
+    # registry scan, not one per request.
+    routing_concurrency_debounce_ms: float = 750.0
+
     # Instance-state sampler: how often every registered instance's state is
     # written to the history table that backs the status page's uptime. One
     # replica samples per interval (Redis lock), so this is a fleet-wide rate.
@@ -202,6 +231,51 @@ class Settings(BaseSettings):
     status_dist_dir: Path = (
         Path(__file__).resolve().parent.parent / ".." / "solar-status" / "dist"
     )
+
+    def liveness_invariant_error(self) -> str | None:
+        """Why the startup settings cannot work together, or None.
+
+        A stale window that does not clear two heartbeat intervals reaps live
+        requests between two beats; an entry ceiling below the stale window can
+        never apply, and a ceiling below the longest single route timeout makes
+        the heartbeat drop a request that is still running. The ceiling is a
+        no-progress bound, re-stamped by every ``request_routed`` /
+        ``request_reroute``, so per-target attempts and a virtual model's target
+        itinerary are covered by that re-stamp and deliberately do not multiply
+        this static check. All fail silently at runtime, so they are checked
+        once at startup instead.
+
+        The instance-state window is checked here too, because clients derive
+        their aging clock from it: a non-positive value blanks the routing view
+        and turns that clock into a continuous re-render loop.
+        """
+        if self.instance_state_stale_after_s <= 0:
+            return (
+                "INSTANCE_STATE_STALE_AFTER_S must be greater than 0, otherwise "
+                "no instance state can ever be current and the routing view's "
+                "aging clock collapses to a continuous re-render"
+            )
+        if self.active_request_stale_after_s <= 2 * self.active_request_heartbeat_s:
+            return (
+                "ACTIVE_REQUEST_STALE_AFTER_S must be greater than "
+                "2 x ACTIVE_REQUEST_HEARTBEAT_S, otherwise live requests are "
+                "reaped between heartbeats"
+            )
+        if self.active_request_max_age_s <= self.active_request_stale_after_s:
+            return (
+                "ACTIVE_REQUEST_MAX_AGE_S must be greater than "
+                "ACTIVE_REQUEST_STALE_AFTER_S, otherwise the ceiling never applies"
+            )
+        longest_route = max(
+            self.route_total_timeout_s, self.audio_route_total_timeout_s
+        )
+        if self.active_request_max_age_s <= longest_route:
+            return (
+                "ACTIVE_REQUEST_MAX_AGE_S must be greater than the longest route "
+                "timeout (ROUTE_TOTAL_TIMEOUT_S / AUDIO_ROUTE_TOTAL_TIMEOUT_S), "
+                "otherwise the heartbeat drops a request that is still running"
+            )
+        return None
 
 
 settings = Settings()
