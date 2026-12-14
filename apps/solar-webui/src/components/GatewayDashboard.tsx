@@ -738,7 +738,7 @@ export function GatewayDashboard() {
                 ))
               ) : (
                 <tr>
-                  <td colSpan={12} className="px-3 py-6 text-center text-nord-4">
+                  <td colSpan={13} className="px-3 py-6 text-center text-nord-4">
                     No data
                   </td>
                 </tr>
