@@ -322,8 +322,8 @@ describe('buildFlowGraph snapshot aggregates', () => {
 
     expect(graph.nodes.find((node) => node.id === modelNodeId('chat'))!.data).toMatchObject({
       users: [
-        { label: 'team-alpha', count: 2 },
-        { label: 'management key', count: 1 },
+        { api_key_id: 'k1', label: 'team-alpha', count: 2 },
+        { api_key_id: null, label: 'management key', count: 1 },
       ],
     });
     // A model with no per-user counts renders no user chips at all.

@@ -34,8 +34,8 @@ describe('ModelNode concurrency labels', () => {
   it('renders name ×N for each API key', () => {
     renderModel({
       users: [
-        { label: 'team-alpha', count: 2 },
-        { label: 'team-beta', count: 1 },
+        { api_key_id: 'k1', label: 'team-alpha', count: 2 },
+        { api_key_id: 'k2', label: 'team-beta', count: 1 },
       ],
     });
 
@@ -44,7 +44,7 @@ describe('ModelNode concurrency labels', () => {
   });
 
   it('labels management traffic explicitly instead of showing an empty name', () => {
-    renderModel({ users: [{ label: 'management key', count: 1 }] });
+    renderModel({ users: [{ api_key_id: null, label: 'management key', count: 1 }] });
 
     expect(screen.getByText('management key ×1')).toBeInTheDocument();
   });
@@ -52,9 +52,9 @@ describe('ModelNode concurrency labels', () => {
   it('caps the chips at two and counts the rest', () => {
     renderModel({
       users: [
-        { label: 'a', count: 4 },
-        { label: 'b', count: 2 },
-        { label: 'c', count: 1 },
+        { api_key_id: 'ka', label: 'a', count: 4 },
+        { api_key_id: 'kb', label: 'b', count: 2 },
+        { api_key_id: 'kc', label: 'c', count: 1 },
       ],
     });
 
@@ -63,12 +63,29 @@ describe('ModelNode concurrency labels', () => {
     expect(screen.queryByText('c ×1')).not.toBeInTheDocument();
   });
 
+  it('keys the chips on the API key id so equal display names do not collide', () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      renderModel({
+        users: [
+          { api_key_id: 'k1', label: 'team', count: 2 },
+          { api_key_id: 'k2', label: 'team', count: 2 },
+        ],
+      });
+
+      expect(screen.getAllByText('team ×2')).toHaveLength(2);
+      expect(consoleError.mock.calls.flat().join(' ')).not.toContain('same key');
+    } finally {
+      consoleError.mockRestore();
+    }
+  });
+
   it('keeps the full breakdown in the tooltip', () => {
     renderModel({
       users: [
-        { label: 'a', count: 4 },
-        { label: 'b', count: 2 },
-        { label: 'c', count: 1 },
+        { api_key_id: 'ka', label: 'a', count: 4 },
+        { api_key_id: 'kb', label: 'b', count: 2 },
+        { api_key_id: 'kc', label: 'c', count: 1 },
       ],
     });
 

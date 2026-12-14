@@ -235,8 +235,8 @@ export function snapshotRequests(snapshot: RoutingState | null): Map<string, Req
       host_id: r.host_id ?? undefined,
       host_name: r.host_name ?? undefined,
       instance_id: r.instance_id ?? undefined,
-      api_key_id: r.api_key_id ?? undefined,
-      api_key_name: r.api_key_name ?? undefined,
+      api_key_id: r.api_key_id,
+      api_key_name: r.api_key_name,
       timestamp: r.timestamp ?? new Date().toISOString(),
       status: r.status === 'queued' ? 'pending' : 'processing',
     });

@@ -1802,9 +1802,12 @@ class OpenAIGateway:
         The registry entry then survives, and the heartbeat keeps refreshing it
         forever because touching an existing key always succeeds.
 
-        The cleanup is idempotent: it re-reads the entry and does nothing when a
-        real terminal event already removed it, so a path that emits and then
-        re-raises cannot produce a duplicate error event.
+        The cleanup is idempotent: the terminal delete is the atomic claim, so
+        exactly one caller sees a removed entry and reports. A path that emits
+        and then re-raises may schedule the cleanup twice (the heartbeat is
+        still registered until the spawned task runs), and both cleanups run
+        the same delete — but the loser reads 0 and stays silent, so the
+        /gateway error surface gets one row, not two.
         """
         self._spawn_task(
             self._finish_abandoned_request(
@@ -1845,11 +1848,17 @@ class OpenAIGateway:
             # second error to report.
             return
         try:
-            await routing_store.delete_request(request_id)
+            claimed = await routing_store.delete_request(request_id)
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "Abandoned-request delete failed for %s: %s", request_id, exc
             )
+            return
+        if not claimed:
+            # Another cleanup (or a terminal event on this or another replica)
+            # removed the entry between the read and the delete. That caller
+            # owns the report; emitting here would duplicate the row.
+            return
         if reason is None:
             return
         started = entry.get("timestamp")
@@ -1896,11 +1905,20 @@ class OpenAIGateway:
             build_model_user_counts,
             live_entries,
         )
-        from app.socketio_app.webui_handlers import broadcast_routing_concurrency
+        from app.socketio_app.webui_handlers import (
+            broadcast_routing_concurrency,
+            sio,
+        )
 
         delay = max(0.0, settings.routing_concurrency_debounce_ms) / 1000.0
         await asyncio.sleep(delay)
         try:
+            # Nothing is watching: skip the registry scan entirely. Counting the
+            # namespace's room ``None`` is the same test _snapshot_tick uses —
+            # BaseManager.pre_connect puts every connected client there, and
+            # nothing enters a namespace-named room.
+            if not any(True for _ in sio.manager.get_participants("/webui", None)):
+                return
             entries = live_entries(await routing_store.list_requests())
             counts = build_model_user_counts(entries)
             await broadcast_routing_concurrency(

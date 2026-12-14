@@ -78,7 +78,9 @@ class _FakeRedis:
         return 1 if key in self.store else 0
 
     async def delete(self, key):
-        self.store.pop(key, None)
+        # Mirrors Redis DEL: the number of keys actually removed, so a caller
+        # can use it as an atomic claim.
+        return 1 if self.store.pop(key, None) is not None else 0
 
     async def eval(self, script, numkeys, *args):
         """Emulate the two guards the store ships.
@@ -296,7 +298,10 @@ async def test_delete_request_removes_entry(fake_redis):
     await store.create_request(
         "req-1", model="model-x", endpoint="/v1", client_ip="1.2.3.4", timestamp="ts"
     )
-    await store.delete_request("req-1")
+    # The first DEL claims the entry; every later one reports that it is gone,
+    # which is what lets a racing cleanup decide who reports the error.
+    assert await store.delete_request("req-1") == 1
+    assert await store.delete_request("req-1") == 0
 
     assert await store.get_request("req-1") is None
 

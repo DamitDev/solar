@@ -313,6 +313,15 @@ def test_liveness_invariant_rejects_a_stale_window_below_two_beats():
     )
     assert "MAX_AGE_S" in (ceiling_too_low.liveness_invariant_error() or "")
 
+    ceiling_below_route_timeout = Settings(
+        active_request_heartbeat_s=20.0,
+        active_request_stale_after_s=60.0,
+        active_request_max_age_s=1200.0,
+    )
+    assert "ROUTE_TOTAL_TIMEOUT_S" in (
+        ceiling_below_route_timeout.liveness_invariant_error() or ""
+    )
+
     healthy = Settings(
         active_request_heartbeat_s=20.0,
         active_request_stale_after_s=60.0,
@@ -350,3 +359,90 @@ async def test_cancellation_before_placement_cleans_up_the_entry():
 
     schedule.assert_called_once()
     assert schedule.call_args.kwargs["reason"] == "Client disconnected"
+
+
+@pytest.mark.anyio
+async def test_racing_abandoned_cleanups_report_once():
+    """Both cleanups may read the entry before either deletes it. The delete is
+    the atomic claim, so exactly one wins and /gateway gets one error row."""
+    gateway = OpenAIGateway()
+    emit = AsyncMock()
+    delete = AsyncMock(side_effect=[1, 0])
+
+    async def read_entry(request_id):
+        # Yield so the sibling cleanup also reads before either deletes.
+        await asyncio.sleep(0)
+        return {
+            "request_id": request_id,
+            "timestamp": _start_payload()["timestamp"],
+        }
+
+    with (
+        patch("app.gateway.routing_store.get_request", read_entry),
+        patch("app.gateway.routing_store.delete_request", delete),
+        patch.object(OpenAIGateway, "_emit_error", emit),
+    ):
+        await asyncio.gather(
+            gateway._finish_abandoned_request(
+                "r1", "qwen-7b", "ep-1", reason="Client disconnected"
+            ),
+            gateway._finish_abandoned_request(
+                "r1",
+                "qwen-7b",
+                "ep-1",
+                reason="Request ended without a terminal event",
+            ),
+        )
+
+    assert delete.await_count == 2
+    emit.assert_awaited_once()
+
+
+def _participants(*rooms):
+    """A Socket.IO manager stand-in that yields the given accepted rooms."""
+    accepted = set(rooms)
+
+    def get_participants(namespace, room):
+        return iter([("sid-1", "eio-1")] if room in accepted else [])
+
+    return SimpleNamespace(get_participants=get_participants)
+
+
+@pytest.mark.anyio
+async def test_concurrency_emit_skips_the_scan_when_nobody_is_connected(
+    monkeypatch,
+):
+    from app.socketio_app import webui_handlers
+
+    monkeypatch.setattr(settings, "routing_concurrency_debounce_ms", 0)
+    gateway = OpenAIGateway()
+    listing = AsyncMock()
+    broadcast = AsyncMock()
+    with (
+        patch("app.gateway.routing_store.list_requests", listing),
+        patch.object(webui_handlers.sio, "manager", _participants()),
+        patch.object(webui_handlers, "broadcast_routing_concurrency", broadcast),
+    ):
+        await gateway._emit_concurrency_soon()
+
+    listing.assert_not_awaited()
+    broadcast.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_concurrency_emit_still_reaches_a_connected_client(monkeypatch):
+    from app.socketio_app import webui_handlers
+
+    monkeypatch.setattr(settings, "routing_concurrency_debounce_ms", 0)
+    gateway = OpenAIGateway()
+    listing = AsyncMock(return_value=[])
+    broadcast = AsyncMock()
+    with (
+        patch("app.gateway.routing_store.list_requests", listing),
+        patch.object(webui_handlers.sio, "manager", _participants(None)),
+        patch.object(webui_handlers, "broadcast_routing_concurrency", broadcast),
+    ):
+        await gateway._emit_concurrency_soon()
+
+    listing.assert_awaited_once()
+    broadcast.assert_awaited_once()

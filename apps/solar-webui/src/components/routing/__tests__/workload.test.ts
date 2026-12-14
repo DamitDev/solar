@@ -7,11 +7,12 @@ import {
   loadFraction,
   modelUsers,
   phaseLabel,
+  snapshotRequests,
   summarizeFlow,
   tickerRequests,
   type InstanceCell,
 } from '../workload';
-import { HostWithInstances, Instance, RoutingStateAggregates } from '@/api/types';
+import { HostWithInstances, Instance, RoutingState, RoutingStateAggregates } from '@/api/types';
 import { InstanceStateData, RequestState } from '@/hooks/eventStream/useEventStream';
 
 function instance(id: string, alias: string, model = 'qwen3.6:35b', status: Instance['status'] = 'running') {
@@ -298,6 +299,34 @@ describe('modelUsers', () => {
     expect(modelUsers(counts, 'qwen-7b')).toEqual(counts['qwen-7b']);
     expect(modelUsers(counts, 'unknown')).toEqual([]);
     expect(modelUsers(undefined, 'qwen-7b')).toEqual([]);
+  });
+});
+
+describe('snapshotRequests', () => {
+  it('keeps a null identity null so management traffic is not relabelled', () => {
+    const snapshot = {
+      schema_version: 2,
+      generated_at: '2026-12-14T10:00:00Z',
+      instance_states: [],
+      endpoints: [],
+      active_requests: [
+        {
+          request_id: 'r1',
+          status: 'processing' as const,
+          api_key_id: null,
+          api_key_name: null,
+        },
+      ],
+    } as RoutingState;
+
+    const mapped = snapshotRequests(snapshot).get('r1')!;
+
+    // The WS snapshot handler keeps null as null; the REST fallback must agree,
+    // or the same request flips from "management key" to "unknown key" on a
+    // reconnect.
+    expect(mapped.api_key_id).toBeNull();
+    expect(mapped.api_key_name).toBeNull();
+    expect(apiKeyLabel(mapped.api_key_id, mapped.api_key_name)).toBe('management key');
   });
 });
 

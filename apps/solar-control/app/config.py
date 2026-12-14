@@ -232,8 +232,9 @@ class Settings(BaseSettings):
 
         A stale window that does not clear two heartbeat intervals reaps live
         requests between two beats; an entry ceiling below the stale window can
-        never apply. Both fail silently at runtime, so they are checked once at
-        startup instead.
+        never apply, and a ceiling below the longest route timeout makes the
+        heartbeat drop a request that is still running. All fail silently at
+        runtime, so they are checked once at startup instead.
         """
         if self.active_request_stale_after_s <= 2 * self.active_request_heartbeat_s:
             return (
@@ -245,6 +246,15 @@ class Settings(BaseSettings):
             return (
                 "ACTIVE_REQUEST_MAX_AGE_S must be greater than "
                 "ACTIVE_REQUEST_STALE_AFTER_S, otherwise the ceiling never applies"
+            )
+        longest_route = max(
+            self.route_total_timeout_s, self.audio_route_total_timeout_s
+        )
+        if self.active_request_max_age_s <= longest_route:
+            return (
+                "ACTIVE_REQUEST_MAX_AGE_S must be greater than the longest route "
+                "timeout (ROUTE_TOTAL_TIMEOUT_S / AUDIO_ROUTE_TOTAL_TIMEOUT_S), "
+                "otherwise the heartbeat drops a request that is still running"
             )
         return None
 

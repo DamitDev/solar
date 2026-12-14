@@ -39,6 +39,8 @@ export const MAX_HOSTS_PER_MODEL = 8;
 export type FlowNodeKind = keyof typeof NODE_SIZE;
 
 export interface ModelUserLabel {
+  /** The key's id; null for the management-traffic bucket. Stable list key. */
+  api_key_id: string | null;
   label: string;
   count: number;
 }
@@ -237,6 +239,7 @@ export function buildFlowGraph({
     const modelCells = [...bindings.values()].flatMap((binding) => binding.cells);
     const inFlight = traffic.byModel.get(alias) ?? 0;
     const users = modelUsers(concurrency, alias).map((user) => ({
+      api_key_id: user.api_key_id,
       label: apiKeyLabel(user.api_key_id, user.api_key_name),
       count: user.count,
     }));

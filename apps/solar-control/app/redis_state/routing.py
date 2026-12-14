@@ -293,15 +293,20 @@ class RoutingStore:
         )
         return bool(touched)
 
-    async def delete_request(self, request_id: str) -> None:
+    async def delete_request(self, request_id: str) -> int:
         """Remove an in-flight request on a terminal event
         (``request_success`` / ``request_error``).
 
         Works across pods: the shared Redis key is removed regardless of which
-        replica originally created it.
+        replica originally created it. Returns the number of keys removed: 1
+        for the caller that actually removed the entry and 0 for every later
+        one, so an abandoned-request cleanup can use this single ``DEL`` as the
+        atomic claim that decides which caller reports the error. A separate
+        exists-then-delete would let two cleanups both see the entry and both
+        report it.
         """
         r = redis_client()
-        await r.delete(self._req_key(request_id))
+        return int(await r.delete(self._req_key(request_id)))
 
     @staticmethod
     def _decode(row: dict[str, Any]) -> dict[str, Any]:

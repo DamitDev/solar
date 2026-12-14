@@ -190,7 +190,7 @@ export const ModelNode = memo(({ data }: Props<ModelNodeData>) => {
       {data.users.length > 0 && (
         <div className="mt-1 pl-[18px] flex items-center gap-1 min-w-0 text-[10px] tabular-nums">
           {data.users.slice(0, 2).map((user) => (
-            <span key={`${user.label}-${user.count}`} className="truncate rounded bg-nord-3/70 px-1 text-nord-5">
+            <span key={user.api_key_id ?? user.label} className="truncate rounded bg-nord-3/70 px-1 text-nord-5">
               {user.label} ×{user.count}
             </span>
           ))}
