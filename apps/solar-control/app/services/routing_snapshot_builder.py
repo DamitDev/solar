@@ -181,8 +181,8 @@ def live_entries(
     serving the request, so a clock step on either side makes a live entry look
     stale. Deleting on that judgement is irreversible — the owner's next
     heartbeat gets 0 back, stops, and the request is invisible for the rest of
-    its life — and it buys nothing, because the TTL is the same three-heartbeat
-    window.
+    its life — and it buys nothing, because the key's TTL lives at least this
+    long (three heartbeats or this window, whichever is longer).
     """
     moment = now or datetime.now(timezone.utc)
     stale_after = settings.active_request_stale_after_s

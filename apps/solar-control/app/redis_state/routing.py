@@ -20,6 +20,7 @@ expire on their own TTL and are never read as hashes.
 """
 
 import json
+import math
 from datetime import datetime, timezone
 from typing import Any
 
@@ -39,12 +40,21 @@ ACTIVE_TTL_S = 300
 def request_ttl_s() -> int:
     """Fallback registry TTL for a caller that omits ``ttl``.
 
-    Same rule the gateway passes explicitly (``_request_ttl_s``): three beats of
-    slack so a busy event loop or a slow Redis round-trip cannot drop a live
-    request, never below 30 s. Derived rather than fixed so an entry's lifetime
-    matches the liveness window the snapshot implies at the configured beat.
+    Same rule the gateway passes explicitly (``_request_ttl_s``): the longest of
+    three heartbeats of slack (a busy event loop or a slow Redis round-trip must
+    not drop a live request), the snapshot's ``active_request_stale_after_s``
+    (its key must not expire while the live view still calls the entry fresh,
+    which the liveness invariant alone would allow), and the 30 s floor. Derived
+    rather than fixed so an entry's lifetime matches the freshness window the
+    snapshot advertises at the configured beat.
     """
-    return max(30, int(settings.active_request_heartbeat_s * 3))
+    return math.ceil(
+        max(
+            30,
+            settings.active_request_heartbeat_s * 3,
+            settings.active_request_stale_after_s,
+        )
+    )
 
 
 # Only touch an entry that still exists: a heartbeat that re-created a key after

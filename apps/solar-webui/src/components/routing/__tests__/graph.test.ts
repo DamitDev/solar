@@ -445,6 +445,126 @@ describe('buildFlowGraph fan-out cap', () => {
   });
 });
 
+describe('buildFlowGraph non-traffic overrides', () => {
+  // Ten hosts, every instance running and quiet: the production shape, where a
+  // newcomer failure must still find a slot although the sticky set is full.
+  const wide = Array.from({ length: 10 }, (_, i) =>
+    host(`h${i}`, `host${String(i).padStart(2, '0')}`, [instance(`i${i}`, 'chat')]),
+  );
+
+  const buildWide = (overrides: Partial<Parameters<typeof buildFlowGraph>[0]> = {}) =>
+    buildFlowGraph({
+      hosts: wide,
+      endpoints,
+      getInstanceState: noState,
+      aggregates: emptyAggregates(),
+      expandAll: true,
+      ...overrides,
+    });
+
+  const drawnHostIds = (graph: ReturnType<typeof buildWide>) =>
+    graph.nodes.filter((node) => node.kind === 'host').map((node) => node.id);
+
+  it('gives a newly failing host a slot by dropping a quiet kept host', () => {
+    const first = buildWide();
+    const before = drawnHostIds(first);
+    expect(before).toHaveLength(MAX_HOSTS_PER_MODEL);
+    expect(before).not.toContain(hostNodeId('chat', 'h9'));
+
+    // h9 starts failing. The sticky set fills every slot, but a failure is a
+    // fact about the fleet, not about load: it must not hide behind the rollup.
+    // h0 carries traffic and is protected; h7 is the quiet kept host with the
+    // last name, so it gives up its slot.
+    const second = buildWide({
+      hosts: [...wide.slice(0, 9), host('h9', 'host09', [instance('i9', 'chat', 'chat', 'failed')])],
+      aggregates: emptyAggregates({ by_instance: { 'h0:i0': 2 }, by_host: { h0: 2 } }),
+      previousHosts: first.shownHosts,
+    });
+    const after = drawnHostIds(second);
+
+    expect(after).toHaveLength(MAX_HOSTS_PER_MODEL);
+    expect(after).toContain(hostNodeId('chat', 'h9'));
+    expect(after).toContain(hostNodeId('chat', 'h0'));
+    expect(after).not.toContain(hostNodeId('chat', 'h7'));
+  });
+
+  it('takes the slot from the least interesting kept host first', () => {
+    const first = buildWide();
+    // h5 runs nothing at all; h7 is merely quiet. Neither carries traffic, but
+    // the host with nothing running is the box that says the least, so it is
+    // the one that gives up its slot.
+    const withIdle = wide.map((h) =>
+      h.id === 'h5' ? host('h5', h.name, [instance('i5', 'chat', 'chat', 'stopped')]) : h,
+    );
+    const second = buildWide({
+      hosts: [...withIdle.slice(0, 9), host('h9', 'host09', [instance('i9', 'chat', 'chat', 'failed')])],
+      previousHosts: first.shownHosts,
+    });
+    const after = drawnHostIds(second);
+
+    expect(after).toContain(hostNodeId('chat', 'h9'));
+    expect(after).not.toContain(hostNodeId('chat', 'h5'));
+    expect(after).toContain(hostNodeId('chat', 'h7'));
+  });
+
+  it('draws the host of a traced request even when the cap hid it', () => {
+    const many = Array.from({ length: 30 }, (_, i) =>
+      host(`h${i}`, `host${String(i).padStart(2, '0')}`, [instance(`i${i}`, 'chat')]),
+    );
+    const first = buildFlowGraph({
+      hosts: many,
+      endpoints,
+      getInstanceState: noState,
+      aggregates: emptyAggregates(),
+      expandAll: true,
+    });
+    expect(first.shownHosts.get('chat')).not.toContain('h20');
+
+    // RoutingFlow resolves the traced request's alias with aliasOfRequest and
+    // passes its host through forceHosts, so the trace's last hop exists.
+    const routed = request({ endpoint_id: 'e1', host_id: 'h20', instance_id: 'i20' });
+    const alias = aliasOfRequest(first, routed);
+    expect(alias).toBe('chat');
+
+    const graph = buildFlowGraph({
+      hosts: many,
+      endpoints,
+      getInstanceState: noState,
+      aggregates: emptyAggregates(),
+      expandAll: true,
+      previousHosts: first.shownHosts,
+      forceHosts: new Map([['chat', ['h20']]]),
+    });
+    const trace = traceRequest(graph, routed, alias);
+
+    expect(drawnHostIds(graph)).toContain(hostNodeId('chat', 'h20'));
+    expect(trace.nodes.has(hostNodeId('chat', 'h20'))).toBe(true);
+  });
+
+  it('moves load between two running hosts without changing the drawn set', () => {
+    const busyOn = (hostId: string) =>
+      buildWide({
+        aggregates: emptyAggregates({
+          by_instance: { [`${hostId}:i${hostId.slice(1)}`]: 2 },
+          by_host: { [hostId]: 2 },
+        }),
+      });
+
+    const first = busyOn('h2');
+    const before = drawnHostIds(first);
+    expect(before).toHaveLength(MAX_HOSTS_PER_MODEL);
+
+    // The load moves to h9, which the sticky set does not draw. Re-picking from
+    // load would trade one box for another and relayout the block mid-traffic.
+    const moved = buildWide({
+      aggregates: emptyAggregates({ by_instance: { 'h9:i9': 2 }, by_host: { h9: 2 } }),
+      previousHosts: first.shownHosts,
+    });
+
+    expect(drawnHostIds(moved)).toEqual(before);
+  });
+});
+
 describe('buildFlowGraph filtering', () => {
   it('narrows to the searched model', () => {
     const graph = build({ search: 'embed' });

@@ -160,6 +160,12 @@ export interface BuildGraphOptions {
    * starts taking traffic is only given a box when a slot is free.
    */
   previousHosts?: ReadonlyMap<string, readonly string[]>;
+  /**
+   * Host ids that must be drawn for an alias whatever the cap says, keyed like
+   * `previousHosts` (the host a traced request is on). A trace is only useful
+   * if its last hop exists, so these never roll into the overflow node.
+   */
+  forceHosts?: ReadonlyMap<string, readonly string[]>;
 }
 
 export function endpointNodeId(endpointId: string): string {
@@ -203,6 +209,7 @@ export function buildFlowGraph({
   expandAll = false,
   showAllHosts,
   previousHosts,
+  forceHosts,
 }: BuildGraphOptions): FlowGraph {
   const cells = buildCells({ hosts, getInstanceState, aggregates, search, runningOnly });
   const models = groupByAlias(cells);
@@ -291,9 +298,11 @@ export function buildFlowGraph({
     const all = [...bindings.values()];
     // Sticky on purpose: the cap keeps the hosts already on screen, so traffic
     // moving between hosts never changes the node-id list (which would make
-    // useStableLayout relay out the whole block mid-stream). The interesting
-    // rule only fills the free slots -- a changed host set, not a changed load.
-    const shown = showAllHosts?.has(alias) ? all : pickInteresting(all, previousHosts?.get(alias));
+    // useStableLayout relay out the whole block mid-stream). Only non-traffic
+    // facts (a failure, a traced request) may take a slot from that set.
+    const shown = showAllHosts?.has(alias)
+      ? all
+      : pickInteresting(all, previousHosts?.get(alias), forceHosts?.get(alias));
     shownHosts.set(
       alias,
       shown.map((binding) => binding.hostId),
@@ -371,33 +380,58 @@ function bindingKey(alias: string, hostId: string): string {
 }
 
 /**
- * The hosts worth a box of their own: whatever the previous build already drew,
- * then anything failing or working, then the rest by name. Whatever does not
- * make the cut is still counted, just rolled into one node -- twenty idle hosts
- * say the same thing twenty times.
+ * The hosts worth a box of their own.
  *
- * The `previous` set is what makes the column traffic-stable: load is part of
- * the ranking, so re-picking from scratch on every snapshot swapped a host in
- * and out as requests arrived and left, which changed the node ids and made
- * `useStableLayout` run dagre mid-traffic. Kept hosts win over the ranking, and
- * the ranking only fills the slots the previous set left free (a host that left
- * the model, or a model that grew).
+ * Three rules, in order, and the order is the policy:
+ *
+ * 1. `force` wins. A traced request's host is the last hop of a path the user
+ *    asked to see; rolling it into the overflow node would silently truncate
+ *    the trace.
+ * 2. `previous` is sticky. Load is part of the ranking, so re-picking from
+ *    scratch swapped a host in and out as requests arrived and left, which
+ *    changed the node ids and made `useStableLayout` run dagre mid-traffic.
+ *    Kept hosts win over traffic: a host that starts taking load only gets a
+ *    box when a slot is free.
+ * 3. A `failed` host claims a slot anyway. A failure is a fact about the fleet,
+ *    not about load, so it cannot wait for traffic to leave another host. When
+ *    the column is full it displaces the lowest-priority kept host that is
+ *    doing nothing: no traffic in flight, no busy GPU, not already failing.
+ *    Among those it prefers one with nothing running at all -- the box that
+ *    says the least. A host carrying traffic is never displaced: load is what
+ *    the sticky set exists to keep still.
+ *
+ * Whatever is left fills any free slots by the ranking below (load, then
+ * failures, then busy, then running, then idle), then by name. Whatever does
+ * not make the cut is still counted, just rolled into one node -- twenty idle
+ * hosts say the same thing twenty times.
  */
-function pickInteresting(bindings: HostBinding[], previous: readonly string[] = []): HostBinding[] {
+function pickInteresting(
+  bindings: HostBinding[],
+  previous: readonly string[] = [],
+  force: readonly string[] = [],
+): HostBinding[] {
   if (bindings.length <= MAX_HOSTS_PER_MODEL) return bindings;
 
   const byHostId = new Map(bindings.map((binding) => [binding.hostId, binding]));
-  const kept: HostBinding[] = [];
-  for (const hostId of previous) {
-    const binding = byHostId.get(hostId);
-    if (!binding) continue;
-    byHostId.delete(hostId);
-    kept.push(binding);
-    if (kept.length === MAX_HOSTS_PER_MODEL) break;
-  }
+  const picked: HostBinding[] = [];
+  const forced = new Set(force);
 
-  const free = MAX_HOSTS_PER_MODEL - kept.length;
-  if (free <= 0) return kept;
+  const take = (hostId: string): void => {
+    const binding = byHostId.get(hostId);
+    if (!binding) return;
+    byHostId.delete(hostId);
+    picked.push(binding);
+  };
+
+  // 1. Forced hosts are drawn unconditionally; the cap only bounds the
+  //    discretionary picks (in practice this is one traced request's host).
+  for (const hostId of force) take(hostId);
+
+  // 2. The previous column stays put.
+  for (const hostId of previous) {
+    if (picked.length >= MAX_HOSTS_PER_MODEL) break;
+    take(hostId);
+  }
 
   const score = (binding: HostBinding) => {
     if (binding.cells.some((cell) => cell.inFlight > 0)) return 1;
@@ -407,11 +441,39 @@ function pickInteresting(bindings: HostBinding[], previous: readonly string[] = 
     return 5;
   };
 
+  // 3. A failing host the cap hid displaces a kept host that is doing nothing:
+  //    no traffic in flight, no busy GPU, not itself failing. Traffic protects
+  //    a host from displacement, so a failure -- not load -- is the only thing
+  //    that can shrink the sticky set.
+  const hiddenFailed = [...byHostId.values()]
+    .filter((binding) => binding.cells.some((cell) => cell.status === 'failed'))
+    .sort((a, b) => collator.compare(a.hostName, b.hostName));
+  for (const binding of hiddenFailed) {
+    if (picked.length < MAX_HOSTS_PER_MODEL) {
+      take(binding.hostId);
+      continue;
+    }
+    const victims = picked
+      .filter(
+        (candidate) =>
+          !forced.has(candidate.hostId) &&
+          !candidate.cells.some((cell) => cell.inFlight > 0 || cell.state?.busy || cell.status === 'failed'),
+      )
+      .sort((a, b) => score(b) - score(a) || collator.compare(b.hostName, a.hostName));
+    const victim = victims[0];
+    if (!victim) break; // every drawn host is working; the failure waits its turn
+    picked.splice(picked.indexOf(victim), 1);
+    take(binding.hostId);
+  }
+
+  const free = MAX_HOSTS_PER_MODEL - picked.length;
+  if (free <= 0) return picked;
+
   const ranked = [...byHostId.values()]
     .sort((a, b) => score(a) - score(b) || collator.compare(a.hostName, b.hostName))
     .slice(0, free);
 
-  return [...kept, ...ranked];
+  return [...picked, ...ranked];
 }
 
 function groupByAlias(cells: InstanceCell[]): Map<string, Map<string, HostBinding>> {

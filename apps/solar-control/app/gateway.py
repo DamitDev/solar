@@ -1744,7 +1744,8 @@ class OpenAIGateway:
     # ── Request liveness & concurrency ────────────────────────
 
     def _request_ttl_s(self) -> int:
-        """Registry TTL: three heartbeats of slack, never below 30 s.
+        """Registry TTL: three heartbeats of slack or the snapshot's stale
+        window, whichever is longer, never below 30 s.
 
         Delegates to the store's own fallback so an entry created with an
         explicit ``ttl`` and one that omits it live exactly as long.
@@ -2217,23 +2218,28 @@ class OpenAIGateway:
         start_time = time.time()
         original_model = model
 
-        await self._broadcast_routing_event(
-            {
-                "type": WSMessageType.REQUEST_START,
-                "data": {
-                    "request_id": request_id,
-                    "model": model,
-                    "endpoint": endpoint,
-                    "client_ip": client_ip,
-                    "timestamp": self._ts(),
-                },
-            },
-            endpoint_id=endpoint_id,
-            api_key_id=api_key_id,
-            api_key_name=api_key_name,
-        )
-
         try:
+            # The start event is what creates the registry entry and arms its
+            # heartbeat (see _update_active_registry), so it belongs inside this
+            # lifecycle: a cancellation or error while it is being fanned out
+            # must reach the finally below, or the entry outlives the request
+            # and only ACTIVE_REQUEST_MAX_AGE_S reaps it.
+            await self._broadcast_routing_event(
+                {
+                    "type": WSMessageType.REQUEST_START,
+                    "data": {
+                        "request_id": request_id,
+                        "model": model,
+                        "endpoint": endpoint,
+                        "client_ip": client_ip,
+                        "timestamp": self._ts(),
+                    },
+                },
+                endpoint_id=endpoint_id,
+                api_key_id=api_key_id,
+                api_key_name=api_key_name,
+            )
+
             await self._ensure_session()
             if not self.session:
                 self._schedule_abandoned_request(
@@ -2264,7 +2270,7 @@ class OpenAIGateway:
                     request_id,
                     model,
                     endpoint_id,
-                    reason=f"{type(exc).__name__}: {exc}",
+                    reason=_abandon_reason(exc),
                     client_ip=client_ip,
                     api_key_id=api_key_id,
                     api_key_name=api_key_name,
@@ -2651,24 +2657,27 @@ class OpenAIGateway:
         completed = False
         original_model = model
 
-        await self._broadcast_routing_event(
-            {
-                "type": WSMessageType.REQUEST_START,
-                "data": {
-                    "request_id": request_id,
-                    "model": model,
-                    "endpoint": endpoint,
-                    "stream": True,
-                    "client_ip": client_ip,
-                    "timestamp": self._ts(),
-                },
-            },
-            endpoint_id=endpoint_id,
-            api_key_id=api_key_id,
-            api_key_name=api_key_name,
-        )
-
         try:
+            # Same lifecycle rule as route_request: the start event creates the
+            # registry entry and arms its heartbeat, so a cancellation while it
+            # is being fanned out has to reach the finally below.
+            await self._broadcast_routing_event(
+                {
+                    "type": WSMessageType.REQUEST_START,
+                    "data": {
+                        "request_id": request_id,
+                        "model": model,
+                        "endpoint": endpoint,
+                        "stream": True,
+                        "client_ip": client_ip,
+                        "timestamp": self._ts(),
+                    },
+                },
+                endpoint_id=endpoint_id,
+                api_key_id=api_key_id,
+                api_key_name=api_key_name,
+            )
+
             await self._ensure_session()
             if not self.session:
                 self._schedule_abandoned_request(
@@ -2696,7 +2705,7 @@ class OpenAIGateway:
                     request_id,
                     model,
                     endpoint_id,
-                    reason=f"{type(exc).__name__}: {exc}",
+                    reason=_abandon_reason(exc),
                     client_ip=client_ip,
                     api_key_id=api_key_id,
                     api_key_name=api_key_name,

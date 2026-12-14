@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 
-from app.config import settings
+from app.config import Settings, settings
 from app.redis_state.routing import (
     REQ_PREFIX,
     RoutingStore,
@@ -212,6 +212,7 @@ async def test_default_ttl_follows_the_heartbeat_window(fake_redis, monkeypatch)
     agree or an entry lives a different length than its freshness rule implies.
     """
     monkeypatch.setattr(settings, "active_request_heartbeat_s", 25.0)
+    monkeypatch.setattr(settings, "active_request_stale_after_s", 60.0)
     store = RoutingStore()
     await store.create_request(
         "req-1", model="m", endpoint="/v1", client_ip="", timestamp="ts"
@@ -219,12 +220,43 @@ async def test_default_ttl_follows_the_heartbeat_window(fake_redis, monkeypatch)
     assert (f"{REQ_PREFIX}req-1", 75) in fake_redis.expire_calls
 
     # A tiny heartbeat never yields a TTL so short that a slow beat drops a
-    # live request.
+    # live request; the stale window is narrowed with it so this pins the floor.
     monkeypatch.setattr(settings, "active_request_heartbeat_s", 1.0)
+    monkeypatch.setattr(settings, "active_request_stale_after_s", 2.0)
     await store.create_request(
         "req-2", model="m", endpoint="/v1", client_ip="", timestamp="ts"
     )
     assert (f"{REQ_PREFIX}req-2", 30) in fake_redis.expire_calls
+
+
+@pytest.mark.anyio
+async def test_default_ttl_never_expires_inside_the_advertised_stale_window(
+    fake_redis, monkeypatch
+):
+    """The snapshot advertises and filters on ``active_request_stale_after_s``,
+    and the liveness invariant accepts any stale window above two heartbeats --
+    so a TTL of only three heartbeats can be shorter than the window the live
+    view promises. A live entry that misses one beat would then have its key
+    expire while the snapshot would still call it fresh."""
+    configured = Settings(
+        active_request_heartbeat_s=20.0,
+        active_request_stale_after_s=90.0,
+        active_request_max_age_s=2100.0,
+    )
+    assert configured.liveness_invariant_error() is None
+    assert (
+        3 * configured.active_request_heartbeat_s
+        < configured.active_request_stale_after_s
+    )
+
+    monkeypatch.setattr(settings, "active_request_heartbeat_s", 20.0)
+    monkeypatch.setattr(settings, "active_request_stale_after_s", 90.0)
+    store = RoutingStore()
+    await store.create_request(
+        "req-1", model="m", endpoint="/v1", client_ip="", timestamp="ts"
+    )
+
+    assert (f"{REQ_PREFIX}req-1", 90) in fake_redis.expire_calls
 
 
 @pytest.mark.anyio

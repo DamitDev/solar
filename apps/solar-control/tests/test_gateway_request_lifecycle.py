@@ -219,11 +219,13 @@ async def test_management_traffic_leaves_the_identity_unset():
 
 def test_registry_ttl_has_three_beats_of_slack(monkeypatch):
     monkeypatch.setattr(settings, "active_request_heartbeat_s", 30.0)
+    monkeypatch.setattr(settings, "active_request_stale_after_s", 60.0)
     assert OpenAIGateway()._request_ttl_s() == 90
 
     # A tiny heartbeat never yields a TTL so short that a slow beat drops a
-    # live request.
+    # live request; the stale window is narrowed with it so this pins the floor.
     monkeypatch.setattr(settings, "active_request_heartbeat_s", 1.0)
+    monkeypatch.setattr(settings, "active_request_stale_after_s", 2.0)
     assert OpenAIGateway()._request_ttl_s() == 30
 
 
@@ -506,6 +508,107 @@ async def test_cancellation_before_placement_cleans_up_the_entry():
 
     schedule.assert_called_once()
     assert schedule.call_args.kwargs["reason"] == "Client disconnected"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("streaming", [False, True], ids=["route", "stream"])
+async def test_cancellation_during_the_start_broadcast_cleans_up_the_entry(streaming):
+    """The start broadcast itself creates the registry entry and arms its
+    heartbeat, so a cancel *inside* it is the earliest window where a phantom
+    can appear. The broadcast must sit inside the lifecycle ``try``: otherwise
+    no ``finally`` runs, the heartbeat keeps touching the entry and only the
+    35-minute ceiling reaps it.
+    """
+    gateway = OpenAIGateway()
+    created: list[str] = []
+    deleted: list[str] = []
+
+    async def create_request(request_id, **_kwargs):
+        created.append(request_id)
+
+    async def cancel_on_broadcast(event, _data):
+        # The registry entry and its heartbeat exist by now; the client goes
+        # away while the start event is still being fanned out.
+        if event == WSMessageType.REQUEST_START:
+            raise asyncio.CancelledError
+
+    async def read_entry(request_id):
+        return {"request_id": request_id, "timestamp": _start_payload()["timestamp"]}
+
+    async def delete_entry(request_id):
+        # Only the first delete of an id removes the key, like Redis DEL.
+        claimed = request_id not in deleted
+        deleted.append(request_id)
+        return 1 if claimed else 0
+
+    with (
+        patch(
+            "app.socketio_app.webui_handlers.broadcast_to_webui", cancel_on_broadcast
+        ),
+        patch(
+            "app.database.logs.gateway_logger.log_event", AsyncMock(return_value=None)
+        ),
+        patch("app.gateway.routing_store.create_request", create_request),
+        patch("app.gateway.routing_store.get_request", read_entry),
+        patch("app.gateway.routing_store.delete_request", delete_entry),
+        patch.object(OpenAIGateway, "_schedule_concurrency_emit", MagicMock()),
+        patch.object(OpenAIGateway, "_ensure_session", AsyncMock(return_value=None)),
+    ):
+        gateway.session = object()  # type: ignore[assignment]
+        with pytest.raises(asyncio.CancelledError):
+            if streaming:
+                stream = gateway.stream_request("qwen-7b", "/v1/chat/completions", {})
+                await stream.__anext__()
+            else:
+                await gateway.route_request("qwen-7b", "/v1/chat/completions", {})
+        # Let the spawned cleanup run while the store patches are still active.
+        for _ in range(20):
+            await asyncio.sleep(0)
+
+    assert created, "the start broadcast must have created the registry entry"
+    assert gateway._request_heartbeats == {}
+    # The scheduled cleanup claimed the entry and removed it: its delete is the
+    # first one for this request.
+    assert deleted and deleted[0] == created[0]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("streaming", [False, True], ids=["route", "stream"])
+async def test_cancellation_during_virtual_resolution_reports_a_client_disconnect(
+    streaming,
+):
+    """``_resolve_virtual`` runs before placement: a cancel there is the client
+    going away, exactly like one before or during placement, and /gateway must
+    not read `CancelledError: `."""
+    gateway = OpenAIGateway()
+    schedule = MagicMock()
+
+    async def _fake_broadcast(self, event, **_kwargs):
+        if event["type"] == WSMessageType.REQUEST_START:
+            task = asyncio.get_running_loop().create_task(asyncio.sleep(0))
+            self._request_heartbeats[event["data"]["request_id"]] = task
+
+    with (
+        patch.object(OpenAIGateway, "_broadcast_routing_event", _fake_broadcast),
+        patch.object(OpenAIGateway, "_ensure_session", AsyncMock(return_value=None)),
+        patch.object(
+            OpenAIGateway,
+            "_resolve_virtual",
+            AsyncMock(side_effect=asyncio.CancelledError),
+        ),
+        patch.object(OpenAIGateway, "_schedule_abandoned_request", schedule),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        gateway.session = object()  # type: ignore[assignment]
+        if streaming:
+            stream = gateway.stream_request("qwen-7b", "/v1/chat/completions", {})
+            await stream.__anext__()
+        else:
+            await gateway.route_request("qwen-7b", "/v1/chat/completions", {})
+
+    reasons = [call.kwargs["reason"] for call in schedule.call_args_list]
+    assert reasons
+    assert set(reasons) == {"Client disconnected"}
 
 
 @pytest.mark.anyio

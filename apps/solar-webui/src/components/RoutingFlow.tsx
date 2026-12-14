@@ -25,7 +25,15 @@ import { InstanceStateData, RequestState } from '@/hooks/eventStream/useEventStr
 import { cn } from '@/lib/utils';
 import { RequestTicker } from './routing/RequestTicker';
 import { SummaryBar } from './routing/SummaryBar';
-import { FlowGraph, ModelNodeData, aliasOfRequest, buildFlowGraph, traceRequest, traceThrough } from './routing/graph';
+import {
+  BuildGraphOptions,
+  FlowGraph,
+  ModelNodeData,
+  aliasOfRequest,
+  buildFlowGraph,
+  traceRequest,
+  traceThrough,
+} from './routing/graph';
 import { Bounds, LayoutResult, atLeast, boundsOf, layoutGraph } from './routing/layout';
 import { RoutingEdgeData, toFlowEdges } from './routing/flowEdges';
 import { EndpointNode, GatewayNode, HostNode, ModelNode, OverflowNode } from './routing/nodes';
@@ -279,8 +287,13 @@ function RoutingFlowCanvas() {
   // mid-stream and force a relayout; it waits for a free slot.
   const shownHostsRef = useRef<Map<string, string[]>>(new Map());
 
+  // The traced request's id, when the trace came from the ticker. The graph
+  // needs it to draw that request's host even if the cap hid it; keying the
+  // memo on the id (not on the trace object) keeps the rebuild finite.
+  const tracedRequestId = trace?.from === 'request' ? trace.origin : null;
+
   const graph = useMemo(() => {
-    const next = buildFlowGraph({
+    const options: BuildGraphOptions = {
       hosts,
       endpoints,
       getInstanceState: getState,
@@ -292,8 +305,21 @@ function RoutingFlowCanvas() {
       expandAll: searching,
       showAllHosts,
       previousHosts: shownHostsRef.current,
+    };
+    const built = buildFlowGraph(options);
+    // The fan-out cap may have rolled the traced request's host into the
+    // overflow node, which would silently cut the trace at the model. Its alias
+    // is resolved exactly as the trace resolves it, and the host is forced into
+    // the graph so the last hop exists. Keyed on the request id, not on the
+    // `trace` object: the trace effect below rebuilds that object every time
+    // the graph moves, and a dependency on it would rebuild forever.
+    const traced = tracedRequestId ? requests.get(tracedRequestId) : undefined;
+    const tracedAlias = traced ? aliasOfRequest(built, traced) : null;
+    if (!traced?.host_id || !tracedAlias) return built;
+    return buildFlowGraph({
+      ...options,
+      forceHosts: new Map([[tracedAlias, [traced.host_id]]]),
     });
-    return next;
   }, [
     hosts,
     endpoints,
@@ -305,6 +331,8 @@ function RoutingFlowCanvas() {
     expanded,
     searching,
     showAllHosts,
+    tracedRequestId,
+    requests,
   ]);
 
   // Recorded after commit, never during render: a render React throws away must
