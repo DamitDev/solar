@@ -7,8 +7,8 @@ name = "data-repository"
 version = "0.0.0.dev0"
 description = "API for managing model and dataset registry metadata"
 dependencies = [
-    "fastapi==0.165.1",
-    "uvicorn[standard]==0.55.0",
+    "fastapi==0.167.0",
+    "uvicorn[standard]==0.56.0",
     "pydantic==2.14.4",
     "pydantic-settings==2.16.4",
     "asyncpg==0.32.0",
@@ -21,7 +21,7 @@ dependencies = [
 
 [dependency-groups]
 dev = [
-    "black>=26.10.1",
+    "black>=26.12.0",
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",
     "ruff==0.16.10",
