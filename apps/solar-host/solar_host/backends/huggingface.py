@@ -18,7 +18,8 @@ _RE_READY = re.compile(r"Uvicorn running on https?://", re.IGNORECASE)
 class HuggingFaceRunner(BackendRunner):
     """Backend runner for HuggingFace model instances.
 
-    Supports AutoModelForCausalLM, AutoModelForSequenceClassification, and AutoModel (embeddings).
+    Supports AutoModelForCausalLM, AutoModelForSequenceClassification, AutoModel (embeddings),
+    Transformer vision/audio/decision pipelines.
     Spawns the hf_server.py process which provides OpenAI-compatible endpoints.
     """
 
@@ -83,6 +84,11 @@ class HuggingFaceRunner(BackendRunner):
             or backend_type == "huggingface_audio"
         ):
             model_type = "audio"
+        elif (
+            backend_type == BackendType.HUGGINGFACE_DECISION
+            or backend_type == "huggingface_decision"
+        ):
+            model_type = "decision"
         else:
             raise RuntimeError(f"Unknown HuggingFace backend_type: {backend_type!r}")
 
@@ -118,13 +124,21 @@ class HuggingFaceRunner(BackendRunner):
             )
             if config.language:
                 cmd.extend(["--language", config.language])
+        elif model_type == "decision":
+            # Decision configs have no max_length either; the model's
+            # decision.json carries the pipeline's own limits.
+            decision_config = getattr(config, "decision_config", None)
+            if decision_config and decision_config.strip():
+                cmd.extend(["--decision-config", decision_config.strip()])
         else:
             cmd.extend(["--max-length", str(getattr(config, "max_length", 4096))])
 
         if getattr(config, "trust_remote_code", False):
             cmd.append("--trust-remote-code")
 
-        if model_type != "audio" and getattr(config, "use_flash_attention", True):
+        if model_type not in ("audio", "decision") and getattr(
+            config, "use_flash_attention", True
+        ):
             cmd.append("--use-flash-attention")
 
         # For classification models, pass labels if specified
@@ -214,6 +228,15 @@ class HuggingFaceRunner(BackendRunner):
         ):
             return [
                 "/v1/audio/transcriptions",
+                "/v1/models",
+                "/health",
+            ]
+        elif (
+            backend_type == BackendType.HUGGINGFACE_DECISION
+            or backend_type == "huggingface_decision"
+        ):
+            return [
+                "/v1/systemone",
                 "/v1/models",
                 "/health",
             ]
