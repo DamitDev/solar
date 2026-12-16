@@ -20,6 +20,12 @@ VISION_CAPABILITIES: list[str] = ["completion", "multimodal"]
 # The GGML speech runtimes and the HuggingFace audio mode serve transcription.
 AUDIO_CAPABILITIES: list[str] = ["transcription"]
 
+# Decision models answer typed questions behind /v1/systemone. llama.cpp adds
+# "multimodal" when a projector is configured; the HF fallback advertises the
+# decision capability alone because image support is only known once
+# hf_server has loaded the model's processor.
+DECISION_CAPABILITIES: list[str] = ["decision"]
+
 # HF ``model_type`` values known to be multimodal, checked when the
 # checkpoint's config.json has no ``vision_config`` key (that key is the
 # primary marker; this is the fallback for checkpoints that omit it).
@@ -72,19 +78,29 @@ def _load_model_config(model_dir: Path) -> dict[str, Any] | None:
 def capabilities_for_config(config: Any) -> list[str] | None:
     """Return the capabilities list for an instance config, or ``None``.
 
-    Only positive vision detection produces a value: multimodal chat models
-    advertise ``["completion", "multimodal"]``; everything else stays
-    ``None`` so upstream advertisements keep their authority.
+    Positive detection produces a value: multimodal chat models advertise
+    ``["completion", "multimodal"]``, decision models ``["decision"]`` (plus
+    ``"multimodal"`` when llama.cpp has a projector), and the audio backends
+    ``["transcription"]``. Everything else stays ``None`` so upstream
+    advertisements keep their authority.
     """
     backend_type = getattr(config, "backend_type", "llamacpp")
 
     if backend_type in ("whispercpp", "nemospeech", "huggingface_audio"):
         return list(AUDIO_CAPABILITIES)
 
+    if backend_type == "huggingface_decision":
+        return list(DECISION_CAPABILITIES)
+
     if backend_type == "huggingface_vision":
         return list(VISION_CAPABILITIES)
 
     if backend_type == "llamacpp":
+        if getattr(config, "model_type", "llm") == "decision":
+            capabilities = list(DECISION_CAPABILITIES)
+            if getattr(config, "mmproj", None):
+                capabilities.append("multimodal")
+            return capabilities
         if getattr(config, "mmproj", None):
             return list(VISION_CAPABILITIES)
         return None

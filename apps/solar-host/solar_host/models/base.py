@@ -20,6 +20,7 @@ class BackendType(str, Enum):
     WHISPERCPP = "whispercpp"
     NEMOSPEECH = "nemospeech"
     HUGGINGFACE_AUDIO = "huggingface_audio"
+    HUGGINGFACE_DECISION = "huggingface_decision"
 
 
 class InstanceStatus(str, Enum):

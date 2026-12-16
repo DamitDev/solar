@@ -296,8 +296,12 @@ class LlamaCppConfig(BaseModel):
         default=None,
         description="Override tensor string (passed as -ot flag to llama-server)",
     )
-    model_type: Literal["llm", "embedding", "reranker"] | None = Field(
-        default="llm", description="Model type: llm (default), embedding, or reranker"
+    model_type: Literal["llm", "embedding", "reranker", "decision"] | None = Field(
+        default="llm",
+        description=(
+            "Model type: llm (default), embedding, reranker, or decision "
+            "(detected by llama-server from the GGUF metadata; no launch flag)"
+        ),
     )
     pooling: Literal["none", "mean", "cls", "last", "rank"] | None = Field(
         default=None,

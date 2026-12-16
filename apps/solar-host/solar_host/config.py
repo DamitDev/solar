@@ -16,6 +16,7 @@ from solar_host.models.huggingface import (
     HuggingFaceAudioConfig,
     HuggingFaceCausalConfig,
     HuggingFaceClassificationConfig,
+    HuggingFaceDecisionConfig,
     HuggingFaceEmbeddingConfig,
     HuggingFaceVisionConfig,
 )
@@ -393,6 +394,8 @@ def parse_instance_config(config_data: dict[str, Any], strict: bool = True) -> A
         return HuggingFaceVisionConfig(**config_data)
     elif backend_type == "huggingface_audio":
         return HuggingFaceAudioConfig(**config_data)
+    elif backend_type == "huggingface_decision":
+        return HuggingFaceDecisionConfig(**config_data)
     elif backend_type == "sglang":
         return SglangConfig(**config_data)
     elif backend_type == "vllm":
