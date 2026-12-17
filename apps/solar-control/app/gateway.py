@@ -882,6 +882,7 @@ class OpenAIGateway:
         *,
         stream: bool = False,
         virtual: bool = False,
+        endpoint: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
         """Translate the request's ``model`` to the name the backend serves.
 
@@ -900,11 +901,16 @@ class OpenAIGateway:
         name, the rewrite targets the alias instead: it is the only name that
         ever existed on the host side.
 
-        Backends that do serve the alias (llama.cpp, HuggingFace) get the body
-        untouched, including a partial name the client used — rewriting that
-        would change long-standing behaviour for them. vLLM also serves the
-        alias, but its lookup is exact-match: a partial (prefix-resolved) name
-        is unanswerable there, a pre-existing gap for direct requests.
+        Backends that do serve the alias (llama.cpp, HuggingFace) keep the
+        ``model`` field as the client sent it — rewriting it would change
+        long-standing behaviour for them. vLLM also serves the alias, but its
+        lookup is exact-match: a partial (prefix-resolved) name is unanswerable
+        there, a pre-existing gap for direct requests.
+
+        When *endpoint* is ``/v1/systemone`` on a llama.cpp instance, the System
+        One ``assets`` map is translated to llama.cpp's media data URLs and the
+        reference placeholders are rewritten; HuggingFace targets and all other
+        endpoints keep the original assets form untouched.
 
         With *stream* the caller is the streaming relay, which can read the
         terminal ``usage`` block only when the upstream is asked to include
@@ -927,6 +933,13 @@ class OpenAIGateway:
                 body = {**data, "model": instance.model_alias}
 
         injected = False
+        if (
+            endpoint == "/v1/systemone"
+            and instance.backend_type == "llamacpp"
+            and isinstance(body, dict)
+            and isinstance(body.get("assets"), dict)
+        ):
+            body = OpenAIGateway._systemone_body_for_llamacpp(body)
         if stream:
             existing = body.get("stream_options") if isinstance(body, dict) else None
             if not isinstance(existing, dict) or not existing.get("include_usage"):
@@ -940,6 +953,128 @@ class OpenAIGateway:
                 injected = True
 
         return body, injected
+
+    @staticmethod
+    def _systemone_body_for_llamacpp(data: dict[str, Any]) -> dict[str, Any]:
+        """Translate System One ``assets`` into llama.cpp's media extension.
+
+        llama.cpp accepts media as data URLs in ``files``/``images``/``audio``
+        and places them before the state without supporting asset-reference
+        placeholders. Build the data URLs in request order and replace each
+        reference inside the supported string fields with a positional
+        ``[image N]`` marker. Existing llama.cpp-native media fields are never
+        modified; if all three aliases are already occupied the request is
+        left for llama.cpp to validate.
+        """
+        assets = data.get("assets")
+        if not isinstance(assets, dict):
+            return data
+        images: list[str] = []
+        markers: dict[str, str] = {}
+        for ref, asset in assets.items():
+            if not isinstance(ref, str) or not ref or not isinstance(asset, dict):
+                return data
+            asset_type = asset.get("type", "image")
+            if asset_type not in (None, "", "image"):
+                return data
+            fmt = asset.get("format")
+            data_base64 = asset.get("data_base64")
+            if not isinstance(fmt, str) or not fmt:
+                return data
+            if not isinstance(data_base64, str) or not data_base64:
+                return data
+            markers[ref] = f"[image {len(images) + 1}]"
+            images.append(f"data:image/{fmt};base64,{data_base64}")
+
+        updated = {key: value for key, value in data.items() if key != "assets"}
+        if images:
+            target_key = next(
+                (key for key in ("images", "files", "audio") if key not in updated),
+                None,
+            )
+            if target_key is None:
+                return data
+            updated[target_key] = images
+
+        if markers:
+            ordered_refs = sorted(markers, key=len, reverse=True)
+            pattern = re.compile("|".join(re.escape(ref) for ref in ordered_refs))
+            if "state" in updated:
+                updated["state"] = OpenAIGateway._replace_systemone_refs(
+                    updated["state"], pattern, markers
+                )
+            questions = updated.get("questions")
+            if isinstance(questions, dict):
+                rewritten: dict[Any, Any] = {}
+                for question_id, question in questions.items():
+                    if not isinstance(question, dict):
+                        rewritten[question_id] = question
+                        continue
+                    updated_question = dict(question)
+                    if "instructions" in updated_question:
+                        updated_question["instructions"] = (
+                            OpenAIGateway._replace_systemone_refs(
+                                updated_question["instructions"], pattern, markers
+                            )
+                        )
+                    if "criteria" in updated_question:
+                        updated_question["criteria"] = (
+                            OpenAIGateway._replace_systemone_refs(
+                                updated_question["criteria"], pattern, markers
+                            )
+                        )
+                    rewritten[question_id] = updated_question
+                updated["questions"] = rewritten
+        return updated
+
+    @staticmethod
+    def _replace_systemone_refs(
+        value: Any,
+        pattern: re.Pattern[str],
+        markers: dict[str, str],
+    ) -> Any:
+        """Replace asset references in string values, never in object keys."""
+
+        def replace_text(text: str) -> str:
+            return pattern.sub(lambda match: markers[match.group(0)], text)
+
+        if isinstance(value, str):
+            return replace_text(value)
+        if not isinstance(value, (dict, list)):
+            return value
+        root: Any = {} if isinstance(value, dict) else []
+        stack: list[tuple[Any, Any]] = [(value, root)]
+        while stack:
+            source, target = stack.pop()
+            if isinstance(source, dict):
+                for key, item in source.items():
+                    if isinstance(item, str):
+                        target[key] = replace_text(item)
+                    elif isinstance(item, list):
+                        child_list: list[Any] = []
+                        target[key] = child_list
+                        stack.append((item, child_list))
+                    elif isinstance(item, dict):
+                        child_dict: dict[Any, Any] = {}
+                        target[key] = child_dict
+                        stack.append((item, child_dict))
+                    else:
+                        target[key] = item
+            else:
+                for item in source:
+                    if isinstance(item, str):
+                        target.append(replace_text(item))
+                    elif isinstance(item, list):
+                        child_list = []
+                        target.append(child_list)
+                        stack.append((item, child_list))
+                    elif isinstance(item, dict):
+                        child_dict = {}
+                        target.append(child_dict)
+                        stack.append((item, child_dict))
+                    else:
+                        target.append(item)
+        return root
 
     @staticmethod
     def _upstream_fields(
@@ -2468,6 +2603,7 @@ class OpenAIGateway:
                                         instance,
                                         data,
                                         virtual=virtual_target is not None,
+                                        endpoint=endpoint,
                                     )[0]
                                 }
 
@@ -2873,6 +3009,7 @@ class OpenAIGateway:
                             data,
                             stream=(endpoint in _STREAM_USAGE_ENDPOINTS),
                             virtual=virtual_target is not None,
+                            endpoint=endpoint,
                         )
 
                         async with self.session.post(

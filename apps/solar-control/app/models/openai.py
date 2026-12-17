@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -144,6 +144,16 @@ class ClassifyResponse(BaseModel):
     usage: dict[str, int]
 
 
+class SystemOneAsset(BaseModel):
+    """One image asset in the shared System One ``assets`` map."""
+
+    model_config = ConfigDict(extra="allow")
+
+    type: Literal["image"] | None = None
+    format: str = Field(..., min_length=1)
+    data_base64: str = Field(..., min_length=1)
+
+
 class SystemOneRequest(BaseModel):
     """System One decision request (TypeSafe's /v1/systemone contract)."""
 
@@ -152,7 +162,7 @@ class SystemOneRequest(BaseModel):
     model: str
     state: str | dict[str, Any] | list[Any]
     questions: dict[str, dict[str, Any]] = Field(..., min_length=1, max_length=64)
-    assets: dict[str, dict[str, Any]] | None = None
+    assets: dict[str, SystemOneAsset] | None = None
 
 
 class SystemOneUsage(BaseModel):

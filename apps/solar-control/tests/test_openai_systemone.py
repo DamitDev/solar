@@ -468,6 +468,51 @@ def test_route_validation_is_a_422_with_body_prefixed_loc():
     assert route.await_count == 0
 
 
+@pytest.mark.parametrize(
+    "asset",
+    [
+        {"type": "image", "format": "png"},
+        {"type": "image", "format": "", "data_base64": "AQ=="},
+        {"type": "image", "format": "png", "data_base64": ""},
+        {"type": "audio", "format": "wav", "data_base64": "AQ=="},
+    ],
+)
+def test_malformed_system_one_assets_are_rejected_with_422(asset):
+    route = AsyncMock(return_value=SUCCESS)
+    with (
+        patch.object(openai_routes.gateway, "route_request", route),
+        TestClient(_app()) as client,
+    ):
+        response = client.post(
+            "/v1/systemone",
+            json=_payload(assets={"img-1": asset}),
+        )
+    assert response.status_code == 422
+    detail = response.json()["detail"]
+    assert any(error["loc"][:2] == ["body", "assets"] for error in detail)
+    assert route.await_count == 0
+
+
+def test_mixed_valid_and_malformed_assets_are_rejected_with_422():
+    route = AsyncMock(return_value=SUCCESS)
+    assets = {
+        "good": {"type": "image", "format": "png", "data_base64": "AQ=="},
+        "bad": {"type": "image", "format": "png"},
+    }
+    with (
+        patch.object(openai_routes.gateway, "route_request", route),
+        TestClient(_app()) as client,
+    ):
+        response = client.post(
+            "/v1/systemone",
+            json=_payload(assets=assets),
+        )
+    assert response.status_code == 422
+    detail = response.json()["detail"]
+    assert any(error["loc"][:2] == ["body", "assets"] for error in detail)
+    assert route.await_count == 0
+
+
 def test_multipart_invalid_request_json_is_a_400():
     route = AsyncMock(return_value=SUCCESS)
     with (

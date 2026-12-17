@@ -122,6 +122,9 @@ from .openai import (
     StreamOptions as StreamOptions,
 )
 from .openai import (
+    SystemOneAsset as SystemOneAsset,
+)
+from .openai import (
     SystemOneRequest as SystemOneRequest,
 )
 from .openai import (
