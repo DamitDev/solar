@@ -316,7 +316,7 @@ export function InstanceCard({
 
   return (
     <>
-      <div className="bg-nord-2 rounded-lg shadow-lg p-4 hover:shadow-xl transition-shadow border border-nord-3">
+      <div className="h-full flex flex-col bg-nord-2 rounded-lg shadow-lg p-4 hover:shadow-xl transition-shadow border border-nord-3">
         {/* Header */}
         <div className="flex items-start justify-between gap-2 mb-3">
           <div className="flex items-start gap-2 flex-1 min-w-0">
@@ -462,8 +462,8 @@ export function InstanceCard({
           </div>
         )}
 
-        {/* Actions */}
-        <div className="flex gap-2">
+        {/* Actions — pinned to the bottom so cards in a grid row align */}
+        <div className="flex gap-2 mt-auto">
           {pendingAction === 'start' || pendingAction === 'restart' ? (
             <button
               disabled

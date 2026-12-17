@@ -140,7 +140,7 @@ function SortableInstanceCard({
   };
 
   return (
-    <div ref={setNodeRef} style={style} {...attributes}>
+    <div ref={setNodeRef} style={style} {...attributes} className="h-full">
       <InstanceCard
         instance={instance}
         hostId={hostId}
