@@ -605,6 +605,7 @@ export function GatewayDashboard() {
               <option value="embedding">Embedding</option>
               <option value="classification">Classification</option>
               <option value="transcription">Transcription</option>
+              <option value="decision">Decision</option>
               <option value="rerank">Rerank</option>
             </select>
             <select

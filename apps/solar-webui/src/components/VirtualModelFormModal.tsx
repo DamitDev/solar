@@ -11,7 +11,7 @@ import { ArrowDown, ArrowUp, Plus, X } from 'lucide-react';
 import solarClient from '@/api/client';
 import { VirtualModel, VirtualModelContract } from '@/api/types';
 
-const KNOWN_CAPABILITIES = ['completion', 'multimodal', 'embedding', 'classification'];
+const KNOWN_CAPABILITIES = ['completion', 'multimodal', 'embedding', 'classification', 'decision'];
 
 interface VirtualModelFormModalProps {
   /** null = create mode. */

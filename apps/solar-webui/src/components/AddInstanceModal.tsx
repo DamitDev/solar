@@ -6,6 +6,7 @@ import {
   HuggingFaceCausalConfig,
   HuggingFaceClassificationConfig,
   HuggingFaceAudioConfig,
+  HuggingFaceDecisionConfig,
   WhisperCppConfig,
   NemoSpeechConfig,
   SglangConfig,
@@ -59,7 +60,9 @@ export function AddInstanceModal({
           ? 'embedding'
           : formData.backend_type === 'huggingface_audio'
             ? 'audio'
-            : ((formData as Partial<LlamaCppConfig>).model_type ?? 'llm'),
+            : formData.backend_type === 'huggingface_decision'
+              ? 'decision'
+              : ((formData as Partial<LlamaCppConfig>).model_type ?? 'llm'),
   );
 
   // SGLang and vLLM run on CUDA only, and each is a separate install the
@@ -136,7 +139,7 @@ export function AddInstanceModal({
       }
     } else {
       const config = formData as Partial<
-        HuggingFaceCausalConfig | HuggingFaceClassificationConfig | HuggingFaceAudioConfig
+        HuggingFaceCausalConfig | HuggingFaceClassificationConfig | HuggingFaceAudioConfig | HuggingFaceDecisionConfig
       >;
       if (!config.model_id || !config.alias) {
         alert('Model ID and Alias are required');
