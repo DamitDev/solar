@@ -75,6 +75,18 @@ def test_the_decision_mode_strips_decision_config_path():
     assert cmd[cmd.index("--decision-config") + 1] == "/models/decision/decision.json"
 
 
+def test_the_decision_mode_resolves_a_relative_decision_config(tmp_path):
+    (tmp_path / "decision.json").write_text("{}", encoding="utf-8")
+
+    cmd = HuggingFaceRunner().build_command(
+        _hf_instance(model_id=str(tmp_path), decision_config="decision.json")
+    )
+
+    assert cmd[cmd.index("--decision-config") + 1] == str(
+        (tmp_path / "decision.json").resolve()
+    )
+
+
 @pytest.mark.parametrize("blank", ["", "   "])
 def test_the_decision_mode_omits_blank_decision_config(blank):
     cmd = HuggingFaceRunner().build_command(_hf_instance(decision_config=blank))

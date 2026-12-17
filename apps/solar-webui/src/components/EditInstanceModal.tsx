@@ -208,9 +208,17 @@ export function EditInstanceModal({ instance, hostId, onClose, onUpdate }: EditI
           type === 'number' ? (value === '' ? undefined : parseFloat(value)) : type === 'checkbox' ? checked : value,
       };
       // Switching a llama.cpp instance away from LLM drops generation-only
-      // flags so stale values cannot be saved on the new model type.
-      if (name === 'model_type' && value !== 'llm' && isLlamaCppConfig(prev)) {
-        for (const field of LLAMA_LLM_ONLY_FIELDS) delete next[field];
+      // flags so stale values cannot be saved on the new model type. Fields
+      // hidden for the newly selected mode must be cleared as well.
+      if (name === 'model_type' && isLlamaCppConfig(prev)) {
+        if (value !== 'llm') {
+          for (const field of LLAMA_LLM_ONLY_FIELDS) delete next[field];
+        }
+        if (value !== 'embedding') delete next.pooling;
+        if (value !== 'llm' && value !== 'decision') {
+          delete next.mmproj;
+          delete next.mmproj_offload;
+        }
       }
       return next as InstanceConfig;
     });

@@ -19,8 +19,34 @@ from app.gateway import (
 from app.models import SystemOneRequest, SystemOneResponse, SystemOneUsage
 from app.routes import openai as openai_routes
 
-PNG = b"\x89PNG\r\n\x1a\nfake-image-bytes"
-JPEG = b"\xff\xd8\xff\xe0fake-jpeg-bytes"
+
+def _png_bytes(width=512, height=512):
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + b"\x00\x00\x00\rIHDR"
+        + width.to_bytes(4, "big")
+        + height.to_bytes(4, "big")
+        + b"\x08\x06\x00\x00\x00"
+        + b"\x00\x00\x00\x00"
+    )
+
+
+def _jpeg_bytes(width=512, height=512):
+    app0 = b"\xff\xe0" + (16).to_bytes(2, "big") + b"JFIF\x00" + b"\x00" * 9
+    sof = (
+        b"\xff\xc0"
+        + (17).to_bytes(2, "big")
+        + b"\x08"
+        + height.to_bytes(2, "big")
+        + width.to_bytes(2, "big")
+        + b"\x03"
+        + b"\x01\x11\x00\x02\x11\x00\x03\x11\x00"
+    )
+    return b"\xff\xd8" + app0 + sof + b"\xff\xd9"
+
+
+PNG = _png_bytes()
+JPEG = _jpeg_bytes()
 
 ANSWER = {
     "tone": {
@@ -268,7 +294,7 @@ def test_multipart_request_folds_image_parts_into_assets():
         },
         custom_extension={"kept": True},
     )
-    second_image = b"\x89PNG\r\n\x1a\nsecond-image"
+    second_image = _png_bytes(300, 300)
     route = AsyncMock(return_value=SUCCESS)
     with (
         patch.object(openai_routes.gateway, "route_request", route),
@@ -496,7 +522,11 @@ def test_malformed_system_one_assets_are_rejected_with_422(asset):
 def test_mixed_valid_and_malformed_assets_are_rejected_with_422():
     route = AsyncMock(return_value=SUCCESS)
     assets = {
-        "good": {"type": "image", "format": "png", "data_base64": "AQ=="},
+        "good": {
+            "type": "image",
+            "format": "png",
+            "data_base64": base64.b64encode(PNG).decode(),
+        },
         "bad": {"type": "image", "format": "png"},
     }
     with (
@@ -511,6 +541,198 @@ def test_mixed_valid_and_malformed_assets_are_rejected_with_422():
     detail = response.json()["detail"]
     assert any(error["loc"][:2] == ["body", "assets"] for error in detail)
     assert route.await_count == 0
+
+
+@pytest.mark.parametrize(
+    "data_base64",
+    [
+        "http://169.254.169.254/latest/meta-data",
+        "/etc/passwd",
+        "file:///etc/passwd",
+        "data:image/png;base64," + base64.b64encode(PNG).decode(),
+        "not base64!",
+    ],
+)
+def test_asset_payloads_cannot_be_urls_paths_or_data_urls(data_base64):
+    route = AsyncMock(return_value=SUCCESS)
+    payload = _payload(
+        assets={
+            "img-1": {
+                "type": "image",
+                "format": "png",
+                "data_base64": data_base64,
+            }
+        }
+    )
+    with (
+        patch.object(openai_routes.gateway, "route_request", route),
+        TestClient(_app()) as client,
+    ):
+        response = client.post("/v1/systemone", json=payload)
+
+    assert response.status_code == 422
+    assert route.await_count == 0
+
+
+@pytest.mark.parametrize(
+    "asset",
+    [
+        {
+            "type": "image",
+            "format": "svg",
+            "data_base64": base64.b64encode(PNG).decode(),
+        },
+        {
+            "type": "image",
+            "format": "wav",
+            "data_base64": base64.b64encode(PNG).decode(),
+        },
+        {
+            "type": "image",
+            "format": "png",
+            "data_base64": base64.b64encode(JPEG).decode(),
+        },
+        {
+            "type": "image",
+            "format": "jpeg",
+            "data_base64": base64.b64encode(PNG).decode(),
+        },
+        {
+            "type": "image",
+            "format": "png",
+            "data_base64": base64.b64encode(_png_bytes(279, 512)).decode(),
+        },
+        {
+            "type": "image",
+            "format": "png",
+            "data_base64": base64.b64encode(_png_bytes(512, 1569)).decode(),
+        },
+    ],
+)
+def test_asset_format_magic_and_dimensions_are_validated(asset):
+    route = AsyncMock(return_value=SUCCESS)
+    with (
+        patch.object(openai_routes.gateway, "route_request", route),
+        TestClient(_app()) as client,
+    ):
+        response = client.post("/v1/systemone", json=_payload(assets={"img-1": asset}))
+
+    assert response.status_code == 422
+    detail = response.json()["detail"]
+    assert any(error["loc"][:2] == ["body", "assets"] for error in detail)
+    assert route.await_count == 0
+
+
+def test_asset_images_over_16_mib_are_rejected(monkeypatch):
+    from app.models import systemone_assets
+
+    monkeypatch.setattr(systemone_assets, "MAX_IMAGE_BYTES", 8)
+    route = AsyncMock(return_value=SUCCESS)
+    payload = _payload(
+        assets={
+            "img-1": {
+                "type": "image",
+                "format": "png",
+                "data_base64": base64.b64encode(PNG).decode(),
+            }
+        }
+    )
+    with (
+        patch.object(openai_routes.gateway, "route_request", route),
+        TestClient(_app()) as client,
+    ):
+        response = client.post("/v1/systemone", json=payload)
+
+    assert response.status_code == 422
+    assert route.await_count == 0
+
+
+def test_asset_count_is_bounded_and_reference_keys_must_be_non_empty():
+    route = AsyncMock(return_value=SUCCESS)
+    valid = {
+        "type": "image",
+        "format": "png",
+        "data_base64": base64.b64encode(PNG).decode(),
+    }
+    too_many = {f"img-{i}": valid for i in range(5)}
+    with (
+        patch.object(openai_routes.gateway, "route_request", route),
+        TestClient(_app()) as client,
+    ):
+        response = client.post("/v1/systemone", json=_payload(assets=too_many))
+        empty_key = client.post("/v1/systemone", json=_payload(assets={"": valid}))
+
+    assert response.status_code == 422
+    assert empty_key.status_code == 422
+    assert route.await_count == 0
+
+
+def test_native_media_fields_conflicting_with_assets_are_rejected():
+    route = AsyncMock(return_value=SUCCESS)
+    payload = _payload(
+        assets={
+            "img-1": {
+                "type": "image",
+                "format": "png",
+                "data_base64": base64.b64encode(PNG).decode(),
+            }
+        },
+        files=["data:image/png;base64,AA=="],
+        images=["data:image/png;base64,AA=="],
+        audio=["data:audio/wav;base64,AA=="],
+    )
+    with (
+        patch.object(openai_routes.gateway, "route_request", route),
+        TestClient(_app()) as client,
+    ):
+        response = client.post("/v1/systemone", json=payload)
+
+    assert response.status_code == 422
+    assert route.await_count == 0
+
+
+def test_validation_errors_do_not_echo_asset_payloads():
+    route = AsyncMock(return_value=SUCCESS)
+    secret_payload = "SECRET-BASE64-PAYLOAD" + "A" * 500
+    payload = _payload(
+        assets={
+            "img-1": {
+                "type": "image",
+                "format": "png",
+                "data_base64": secret_payload,
+            }
+        }
+    )
+    with (
+        patch.object(openai_routes.gateway, "route_request", route),
+        TestClient(_app()) as client,
+    ):
+        response = client.post("/v1/systemone", json=payload)
+
+    assert response.status_code == 422
+    assert "SECRET-BASE64-PAYLOAD" not in response.text
+    assert route.await_count == 0
+
+
+def test_multipart_format_prefers_magic_bytes_over_a_mismatched_content_type():
+    payload = _payload(
+        assets={"img-1": {"type": "image", "part": "asset-0"}},
+    )
+    route = AsyncMock(return_value=SUCCESS)
+    with (
+        patch.object(openai_routes.gateway, "route_request", route),
+        TestClient(_app()) as client,
+    ):
+        response = client.post(
+            "/v1/systemone",
+            data={"request": json.dumps(payload)},
+            files={"asset-0": ("asset-0", PNG, "image/jpeg")},
+        )
+
+    assert response.status_code == 200
+    assert route.await_args is not None
+    forwarded = route.await_args.args[2]
+    assert forwarded["assets"]["img-1"]["format"] == "png"
 
 
 def test_multipart_invalid_request_json_is_a_400():

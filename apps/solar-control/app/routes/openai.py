@@ -26,6 +26,7 @@ from starlette.formparsers import MultiPartException
 from app.config import settings
 from app.gateway import (
     MultipartUpload,
+    SystemOneAssetConflictError,
     UpstreamResponse,
     UpstreamServiceError,
     VirtualModelUnavailableError,
@@ -439,20 +440,18 @@ def _limit_systemone_body(request: Request) -> Request:
 
 
 def _multipart_asset_format(upload: UploadFile, data: bytes) -> str | None:
-    """Derive an asset format from the part's content type or leading bytes."""
-    content_type = (upload.content_type or "").split(";", 1)[0].strip().lower()
-    known = {
-        "image/png": "png",
-        "image/jpeg": "jpeg",
-        "image/jpg": "jpg",
-    }
-    if content_type in known:
-        return known[content_type]
+    """Derive an asset format from leading bytes, falling back to content type."""
     if data.startswith(b"\x89PNG\r\n\x1a\n"):
         return "png"
     if data.startswith(b"\xff\xd8\xff"):
         return "jpeg"
-    return None
+    content_type = (upload.content_type or "").split(";", 1)[0].strip().lower()
+    known = {
+        "image/png": "png",
+        "image/jpeg": "jpeg",
+        "image/jpg": "jpeg",
+    }
+    return known.get(content_type)
 
 
 async def _parse_systemone_request(request: Request) -> SystemOneRequest:
@@ -549,7 +548,13 @@ async def _parse_systemone_request(request: Request) -> SystemOneRequest:
     except ValidationError as exc:
         detail = []
         for error in exc.errors():
-            item = dict(error)
+            # Never echo the submitted input (which may be a multi-megabyte
+            # base64 image) in a validation response.
+            item = {
+                key: value
+                for key, value in error.items()
+                if key not in ("input", "url")
+            }
             loc = item.get("loc")
             item["loc"] = ["body", *loc] if isinstance(loc, (list, tuple)) else ["body"]
             detail.append(item)
@@ -592,6 +597,8 @@ async def systemone(request: Request):
             status_code=exc.status_code,
             media_type=exc.content_type,
         )
+    except SystemOneAssetConflictError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except ValueError:
         _raise_model_not_found(payload.model)
     except Exception as exc:  # noqa: BLE001

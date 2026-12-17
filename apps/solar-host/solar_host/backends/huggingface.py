@@ -2,6 +2,7 @@
 
 import re
 import sys
+from pathlib import Path
 from typing import Any
 
 from solar_host.backends.base import BackendRunner, RuntimeStateUpdate
@@ -129,7 +130,17 @@ class HuggingFaceRunner(BackendRunner):
             # decision.json carries the pipeline's own limits.
             decision_config = getattr(config, "decision_config", None)
             if decision_config and decision_config.strip():
-                cmd.extend(["--decision-config", decision_config.strip()])
+                decision_config = decision_config.strip()
+                model_id = getattr(config, "model_id", None)
+                if (
+                    not Path(decision_config).is_absolute()
+                    and isinstance(model_id, str)
+                    and Path(model_id).is_dir()
+                ):
+                    candidate = (Path(model_id) / decision_config).resolve()
+                    if candidate.is_file():
+                        decision_config = str(candidate)
+                cmd.extend(["--decision-config", decision_config])
         else:
             cmd.extend(["--max-length", str(getattr(config, "max_length", 4096))])
 

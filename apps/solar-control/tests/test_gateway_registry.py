@@ -620,6 +620,37 @@ async def test_models_response_llama_without_host_capabilities_keeps_upstream():
 
 
 @pytest.mark.anyio
+async def test_models_response_leaves_capabilities_absent_when_nobody_reports_them():
+    """Non-decision llama.cpp entries must not be mislabeled as completion."""
+    registry_entry = RegistryEntry(
+        host_id="host-1",
+        instance_id="inst-1",
+        url="http://test-host:3500",
+        api_key="instance-api-key",
+        model_alias="embedding-model",
+        backend_type="llamacpp",
+    )
+    upstream_models = {
+        "models": [{"name": "embedding-model", "model": "embedding-model"}],
+        "data": [{"id": "embedding-model", "object": "model", "owned_by": "llamacpp"}],
+    }
+
+    gateway = OpenAIGateway()
+    gateway.session = _URLSession(
+        {"http://test-host:3500/v1/models": _Response(200, upstream_models)}
+    )
+
+    with patch(
+        "app.gateway.registry_store.get_registry",
+        AsyncMock(return_value={"embedding-model": [registry_entry]}),
+    ):
+        result = await gateway.get_available_models()
+
+    assert "capabilities" not in result["models"][0]
+    assert "capabilities" not in result["data"][0]
+
+
+@pytest.mark.anyio
 async def test_models_response_hf_decision_keeps_upstream_multimodal_capability():
     """hf_server knows whether the loaded processor can accept images."""
     registry_entry = RegistryEntry(

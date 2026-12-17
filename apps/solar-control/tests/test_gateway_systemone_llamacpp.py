@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from app.gateway import OpenAIGateway
+from app.gateway import OpenAIGateway, SystemOneAssetConflictError
 from app.models import Host, HostStatus, RegistryEntry
 
 ALIAS = "decision:demo"
@@ -300,6 +300,7 @@ def test_llamacpp_native_media_fields_pass_through_untouched():
         images=["data:image/jpeg;base64,native-image"],
         audio=["data:audio/wav;base64,native-audio"],
     )
+    data.pop("assets")
 
     body, _ = OpenAIGateway._upstream_body(_entry(), data, endpoint="/v1/systemone")
 
@@ -307,7 +308,18 @@ def test_llamacpp_native_media_fields_pass_through_untouched():
     assert body["files"] == ["data:image/png;base64,native-file"]
     assert body["images"] == ["data:image/jpeg;base64,native-image"]
     assert body["audio"] == ["data:audio/wav;base64,native-audio"]
-    assert body["assets"] == data["assets"]
+    assert "assets" not in body
+
+
+def test_llamacpp_assets_conflicting_with_all_native_media_fields_are_rejected():
+    data = _payload(
+        files=["data:image/png;base64,native-file"],
+        images=["data:image/jpeg;base64,native-image"],
+        audio=["data:audio/wav;base64,native-audio"],
+    )
+
+    with pytest.raises(SystemOneAssetConflictError):
+        OpenAIGateway._upstream_body(_entry(), data, endpoint="/v1/systemone")
 
 
 @pytest.mark.parametrize(

@@ -627,12 +627,19 @@ export const stripEmptyOptionalFields = (config: Record<string, any>): Record<st
 
   // Generation-only llama.cpp flags do not belong to embedding, reranker or
   // decision configs (the shared form hides them for those modes).
-  if (next.backend_type === 'llamacpp' && next.model_type && next.model_type !== 'llm') {
-    delete next.special;
-    delete next.chat_template_file;
-    delete next.chat_template_kwargs;
-    delete next.reasoning;
-    delete next.reasoning_budget;
+  if (next.backend_type === 'llamacpp' && next.model_type) {
+    if (next.model_type !== 'llm') {
+      delete next.special;
+      delete next.chat_template_file;
+      delete next.chat_template_kwargs;
+      delete next.reasoning;
+      delete next.reasoning_budget;
+    }
+    if (next.model_type !== 'embedding') delete next.pooling;
+    if (next.model_type !== 'llm' && next.model_type !== 'decision') {
+      delete next.mmproj;
+      delete next.mmproj_offload;
+    }
   }
 
   // Speculative decoding is a generation-only feature and each type takes a

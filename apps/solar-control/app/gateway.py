@@ -53,6 +53,10 @@ def _abandon_reason(exc: BaseException | None) -> str:
     return f"{type(exc).__name__}: {exc}"
 
 
+class SystemOneAssetConflictError(ValueError):
+    """A System One request mixes conflicting native and assets media fields."""
+
+
 class VirtualModelUnavailableError(ValueError):
     """A virtual model's targets cannot serve the request (all dead/violating).
 
@@ -981,6 +985,8 @@ class OpenAIGateway:
             data_base64 = asset.get("data_base64")
             if not isinstance(fmt, str) or not fmt:
                 return data
+            if fmt.strip().lower() not in ("png", "jpeg", "jpg"):
+                return data
             if not isinstance(data_base64, str) or not data_base64:
                 return data
             markers[ref] = f"[image {len(images) + 1}]"
@@ -993,7 +999,10 @@ class OpenAIGateway:
                 None,
             )
             if target_key is None:
-                return data
+                raise SystemOneAssetConflictError(
+                    "cannot combine 'assets' with native 'images', 'files' and "
+                    "'audio' fields"
+                )
             updated[target_key] = images
 
         if markers:
@@ -1357,9 +1366,14 @@ class OpenAIGateway:
                         payload = self._restore_alias_in_models(
                             await response.json(), instance
                         )
-                        fallback_caps = list(
-                            instance.capabilities
-                            or self._fallback_capabilities(instance.backend_type)
+                        fallback_caps = (
+                            list(instance.capabilities)
+                            if instance.capabilities
+                            else (
+                                ["decision"]
+                                if instance.backend_type == "huggingface_decision"
+                                else []
+                            )
                         )
 
                         ollama_models = payload.get("models") or []
@@ -1384,12 +1398,14 @@ class OpenAIGateway:
                                     self._override_context_metadata(m, context_size),
                                     name,
                                 )
-                                entry = {
-                                    **entry,
-                                    "capabilities": self._effective_model_capabilities(
-                                        instance, upstream_caps, fallback_caps
-                                    ),
-                                }
+                                resolved_caps = self._effective_model_capabilities(
+                                    instance, upstream_caps, fallback_caps
+                                )
+                                if resolved_caps is not None:
+                                    entry = {
+                                        **entry,
+                                        "capabilities": resolved_caps,
+                                    }
                                 ollama[name] = entry
                             if upstream_caps is not None:
                                 caps_by_name[name] = upstream_caps
@@ -1405,12 +1421,14 @@ class OpenAIGateway:
                                 if isinstance(current_caps, list) and current_caps
                                 else caps_by_name.get(model_id)
                             )
-                            model = {
-                                **model,
-                                "capabilities": self._effective_model_capabilities(
-                                    instance, upstream_caps, fallback_caps
-                                ),
-                            }
+                            resolved_caps = self._effective_model_capabilities(
+                                instance, upstream_caps, fallback_caps
+                            )
+                            if resolved_caps is not None:
+                                model = {
+                                    **model,
+                                    "capabilities": resolved_caps,
+                                }
                             model = self._override_context_metadata(model, context_size)
                             if model_id not in data:
                                 data[model_id] = model
@@ -1497,7 +1515,7 @@ class OpenAIGateway:
         instance: RegistryEntry,
         upstream_caps: list[str] | None,
         fallback_caps: list[str],
-    ) -> list[str]:
+    ) -> list[str] | None:
         """Resolve the capabilities advertised for one probed model entry.
 
         llama.cpp serves decision models through its ordinary chat server and
@@ -1512,13 +1530,17 @@ class OpenAIGateway:
         llama.cpp registry entry without them falls back to
         ``_fallback_capabilities("llamacpp") == ["completion"]`` and keeps the
         upstream advertisement, since ``RegistryEntry`` carries no model-type
-        marker to identify a decision GGUF.
+        marker to identify a decision GGUF. When neither upstream nor host
+        provides capabilities and the backend has no known fallback, return
+        ``None`` so the key stays absent instead of inventing ``completion``.
         """
         if instance.backend_type == "llamacpp" and "decision" in fallback_caps:
             return list(fallback_caps)
         if upstream_caps is not None:
             return list(upstream_caps)
-        return list(fallback_caps)
+        if fallback_caps:
+            return list(fallback_caps)
+        return None
 
     @staticmethod
     def _fallback_capabilities(backend_type: str) -> list[str]:

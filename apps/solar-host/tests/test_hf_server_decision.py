@@ -5,8 +5,10 @@ The route is exercised directly with a fake pipeline so the HTTP contract
 without downloading a model.
 """
 
+import base64
 import logging
 import sys
+import threading
 from types import SimpleNamespace
 from typing import ClassVar
 
@@ -49,6 +51,20 @@ ANSWERS = {
     },
     "spam": {"type": "noul", "noul": 0.1},
 }
+
+
+def _png_bytes(width=512, height=512):
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + b"\x00\x00\x00\rIHDR"
+        + width.to_bytes(4, "big")
+        + height.to_bytes(4, "big")
+        + b"\x08\x06\x00\x00\x00"
+        + b"\x00\x00\x00\x00"
+    )
+
+
+VALID_PNG_B64 = base64.b64encode(_png_bytes()).decode()
 
 
 class _FakeDecisionPipeline:
@@ -122,20 +138,74 @@ async def test_a_valid_request_returns_answers_and_prompt_token_usage():
 
 
 @pytest.mark.anyio
-async def test_assets_are_forwarded_unchanged():
+async def test_assets_are_validated_and_forwarded_as_safe_data_urls():
     assets = {
         "img-1": {
             "type": "image",
             "format": "png",
-            "data_base64": "aGVsbG8=",
+            "data_base64": VALID_PNG_B64,
         }
     }
     await hf.systemone(
         _request(state="Is <img-1> a receipt for a refund?", assets=assets)
     )
 
-    assert hf.state.pipeline.calls[0]["assets"] == assets
+    assert hf.state.pipeline.calls[0]["assets"] == {
+        "img-1": {
+            "type": "image",
+            "format": "png",
+            "data_base64": f"data:image/png;base64,{VALID_PNG_B64}",
+        }
+    }
     assert hf.state.pipeline.calls[0]["state"] == "Is <img-1> a receipt for a refund?"
+
+
+@pytest.mark.parametrize(
+    "asset",
+    [
+        {
+            "type": "image",
+            "format": "png",
+            "data_base64": "http://169.254.169.254/latest/meta-data",
+        },
+        {"type": "image", "format": "png", "data_base64": "/etc/passwd"},
+        {"type": "image", "format": "png", "data_base64": "not base64!"},
+        {"type": "image", "format": "svg", "data_base64": VALID_PNG_B64},
+        {
+            "type": "image",
+            "format": "png",
+            "data_base64": base64.b64encode(_png_bytes(200, 512)).decode(),
+        },
+    ],
+)
+@pytest.mark.anyio
+async def test_unsafe_assets_are_rejected_with_422(asset):
+    with pytest.raises(HTTPException) as excinfo:
+        await hf.systemone(_request(assets={"img-1": asset}))
+
+    assert excinfo.value.status_code == 422
+    detail = excinfo.value.detail
+    assert isinstance(detail, list)
+    assert detail[0]["loc"] == ("body", "assets")
+
+
+@pytest.mark.anyio
+async def test_unexpected_asset_keys_are_rejected_with_422():
+    with pytest.raises(HTTPException) as excinfo:
+        await hf.systemone(
+            _request(
+                assets={
+                    "": {
+                        "type": "image",
+                        "format": "png",
+                        "data_base64": VALID_PNG_B64,
+                    }
+                }
+            )
+        )
+
+    assert excinfo.value.status_code == 422
+    assert "asset reference keys" in excinfo.value.detail[0]["msg"]
 
 
 @pytest.mark.anyio
@@ -204,7 +274,11 @@ def test_question_count_is_bounded_to_one_through_sixty_four():
 
 def test_assets_are_bounded_to_four():
     assets = {
-        f"img-{i}": {"type": "image", "format": "png", "data_base64": "AA=="}
+        f"img-{i}": {
+            "type": "image",
+            "format": "png",
+            "data_base64": VALID_PNG_B64,
+        }
         for i in range(4)
     }
     request = hf.SystemOneRequest(
@@ -255,6 +329,45 @@ async def test_an_unexpected_pipeline_error_is_a_500():
 
     assert excinfo.value.status_code == 500
     assert excinfo.value.detail == "boom"
+
+
+@pytest.mark.anyio
+async def test_pipeline_errors_do_not_echo_base64_payloads(caplog):
+    secret = "A" * 5000
+    hf.state.pipeline = _FakeDecisionPipeline(
+        error=ValueError(f"bad image data:image/png;base64,{secret}")
+    )
+
+    with (
+        caplog.at_level(logging.INFO, logger="solar_host.servers.hf_server"),
+        pytest.raises(HTTPException) as excinfo,
+    ):
+        await hf.systemone(_request())
+
+    assert excinfo.value.status_code == 400
+    assert "A" * 64 not in excinfo.value.detail
+    assert "[redacted]" in excinfo.value.detail
+    log_text = "\n".join(record.getMessage() for record in caplog.records)
+    assert "A" * 64 not in log_text
+
+
+@pytest.mark.anyio
+async def test_decision_inference_runs_off_the_event_loop_thread():
+    pipeline = _FakeDecisionPipeline()
+    worker_threads: list[int] = []
+
+    class _RecordingPipeline(_FakeDecisionPipeline):
+        def preprocess(self, request):
+            worker_threads.append(threading.get_ident())
+            return super().preprocess(request)
+
+    pipeline = _RecordingPipeline()
+    hf.state.pipeline = pipeline
+    main_thread = threading.get_ident()
+
+    await hf.systemone(_request())
+
+    assert worker_threads and worker_threads[0] != main_thread
 
 
 @pytest.mark.anyio
@@ -320,6 +433,7 @@ def test_the_decision_model_type_reports_its_base_capability():
 async def test_models_list_marks_text_only_decision_models_without_multimodal():
     payload = await hf.list_models(True)
 
+    assert payload["models"][0]["release_date"] == ""
     assert payload["models"][0]["capabilities"] == ["decision"]
     assert payload["data"][0]["capabilities"] == ["decision"]
 
@@ -608,6 +722,32 @@ def test_the_http_route_rejects_a_schema_invalid_request_with_422_detail():
     assert detail[0]["loc"][0] == "body"
 
 
+def test_the_http_route_validation_does_not_echo_asset_payloads():
+    from fastapi.testclient import TestClient
+
+    assets = {
+        f"img-{index}": {
+            "type": "image",
+            "format": "png",
+            "data_base64": VALID_PNG_B64,
+        }
+        for index in range(5)
+    }
+    with TestClient(hf.app) as client:
+        response = client.post(
+            "/v1/systemone",
+            json={
+                "model": "decision:demo",
+                "state": "s",
+                "questions": {"q": {"type": "noul"}},
+                "assets": assets,
+            },
+        )
+
+    assert response.status_code == 422
+    assert VALID_PNG_B64 not in response.text
+
+
 def test_the_http_route_returns_the_parse_questions_detail_list():
     from fastapi.testclient import TestClient
 
@@ -856,3 +996,24 @@ def test_load_decision_model_survives_a_missing_serving_helper(monkeypatch):
 
     assert result is sentinel
     assert calls == [("/models/plain", {"dtype": "float32"})]
+
+
+def test_load_decision_model_propagates_checkpoint_read_errors(monkeypatch):
+    import transformers
+
+    def _raise_oserror(model_id):
+        raise OSError("unreadable checkpoint config")
+
+    monkeypatch.setattr(
+        "transformers.cli.serving.utils.decision_model_class", _raise_oserror
+    )
+    monkeypatch.setattr(
+        transformers.AutoConfig,
+        "from_pretrained",
+        staticmethod(lambda *args, **kwargs: pytest.fail("must not fall back")),
+    )
+
+    with pytest.raises(OSError, match="unreadable checkpoint config"):
+        hf._load_decision_model(
+            "/models/broken", {"dtype": "float32"}, trust_remote_code=False
+        )

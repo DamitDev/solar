@@ -90,6 +90,50 @@ def test_model_source_sets_model_id_for_huggingface_decision(tmp_path, monkeypat
     assert parsed.model_id == str(tmp_path)
 
 
+def test_relative_decision_config_resolves_inside_the_model_directory(tmp_path):
+    (tmp_path / "decision.json").write_text("{}", encoding="utf-8")
+
+    parsed = parse_instance_config(
+        {
+            "backend_type": "huggingface_decision",
+            "model_id": str(tmp_path),
+            "alias": "decision:demo",
+            "decision_config": "decision.json",
+        }
+    )
+
+    assert isinstance(parsed, HuggingFaceDecisionConfig)
+    assert parsed.decision_config == str((tmp_path / "decision.json").resolve())
+
+
+def test_missing_relative_decision_config_raises(tmp_path):
+    with pytest.raises(ValueError, match="Cannot resolve decision_config"):
+        parse_instance_config(
+            {
+                "backend_type": "huggingface_decision",
+                "model_id": str(tmp_path),
+                "alias": "decision:demo",
+                "decision_config": "missing.json",
+            }
+        )
+
+
+def test_relative_decision_config_cannot_escape_the_model_directory(tmp_path):
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    (tmp_path / "outside.json").write_text("{}", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="stay inside the model directory"):
+        parse_instance_config(
+            {
+                "backend_type": "huggingface_decision",
+                "model_id": str(model_dir),
+                "alias": "decision:demo",
+                "decision_config": "../outside.json",
+            }
+        )
+
+
 def test_llamacpp_accepts_the_decision_model_type():
     config = LlamaCppConfig(
         alias="decision:gguf", model="/models/d.gguf", model_type="decision"

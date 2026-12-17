@@ -129,6 +129,41 @@ describe('decision modes, mappings and defaults', () => {
       }),
     ).toEqual({ backend_type: 'llamacpp', model_type: 'decision', mmproj: 'mmproj.gguf' });
   });
+
+  it('strips pooling outside embedding and mmproj outside vision-capable types', () => {
+    expect(
+      stripEmptyOptionalFields({
+        backend_type: 'llamacpp',
+        model_type: 'decision',
+        pooling: 'mean',
+        mmproj: 'mmproj.gguf',
+        mmproj_offload: false,
+      }),
+    ).toEqual({
+      backend_type: 'llamacpp',
+      model_type: 'decision',
+      mmproj: 'mmproj.gguf',
+      mmproj_offload: false,
+    });
+    expect(
+      stripEmptyOptionalFields({
+        backend_type: 'llamacpp',
+        model_type: 'embedding',
+        pooling: 'mean',
+        mmproj: 'mmproj.gguf',
+        mmproj_offload: false,
+      }),
+    ).toEqual({ backend_type: 'llamacpp', model_type: 'embedding', pooling: 'mean' });
+    expect(
+      stripEmptyOptionalFields({
+        backend_type: 'llamacpp',
+        model_type: 'reranker',
+        pooling: 'mean',
+        mmproj: 'mmproj.gguf',
+        mmproj_offload: false,
+      }),
+    ).toEqual({ backend_type: 'llamacpp', model_type: 'reranker' });
+  });
 });
 
 describe('decision labels, colours and categories', () => {
@@ -460,6 +495,65 @@ describe('EditInstanceModal decision forms', () => {
     for (const field of ['chat_template_file', 'chat_template_kwargs', 'reasoning', 'reasoning_budget', 'special']) {
       expect(config).not.toHaveProperty(field);
     }
+  });
+
+  it('clears stale pooling when leaving embedding for decision', async () => {
+    const onUpdate = vi.fn().mockResolvedValue(undefined);
+    render(
+      <EditInstanceModal
+        instance={instance(
+          'd4',
+          llamaDecisionConfig({
+            model_type: 'embedding',
+            pooling: 'mean',
+            mmproj: 'mmproj.gguf',
+            mmproj_offload: false,
+          }),
+        )}
+        hostId="h1"
+        onClose={vi.fn()}
+        onUpdate={onUpdate}
+      />,
+    );
+
+    const modelTypeSelect = document.querySelector('select[name="model_type"]') as HTMLSelectElement;
+    await userEvent.selectOptions(modelTypeSelect, 'decision');
+    await userEvent.click(screen.getByRole('button', { name: /Save Changes/ }));
+
+    await waitFor(() => expect(onUpdate).toHaveBeenCalledTimes(1));
+    const config = onUpdate.mock.calls[0][2];
+    expect(config.model_type).toBe('decision');
+    expect(config).not.toHaveProperty('pooling');
+    expect(config.mmproj).toBe('mmproj.gguf');
+  });
+
+  it('clears mmproj when switching from decision to embedding or reranker', async () => {
+    const onUpdate = vi.fn().mockResolvedValue(undefined);
+    render(
+      <EditInstanceModal
+        instance={instance(
+          'd5',
+          llamaDecisionConfig({
+            model_type: 'decision',
+            mmproj: 'mmproj.gguf',
+            mmproj_offload: false,
+          }),
+        )}
+        hostId="h1"
+        onClose={vi.fn()}
+        onUpdate={onUpdate}
+      />,
+    );
+
+    const modelTypeSelect = document.querySelector('select[name="model_type"]') as HTMLSelectElement;
+    await userEvent.selectOptions(modelTypeSelect, 'reranker');
+    await userEvent.click(screen.getByRole('button', { name: /Save Changes/ }));
+
+    await waitFor(() => expect(onUpdate).toHaveBeenCalledTimes(1));
+    const config = onUpdate.mock.calls[0][2];
+    expect(config.model_type).toBe('reranker');
+    expect(config).not.toHaveProperty('mmproj');
+    expect(config).not.toHaveProperty('mmproj_offload');
   });
 });
 

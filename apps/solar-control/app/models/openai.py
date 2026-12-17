@@ -1,7 +1,9 @@
 from datetime import datetime, timezone
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from .systemone_assets import validate_systemone_image
 
 
 class ModelInfo(BaseModel):
@@ -153,6 +155,13 @@ class SystemOneAsset(BaseModel):
     format: str = Field(..., min_length=1)
     data_base64: str = Field(..., min_length=1)
 
+    @model_validator(mode="after")
+    def validate_image_payload(self) -> "SystemOneAsset":
+        image_format, encoded = validate_systemone_image(self.format, self.data_base64)
+        self.format = image_format
+        self.data_base64 = encoded
+        return self
+
 
 class SystemOneRequest(BaseModel):
     """System One decision request (TypeSafe's /v1/systemone contract)."""
@@ -162,7 +171,31 @@ class SystemOneRequest(BaseModel):
     model: str
     state: str | dict[str, Any] | list[Any]
     questions: dict[str, dict[str, Any]] = Field(..., min_length=1, max_length=64)
-    assets: dict[str, SystemOneAsset] | None = None
+    assets: dict[str, SystemOneAsset] | None = Field(default=None, max_length=4)
+
+    @field_validator("assets")
+    @classmethod
+    def validate_asset_references(
+        cls, assets: dict[str, SystemOneAsset] | None
+    ) -> dict[str, SystemOneAsset] | None:
+        if assets is None:
+            return None
+        for ref in assets:
+            if not isinstance(ref, str) or not ref.strip():
+                raise ValueError("asset reference keys must be non-empty strings")
+        return assets
+
+    @model_validator(mode="after")
+    def reject_native_media_conflict(self) -> "SystemOneRequest":
+        extra = self.model_extra or {}
+        if self.assets and all(
+            extra.get(field) is not None for field in ("files", "images", "audio")
+        ):
+            raise ValueError(
+                "cannot combine 'assets' with native llama.cpp 'files', "
+                "'images' and 'audio' media fields"
+            )
+        return self
 
 
 class SystemOneUsage(BaseModel):

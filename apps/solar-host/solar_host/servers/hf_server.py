@@ -41,6 +41,9 @@ import numpy
 import torch
 import uvicorn
 from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, PlainTextResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field
@@ -64,6 +67,10 @@ from solar_host.servers.audio_formats import (
     render_cues,
     segments_from_chunks,
     words_from_chunks,
+)
+from solar_host.servers.decision_assets import (
+    sanitize_decision_error,
+    sanitize_systemone_assets,
 )
 
 if TYPE_CHECKING:
@@ -276,10 +283,13 @@ def _load_decision_model(
 
     try:
         from transformers.cli.serving.utils import decision_model_class
-
-        decision_cls = decision_model_class(model_id)
-    except Exception:  # noqa: BLE001 — CLI serving helpers are optional
+    except (ImportError, ModuleNotFoundError):
         decision_cls = None
+    else:
+        try:
+            decision_cls = decision_model_class(model_id)
+        except (ImportError, ModuleNotFoundError, AttributeError):
+            decision_cls = None
 
     if decision_cls is not None:
         return decision_cls.from_pretrained(model_id, **model_kwargs)
@@ -704,6 +714,21 @@ app = FastAPI(
 )
 
 
+@app.exception_handler(RequestValidationError)
+async def _sanitize_systemone_validation_error(
+    request: Request, exc: RequestValidationError
+):
+    """Strip submitted payloads from System One validation responses."""
+    if request.url.path != "/v1/systemone":
+        return await request_validation_exception_handler(request, exc)
+    detail = []
+    for error in exc.errors():
+        detail.append(
+            {key: value for key, value in error.items() if key not in ("input", "url")}
+        )
+    return JSONResponse(status_code=422, content={"detail": jsonable_encoder(detail)})
+
+
 # ============================================================================
 # Endpoints
 # ============================================================================
@@ -751,6 +776,7 @@ async def list_models(_: bool = Depends(verify_api_key)):
                 "digest": "",
                 "type": "model",
                 "description": "",
+                "release_date": "",
                 "tags": [""],
                 "capabilities": capabilities,
                 "parameters": "",
@@ -1237,6 +1263,22 @@ async def systemone(
     from transformers.decision import DecisionConfig, parse_questions
 
     try:
+        safe_assets = (
+            sanitize_systemone_assets(request.assets) if request.assets else {}
+        )
+    except ValueError as error:
+        raise HTTPException(
+            status_code=422,
+            detail=[
+                {
+                    "loc": ("body", "assets"),
+                    "msg": str(error),
+                    "type": "value_error",
+                }
+            ],
+        ) from error
+
+    try:
         parse_questions(request.questions, state.decision_config or DecisionConfig())
     except ValueError as error:
         raise HTTPException(
@@ -1258,18 +1300,24 @@ async def systemone(
     start_time = time.time()
     logger.info(f"[REQUEST] model={state.alias} endpoint=/v1/systemone")
 
+    payload = {
+        "state": request.state,
+        "questions": request.questions,
+        "assets": safe_assets,
+    }
     try:
-        answers, input_tokens = _run_decision_pipeline(
-            pipeline,
-            request.model_dump(include={"state", "questions", "assets"}),
+        answers, input_tokens = await asyncio.to_thread(
+            _run_decision_pipeline, pipeline, payload
         )
     except ValueError as error:
         # e.g. images on a text-only model, or labels that are not single tokens
-        logger.error(f"[ERROR] {error!s}")
-        raise HTTPException(status_code=400, detail=str(error)) from error
+        safe_error = sanitize_decision_error(error)
+        logger.error(f"[ERROR] {safe_error}")
+        raise HTTPException(status_code=400, detail=safe_error) from error
     except Exception as error:
-        logger.error(f"[ERROR] {error!s}")
-        raise HTTPException(status_code=500, detail=str(error)) from error
+        safe_error = sanitize_decision_error(error)
+        logger.error(f"[ERROR] {safe_error}")
+        raise HTTPException(status_code=500, detail=safe_error) from error
 
     elapsed_ms = (time.time() - start_time) * 1000
     logger.info(
