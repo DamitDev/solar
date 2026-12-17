@@ -1384,11 +1384,12 @@ class OpenAIGateway:
                                     self._override_context_metadata(m, context_size),
                                     name,
                                 )
-                                if upstream_caps is None:
-                                    entry = {
-                                        **entry,
-                                        "capabilities": list(fallback_caps),
-                                    }
+                                entry = {
+                                    **entry,
+                                    "capabilities": self._effective_model_capabilities(
+                                        instance, upstream_caps, fallback_caps
+                                    ),
+                                }
                                 ollama[name] = entry
                             if upstream_caps is not None:
                                 caps_by_name[name] = upstream_caps
@@ -1399,13 +1400,17 @@ class OpenAIGateway:
                                 continue
                             model_id = model.get("id", alias)
                             current_caps = model.get("capabilities")
-                            if not isinstance(current_caps, list) or not current_caps:
-                                model = {
-                                    **model,
-                                    "capabilities": list(
-                                        caps_by_name.get(model_id) or fallback_caps
-                                    ),
-                                }
+                            upstream_caps = (
+                                list(current_caps)
+                                if isinstance(current_caps, list) and current_caps
+                                else caps_by_name.get(model_id)
+                            )
+                            model = {
+                                **model,
+                                "capabilities": self._effective_model_capabilities(
+                                    instance, upstream_caps, fallback_caps
+                                ),
+                            }
                             model = self._override_context_metadata(model, context_size)
                             if model_id not in data:
                                 data[model_id] = model
@@ -1486,6 +1491,34 @@ class OpenAIGateway:
             if not isinstance(updated.get(field), str):
                 updated[field] = ""
         return updated
+
+    @staticmethod
+    def _effective_model_capabilities(
+        instance: RegistryEntry,
+        upstream_caps: list[str] | None,
+        fallback_caps: list[str],
+    ) -> list[str]:
+        """Resolve the capabilities advertised for one probed model entry.
+
+        llama.cpp serves decision models through its ordinary chat server and
+        advertises the generic ``["completion", "multimodal"]`` capabilities,
+        not ``"decision"``. For decision instances the host-derived
+        capabilities (``"decision"`` plus ``"multimodal"`` when an mmproj is
+        configured) are authoritative. Every other backend keeps upstream
+        truth: hf_server itself reports whether a decision model's processor
+        handles images.
+
+        Host-reported capabilities are a precondition for the override: a
+        llama.cpp registry entry without them falls back to
+        ``_fallback_capabilities("llamacpp") == ["completion"]`` and keeps the
+        upstream advertisement, since ``RegistryEntry`` carries no model-type
+        marker to identify a decision GGUF.
+        """
+        if instance.backend_type == "llamacpp" and "decision" in fallback_caps:
+            return list(fallback_caps)
+        if upstream_caps is not None:
+            return list(upstream_caps)
+        return list(fallback_caps)
 
     @staticmethod
     def _fallback_capabilities(backend_type: str) -> list[str]:

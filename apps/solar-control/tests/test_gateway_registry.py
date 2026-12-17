@@ -519,7 +519,149 @@ async def test_models_response_prefers_upstream_capabilities_over_host_ones():
     ):
         result = await gateway.get_available_models()
 
+    assert result["models"][0]["capabilities"] == ["completion"]
     assert result["data"][0]["capabilities"] == ["completion"]
+
+
+@pytest.mark.parametrize(
+    ("host_caps", "expected"),
+    [
+        (["decision"], ["decision"]),
+        (["decision", "multimodal"], ["decision", "multimodal"]),
+    ],
+)
+@pytest.mark.anyio
+async def test_models_response_llama_decision_overrides_upstream_chat_capabilities(
+    host_caps, expected
+):
+    """llama-server advertises chat capabilities even for decision GGUFs."""
+    registry_entry = RegistryEntry(
+        host_id="host-1",
+        instance_id="inst-1",
+        url="http://test-host:3500",
+        api_key="instance-api-key",
+        model_alias="decision-llama",
+        backend_type="llamacpp",
+        capabilities=host_caps,
+    )
+    upstream_models = {
+        "models": [
+            {
+                "name": "decision-llama",
+                "model": "decision-llama",
+                "capabilities": ["completion", "multimodal"],
+            }
+        ],
+        "data": [
+            {
+                "id": "decision-llama",
+                "object": "model",
+                "owned_by": "llamacpp",
+            }
+        ],
+    }
+
+    gateway = OpenAIGateway()
+    gateway.session = _URLSession(
+        {"http://test-host:3500/v1/models": _Response(200, upstream_models)}
+    )
+
+    with patch(
+        "app.gateway.registry_store.get_registry",
+        AsyncMock(return_value={"decision-llama": [registry_entry]}),
+    ):
+        result = await gateway.get_available_models()
+
+    assert result["models"][0]["capabilities"] == expected
+    assert result["data"][0]["capabilities"] == expected
+
+
+@pytest.mark.anyio
+async def test_models_response_llama_without_host_capabilities_keeps_upstream():
+    """A legacy host without capabilities cannot identify a decision GGUF."""
+    registry_entry = RegistryEntry(
+        host_id="host-1",
+        instance_id="inst-1",
+        url="http://test-host:3500",
+        api_key="instance-api-key",
+        model_alias="decision-llama",
+        backend_type="llamacpp",
+    )
+    upstream_models = {
+        "models": [
+            {
+                "name": "decision-llama",
+                "model": "decision-llama",
+                "capabilities": ["completion", "multimodal"],
+            }
+        ],
+        "data": [
+            {
+                "id": "decision-llama",
+                "object": "model",
+                "owned_by": "llamacpp",
+            }
+        ],
+    }
+
+    gateway = OpenAIGateway()
+    gateway.session = _URLSession(
+        {"http://test-host:3500/v1/models": _Response(200, upstream_models)}
+    )
+
+    with patch(
+        "app.gateway.registry_store.get_registry",
+        AsyncMock(return_value={"decision-llama": [registry_entry]}),
+    ):
+        result = await gateway.get_available_models()
+
+    assert result["models"][0]["capabilities"] == ["completion", "multimodal"]
+    assert result["data"][0]["capabilities"] == ["completion", "multimodal"]
+
+
+@pytest.mark.anyio
+async def test_models_response_hf_decision_keeps_upstream_multimodal_capability():
+    """hf_server knows whether the loaded processor can accept images."""
+    registry_entry = RegistryEntry(
+        host_id="host-1",
+        instance_id="inst-1",
+        url="http://test-host:3500",
+        api_key="instance-api-key",
+        model_alias="decision-hf",
+        backend_type="huggingface_decision",
+        capabilities=["decision"],
+    )
+    upstream_models = {
+        "models": [
+            {
+                "name": "decision-hf",
+                "model": "decision-hf",
+                "capabilities": ["decision", "multimodal"],
+            }
+        ],
+        "data": [
+            {
+                "id": "decision-hf",
+                "object": "model",
+                "owned_by": "huggingface",
+                "capabilities": ["decision", "multimodal"],
+            }
+        ],
+    }
+
+    gateway = OpenAIGateway()
+    gateway.session = _URLSession(
+        {"http://test-host:3500/v1/models": _Response(200, upstream_models)}
+    )
+
+    with patch(
+        "app.gateway.registry_store.get_registry",
+        AsyncMock(return_value={"decision-hf": [registry_entry]}),
+    ):
+        result = await gateway.get_available_models()
+
+    assert result["models"][0]["capabilities"] == ["decision", "multimodal"]
+    assert result["data"][0]["capabilities"] == ["decision", "multimodal"]
 
 
 def test_fallback_capabilities_advertise_decision():
