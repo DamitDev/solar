@@ -9,6 +9,7 @@ Supports:
 - AutoModelForCausalLM: text generation (/v1/chat/completions, /v1/completions)
 - AutoModelForSequenceClassification: classification (/v1/classify)
 - AutoModel: embeddings (/v1/embeddings)
+- DecisionPipeline / AutoModelForDecision: typed decisions (/v1/systemone)
 
 Usage:
     python -m solar_host.servers.hf_server \
@@ -42,7 +43,7 @@ import uvicorn
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from python_multipart.exceptions import MultipartParseError
 from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -80,6 +81,7 @@ MODEL_TYPE_CAPABILITIES: dict[str, list[str]] = {
     "embedding": ["embedding"],
     "vision": ["completion", "multimodal"],
     "audio": ["transcription"],
+    "decision": ["decision"],
 }
 
 # A transcription request must always get an answer. Word-level timestamps make
@@ -237,9 +239,60 @@ class EmbeddingResponse(BaseModel):
     usage: dict[str, int]
 
 
+class SystemOneRequest(BaseModel):
+    """A System One request (TypeSafe's /v1/systemone contract)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    model: str
+    state: str | dict[str, Any] | list[Any]
+    # Validated by `parse_questions` (the pipeline's own rules).
+    questions: dict[str, dict[str, Any]] = Field(min_length=1, max_length=64)
+    # Images keyed by the placeholder they replace in state/instructions/criteria.
+    assets: dict[str, dict[str, Any]] = Field(default_factory=dict, max_length=4)
+
+
 # ============================================================================
 # Global State
 # ============================================================================
+
+
+def _load_decision_model(
+    model_id: str,
+    model_kwargs: dict[str, Any],
+    *,
+    trust_remote_code: bool,
+) -> Any:
+    """Load a decision checkpoint the way ``transformers serve`` does.
+
+    A checkpoint that ships its decision head next to its weights loads
+    through the class ``decision_model_class`` detects (for example
+    ``JevForDecision``), because ``AutoModelForDecision`` alone only maps a
+    few text backbones; any other chat model loads through its own
+    architecture and the decision pipeline scores options by the next-token
+    logits of their labels.
+    """
+    from transformers import AutoConfig, AutoModelForCausalLM
+
+    try:
+        from transformers.cli.serving.utils import decision_model_class
+
+        decision_cls = decision_model_class(model_id)
+    except Exception:  # noqa: BLE001 — CLI serving helpers are optional
+        decision_cls = None
+
+    if decision_cls is not None:
+        return decision_cls.from_pretrained(model_id, **model_kwargs)
+
+    config = AutoConfig.from_pretrained(model_id, trust_remote_code=trust_remote_code)
+    architectures = getattr(config, "architectures", None) or []
+    if architectures:
+        import transformers
+
+        model_cls = getattr(transformers, architectures[0], None)
+        if isinstance(model_cls, type) and hasattr(model_cls, "from_pretrained"):
+            return model_cls.from_pretrained(model_id, **model_kwargs)
+    return AutoModelForCausalLM.from_pretrained(model_id, **model_kwargs)
 
 
 class ServerState:
@@ -263,6 +316,8 @@ class ServerState:
         self.chunk_length_s: float = 30.0
         self.batch_size: int = 8
         self.language: str | None = None
+        # Decision-model state (model_type == "decision")
+        self.decision_config: Any | None = None
         self.api_key: str = ""
         self.created_at: int = int(datetime.now(UTC).timestamp())
 
@@ -311,6 +366,7 @@ class ServerState:
         chunk_length_s: float = 30.0,
         batch_size: int = 8,
         language: str | None = None,
+        decision_config: str | None = None,
     ):
         """Load the model based on type."""
         from transformers import AutoTokenizer
@@ -325,6 +381,9 @@ class ServerState:
         self.chunk_length_s = chunk_length_s
         self.batch_size = batch_size
         self.language = language
+        self.decision_config = None
+        self.pipeline = None
+        self.processor = None
 
         model_dtype = self.get_dtype(dtype)
 
@@ -462,6 +521,47 @@ class ServerState:
                 device=self.device,
                 **pipeline_kwargs,
             )
+
+        elif model_type == "decision":
+            from transformers import AutoProcessor
+            from transformers.decision import DecisionConfig
+            from transformers.pipelines import DecisionPipeline
+            from transformers.processing_utils import ProcessorMixin
+
+            try:
+                processor = AutoProcessor.from_pretrained(
+                    model_id, trust_remote_code=trust_remote_code
+                )
+            except (ImportError, KeyError, OSError, ValueError):
+                processor = tokenizer
+            self.processor = processor
+            self.tokenizer = getattr(processor, "tokenizer", processor)
+
+            if decision_config:
+                self.decision_config = DecisionConfig.from_file(decision_config)
+
+            model = _load_decision_model(
+                model_id,
+                {"dtype": model_dtype, "trust_remote_code": trust_remote_code},
+                trust_remote_code=trust_remote_code,
+            )
+            target_device = torch.device(self.device)
+            model = model.to(device=target_device)  # type: ignore[call-overload]
+            self.model = model
+            pipeline = DecisionPipeline(
+                model=model,
+                tokenizer=self.tokenizer,
+                processor=processor if isinstance(processor, ProcessorMixin) else None,
+                decision_config=self.decision_config,
+                device=self.device,
+            )
+            self.pipeline = pipeline
+            # With no --decision-config override the pipeline resolves the
+            # repo's own / decision-head config; validate /v1/systemone
+            # against that same config rather than a blank default.
+            resolved_config = getattr(pipeline, "decision_config", None)
+            if resolved_config is not None:
+                self.decision_config = resolved_config
 
         if self.model is not None:
             self.model.eval()
@@ -620,6 +720,17 @@ async def health():
     }
 
 
+def _capabilities_for(model_type: str, processor: Any) -> list[str]:
+    """Capabilities advertised for a loaded model type and processor."""
+    capabilities = list(MODEL_TYPE_CAPABILITIES.get(model_type, ["completion"]))
+    if (
+        model_type == "decision"
+        and getattr(processor, "image_processor", None) is not None
+    ):
+        capabilities.append("multimodal")
+    return capabilities
+
+
 @app.get("/v1/models")
 async def list_models(_: bool = Depends(verify_api_key)):
     """List available models.
@@ -629,7 +740,7 @@ async def list_models(_: bool = Depends(verify_api_key)):
     downstream apps (e.g. solar-control's gateway, the orchestrator) can
     differentiate text vs multimodal models without trial-and-error.
     """
-    capabilities = MODEL_TYPE_CAPABILITIES.get(state.model_type, ["completion"])
+    capabilities = _capabilities_for(state.model_type, state.processor)
     return {
         "models": [
             {
@@ -1097,6 +1208,78 @@ async def classify(request: ClassifyRequest, _: bool = Depends(verify_api_key)):
     except Exception as e:  # noqa: BLE001
         logger.error(f"[ERROR] {e!s}")
         raise HTTPException(status_code=500, detail=str(e))
+
+
+def _run_decision_pipeline(
+    pipeline: Any, payload: dict[str, Any]
+) -> tuple[dict[str, Any], int]:
+    """Answer a System One request; return (answers, prompt token count)."""
+    model_inputs = pipeline.preprocess(payload)
+    answers = pipeline.postprocess(pipeline.forward(model_inputs))
+    input_tokens = sum(
+        int(inputs["input_ids"].shape[-1]) for inputs, _ in model_inputs["prompts"]
+    )
+    return answers, input_tokens
+
+
+@app.post("/v1/systemone")
+async def systemone(
+    request: SystemOneRequest,
+    _: bool = Depends(verify_api_key),
+):
+    """System One typed-decision endpoint for HuggingFace decision models."""
+    if state.model_type != "decision":
+        raise HTTPException(
+            status_code=400,
+            detail="System One only available for decision models",
+        )
+
+    from transformers.decision import DecisionConfig, parse_questions
+
+    try:
+        parse_questions(request.questions, state.decision_config or DecisionConfig())
+    except ValueError as error:
+        raise HTTPException(
+            status_code=422,
+            detail=[
+                {
+                    "loc": ("body", "questions"),
+                    "msg": str(error),
+                    "type": "value_error",
+                }
+            ],
+        ) from error
+
+    state.ensure_loaded()
+    pipeline = state.pipeline
+    if pipeline is None:
+        raise HTTPException(status_code=500, detail="Decision pipeline not loaded")
+
+    start_time = time.time()
+    logger.info(f"[REQUEST] model={state.alias} endpoint=/v1/systemone")
+
+    try:
+        answers, input_tokens = _run_decision_pipeline(
+            pipeline,
+            request.model_dump(include={"state", "questions", "assets"}),
+        )
+    except ValueError as error:
+        # e.g. images on a text-only model, or labels that are not single tokens
+        logger.error(f"[ERROR] {error!s}")
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    except Exception as error:
+        logger.error(f"[ERROR] {error!s}")
+        raise HTTPException(status_code=500, detail=str(error)) from error
+
+    elapsed_ms = (time.time() - start_time) * 1000
+    logger.info(
+        f"[COMPLETE] model={state.alias} tokens={input_tokens} time_ms={elapsed_ms:.1f}"
+    )
+    return {
+        "model": state.alias,
+        "answers": answers,
+        "usage": {"input_tokens": input_tokens, "output_tokens": 0},
+    }
 
 
 @app.post("/v1/embeddings")
@@ -1601,7 +1784,14 @@ def parse_args(argv: list[str] | None = None):
     )
     parser.add_argument(
         "--model-type",
-        choices=["causal", "classification", "embedding", "vision", "audio"],
+        choices=[
+            "causal",
+            "classification",
+            "embedding",
+            "vision",
+            "audio",
+            "decision",
+        ],
         required=True,
     )
     parser.add_argument("--alias", required=True, help="Model alias")
@@ -1641,6 +1831,11 @@ def parse_args(argv: list[str] | None = None):
         "--batch-size", type=int, default=8, help="Inference batch size"
     )
     parser.add_argument("--language", default=None, help="Language code (audio models)")
+    parser.add_argument(
+        "--decision-config",
+        default=None,
+        help="Path to a decision.json override (decision models)",
+    )
     return parser.parse_args(argv)
 
 
@@ -1670,6 +1865,7 @@ def main():
         chunk_length_s=args.chunk_length_s,
         batch_size=args.batch_size,
         language=args.language,
+        decision_config=args.decision_config,
     )
 
     # Run server
