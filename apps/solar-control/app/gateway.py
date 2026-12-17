@@ -1222,40 +1222,54 @@ class OpenAIGateway:
                         payload = self._restore_alias_in_models(
                             await response.json(), instance
                         )
+                        fallback_caps = list(
+                            instance.capabilities
+                            or self._fallback_capabilities(instance.backend_type)
+                        )
 
                         ollama_models = payload.get("models") or []
                         caps_by_name: dict[str, list[str]] = {}
                         for m in ollama_models:
                             if not isinstance(m, dict):
                                 continue
-                            name = m.get("name") or m.get("model")
-                            if name and name not in ollama:
-                                ollama[name] = self._override_context_metadata(
-                                    m, context_size
+                            raw_name = m.get("name")
+                            if not isinstance(raw_name, str) or not raw_name:
+                                raw_name = m.get("model")
+                            if not isinstance(raw_name, str) or not raw_name:
+                                continue
+                            name = raw_name
+                            raw_caps = m.get("capabilities")
+                            upstream_caps = (
+                                list(raw_caps)
+                                if isinstance(raw_caps, list) and raw_caps
+                                else None
+                            )
+                            if name not in ollama:
+                                entry = self._stamp_model_metadata(
+                                    self._override_context_metadata(m, context_size),
+                                    name,
                                 )
-                            caps = m.get("capabilities")
-                            if name and isinstance(caps, list):
-                                caps_by_name[name] = caps
+                                if upstream_caps is None:
+                                    entry = {
+                                        **entry,
+                                        "capabilities": list(fallback_caps),
+                                    }
+                                ollama[name] = entry
+                            if upstream_caps is not None:
+                                caps_by_name[name] = upstream_caps
 
                         oai_data = payload.get("data") or []
                         for model in oai_data:
                             if not isinstance(model, dict):
                                 continue
                             model_id = model.get("id", alias)
-                            if "capabilities" not in model and model_id in caps_by_name:
+                            current_caps = model.get("capabilities")
+                            if not isinstance(current_caps, list) or not current_caps:
                                 model = {
                                     **model,
-                                    "capabilities": caps_by_name[model_id],
-                                }
-                            # SGLang advertises no capabilities at all (no
-                            # Ollama-style models array to copy from). Stamp
-                            # the host-derived capabilities onto the entry so
-                            # downstream apps (e.g. the orchestrator's vision
-                            # sensor) can differentiate text vs multimodal.
-                            if "capabilities" not in model and instance.capabilities:
-                                model = {
-                                    **model,
-                                    "capabilities": instance.capabilities,
+                                    "capabilities": list(
+                                        caps_by_name.get(model_id) or fallback_caps
+                                    ),
                                 }
                             model = self._override_context_metadata(model, context_size)
                             if model_id not in data:
@@ -1295,7 +1309,6 @@ class OpenAIGateway:
             "size": "",
             "digest": "",
             "type": "model",
-            "description": "",
             "tags": [""],
             "capabilities": fallback_caps,
             "parameters": "",
@@ -1308,8 +1321,36 @@ class OpenAIGateway:
                 "quantization_level": "",
             },
         }
-        ollama = self._override_context_metadata(ollama, context_size)
+        ollama = self._stamp_model_metadata(
+            self._override_context_metadata(ollama, context_size), alias
+        )
         return {alias: data}, {alias: ollama}
+
+    @staticmethod
+    def _stamp_model_metadata(
+        model: dict[str, Any], fallback_name: str
+    ) -> dict[str, Any]:
+        """Ensure Ollama-style entries carry TypeSafe ``ModelMetadata`` fields.
+
+        Decision clients (the TypeSafe SDK's ``models.list()``) require
+        ``name``, ``description`` and ``release_date`` on every entry; upstream
+        llama.cpp and hf_server payloads may omit the latter two, so unknown
+        values become empty strings.
+        """
+        updated = dict(model)
+        name = updated.get("name")
+        if not isinstance(name, str) or not name:
+            model_name = updated.get("model")
+            if isinstance(model_name, str) and model_name:
+                updated["name"] = model_name
+            elif isinstance(fallback_name, str) and fallback_name:
+                updated["name"] = fallback_name
+            else:
+                updated["name"] = ""
+        for field in ("description", "release_date"):
+            if not isinstance(updated.get(field), str):
+                updated[field] = ""
+        return updated
 
     @staticmethod
     def _fallback_capabilities(backend_type: str) -> list[str]:
@@ -1318,6 +1359,8 @@ class OpenAIGateway:
             return ["classification"]
         if backend_type == "huggingface_embedding":
             return ["embedding"]
+        if backend_type == "huggingface_decision":
+            return ["decision"]
         if backend_type in ("whispercpp", "nemospeech", "huggingface_audio"):
             return ["transcription"]
         return ["completion"]
@@ -1455,8 +1498,13 @@ class OpenAIGateway:
             virtuals = [vm for vm in virtuals if vm.name in allowed]
         for vm in virtuals:
             result["data"].append({"id": vm.name, **OpenAIGateway._virtual_entry(vm)})
+            ollama_entry = {
+                "name": vm.name,
+                "model": vm.name,
+                **OpenAIGateway._virtual_entry(vm),
+            }
             result["models"].append(
-                {"name": vm.name, "model": vm.name, **OpenAIGateway._virtual_entry(vm)}
+                OpenAIGateway._stamp_model_metadata(ollama_entry, vm.name)
             )
 
     async def _resolve_model_name(
