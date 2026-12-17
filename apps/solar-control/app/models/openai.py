@@ -11,7 +11,7 @@ class ModelInfo(BaseModel):
     so downstream apps can differentiate text vs multimodal models without
     trial-and-error. Typical values: ``["completion"]``,
     ``["completion", "multimodal"]``, ``["embedding"]``, ``["classification"]``,
-    ``["transcription"]``.
+    ``["transcription"]``, ``["decision"]``.
     """
 
     id: str
@@ -142,6 +142,36 @@ class ClassifyResponse(BaseModel):
     model: str
     choices: list[ClassifyChoice]
     usage: dict[str, int]
+
+
+class SystemOneRequest(BaseModel):
+    """System One decision request (TypeSafe's /v1/systemone contract)."""
+
+    model_config = ConfigDict(extra="allow")
+
+    model: str
+    state: str | dict[str, Any] | list[Any]
+    questions: dict[str, dict[str, Any]] = Field(..., min_length=1, max_length=64)
+    assets: dict[str, dict[str, Any]] | None = None
+
+
+class SystemOneUsage(BaseModel):
+    """Token usage for a System One decision."""
+
+    model_config = ConfigDict(extra="allow")
+
+    input_tokens: int
+    output_tokens: int
+
+
+class SystemOneResponse(BaseModel):
+    """System One decision response keyed by the request's question names."""
+
+    model_config = ConfigDict(extra="allow")
+
+    model: str
+    answers: dict[str, dict[str, Any]]
+    usage: SystemOneUsage
 
 
 class EmbeddingRequest(BaseModel):

@@ -660,6 +660,21 @@ class OpenAIGateway:
             out["completion_tokens"] = int(usage["completion_tokens"])
         if isinstance(usage.get("total_tokens"), (int, float)):
             out["total_tokens"] = int(usage["total_tokens"])
+        # System One decision runtimes report input_tokens / output_tokens.
+        if "prompt_tokens" not in out and isinstance(
+            usage.get("input_tokens"), (int, float)
+        ):
+            out["prompt_tokens"] = int(usage["input_tokens"])
+        if "completion_tokens" not in out and isinstance(
+            usage.get("output_tokens"), (int, float)
+        ):
+            out["completion_tokens"] = int(usage["output_tokens"])
+        if (
+            "total_tokens" not in out
+            and "prompt_tokens" in out
+            and "completion_tokens" in out
+        ):
+            out["total_tokens"] = out["prompt_tokens"] + out["completion_tokens"]
         # prompt_tokens_details.cached_tokens (OpenAI shape, emitted by
         # llama.cpp and SGLang) is the prompt-cache hit portion.
         details = (
@@ -2213,6 +2228,7 @@ class OpenAIGateway:
         api_key_name: str | None = None,
         multipart: MultipartUpload | None = None,
         timeout_s: float | None = None,
+        relay_statuses: frozenset[int] | None = None,
     ) -> dict[str, Any] | UpstreamResponse:
         request_id = str(uuid.uuid4())
         start_time = time.time()
@@ -2446,9 +2462,14 @@ class OpenAIGateway:
                                     usage_fields = self._extract_usage_from_result(
                                         result
                                     )
-                                    usage_fields = await self._fill_usage_gaps(
-                                        usage_fields, instance
-                                    )
+                                    if endpoint != "/v1/systemone":
+                                        # System One's usage block is
+                                        # self-contained; decision runtimes
+                                        # expose no cached-token split, so a
+                                        # host probe is only a round-trip.
+                                        usage_fields = await self._fill_usage_gaps(
+                                            usage_fields, instance
+                                        )
 
                                     await self._emit_success(
                                         request_id,
@@ -2508,9 +2529,13 @@ class OpenAIGateway:
                                         api_key_id=api_key_id,
                                         api_key_name=api_key_name,
                                     )
-                                    if multipart is not None:
-                                        # The host's 400/404 body is OpenAI-shaped
-                                        # already; relaying it keeps the reason.
+                                    if multipart is not None or (
+                                        relay_statuses is not None
+                                        and response.status in relay_statuses
+                                    ):
+                                        # The host's 400/404/422/501 body is
+                                        # already contract-shaped; relaying it
+                                        # keeps the runtime's validation detail.
                                         return UpstreamResponse(
                                             response.status,
                                             error_text.encode(),
