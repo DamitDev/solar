@@ -269,6 +269,29 @@ describe('AddInstanceModal decision forms', () => {
     expect(onCreate.mock.calls[0][1]).not.toHaveProperty('max_length');
   });
 
+  it('keeps HuggingFace model id and alias when switching modes in AddInstanceModal', async () => {
+    render(<AddInstanceModal hostId="h1" hostName="host" onClose={vi.fn()} onCreate={vi.fn()} />);
+
+    await userEvent.click(huggingFaceButton());
+    await userEvent.type(screen.getByPlaceholderText('microsoft/deberta-v3-base or /local/path'), 'org/demo');
+    await userEvent.type(screen.getByPlaceholderText('classifier:deberta'), 'demo:1');
+    await userEvent.click(decisionMode());
+
+    expect(screen.getByPlaceholderText('microsoft/deberta-v3-base or /local/path')).toHaveValue('org/demo');
+    expect(screen.getByPlaceholderText('classifier:deberta')).toHaveValue('demo:1');
+  });
+
+  it('keeps the llama.cpp model path and alias when switching modes in AddInstanceModal', async () => {
+    render(<AddInstanceModal hostId="h1" hostName="host" onClose={vi.fn()} onCreate={vi.fn()} />);
+
+    await userEvent.type(screen.getByPlaceholderText('/path/to/model.gguf'), '/models/demo.gguf');
+    await userEvent.type(screen.getByPlaceholderText('model-name:size'), 'demo:1');
+    await userEvent.click(screen.getByRole('button', { name: /Embedding/ }));
+
+    expect(screen.getByPlaceholderText('/path/to/model.gguf')).toHaveValue('/models/demo.gguf');
+    expect(screen.getByPlaceholderText('model-name:size')).toHaveValue('demo:1');
+  });
+
   it('creates a llama.cpp decision instance with its mmproj', async () => {
     const onCreate = vi.fn().mockResolvedValue(undefined);
     render(<AddInstanceModal hostId="h1" hostName="host" onClose={vi.fn()} onCreate={onCreate} />);

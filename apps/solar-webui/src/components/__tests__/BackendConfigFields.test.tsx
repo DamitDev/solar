@@ -139,3 +139,89 @@ describe('BackendConfigFields backend selection', () => {
     expect(input.validity.rangeUnderflow).toBe(false);
   });
 });
+
+describe('BackendConfigFields mode switching', () => {
+  it('keeps model_id and alias when switching HuggingFace modes', async () => {
+    const onChange = vi.fn();
+    render(
+      <BackendConfigFields
+        value={{
+          backend_type: 'huggingface_causal',
+          model_id: 'org/model',
+          alias: 'model:1',
+          max_length: 4096,
+          trust_remote_code: true,
+        }}
+        onChange={onChange}
+        showAlias
+        showModelFields
+      />,
+    );
+
+    await userEvent.click(screen.getByRole('button', { name: /Decision/ }));
+
+    const next = onChange.mock.calls[0][0];
+    expect(next).toEqual(
+      expect.objectContaining({
+        backend_type: 'huggingface_decision',
+        model_id: 'org/model',
+        alias: 'model:1',
+        decision_config: '',
+        trust_remote_code: false,
+      }),
+    );
+    expect(next.max_length).toBeUndefined();
+  });
+
+  it('keeps the llama.cpp model path and alias when switching modes', async () => {
+    const onChange = vi.fn();
+    render(
+      <BackendConfigFields
+        value={{
+          backend_type: 'llamacpp',
+          model_type: 'llm',
+          model: '/models/model.gguf',
+          alias: 'model:1',
+          mmproj: '/models/mmproj.gguf',
+          chat_template_kwargs: '{"enable_thinking":true}',
+        }}
+        onChange={onChange}
+        showAlias
+        showModelFields
+      />,
+    );
+
+    await userEvent.click(screen.getByRole('button', { name: /Embedding/ }));
+
+    const next = onChange.mock.calls[0][0];
+    expect(next).toEqual(
+      expect.objectContaining({
+        backend_type: 'llamacpp',
+        model_type: 'embedding',
+        model: '/models/model.gguf',
+        alias: 'model:1',
+      }),
+    );
+    expect(next.mmproj).toBe('');
+    expect(next.chat_template_kwargs).toBe('');
+  });
+
+  it('clears the previous backend model_id and alias when switching backends', async () => {
+    const onChange = vi.fn();
+    render(
+      <BackendConfigFields
+        value={{ backend_type: 'huggingface_causal', model_id: 'org/model', alias: 'model:1' }}
+        onChange={onChange}
+        showAlias
+        showModelFields
+      />,
+    );
+
+    await userEvent.click(screen.getByRole('button', { name: /llama\.cpp/ }));
+
+    const next = onChange.mock.calls[0][0];
+    expect(next.backend_type).toBe('llamacpp');
+    expect(next.model_id).toBeUndefined();
+    expect(next.alias).toBe('');
+  });
+});

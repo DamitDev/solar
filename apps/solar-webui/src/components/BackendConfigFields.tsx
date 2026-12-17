@@ -132,7 +132,21 @@ export function BackendConfigFields({
     } else {
       setHuggingFaceMode(mode as HuggingFaceMode);
     }
-    onChange(getDefaultConfig(primaryBackend, mode, forIntent));
+    // Switching modes on the same backend keeps the model identity (and the
+    // alias an instance will be served under); mode-specific settings reset to
+    // that mode's defaults. Switching the backend itself still clears them
+    // because the backends' input sets differ.
+    const preserved: Record<string, any> = {};
+    const identityFields =
+      primaryBackend === 'huggingface'
+        ? ['model_id', 'model_source', 'file_filters', 'alias']
+        : ['model', 'model_source', 'model_file', 'file_filters', 'alias'];
+    for (const field of identityFields) {
+      if (field in value && value[field] !== undefined) {
+        preserved[field] = value[field];
+      }
+    }
+    onChange({ ...getDefaultConfig(primaryBackend, mode, forIntent), ...preserved });
     setLabelsInput('');
   };
 
