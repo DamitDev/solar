@@ -997,7 +997,8 @@ class OpenAIGateway:
             data_base64 = asset.get("data_base64")
             if not isinstance(fmt, str) or not fmt:
                 raise SystemOneAssetConflictError(f"asset {ref!r} is missing a format")
-            if fmt.strip().lower() not in ("png", "jpeg", "jpg"):
+            image_format = fmt.strip().lower()
+            if image_format not in ("png", "jpeg", "jpg"):
                 raise SystemOneAssetConflictError(
                     f"unsupported asset format {fmt!r} for asset {ref!r}"
                 )
@@ -1006,7 +1007,7 @@ class OpenAIGateway:
                     f"asset {ref!r} is missing data_base64"
                 )
             markers[ref] = f"[image {len(images) + 1}]"
-            images.append(f"data:image/{fmt};base64,{data_base64}")
+            images.append(f"data:image/{image_format};base64,{data_base64}")
 
         updated = {key: value for key, value in data.items() if key != "assets"}
         if images:

@@ -379,7 +379,6 @@ class ServerState:
         decision_config: str | None = None,
     ):
         """Load the model based on type."""
-        from transformers import AutoTokenizer
 
         self.model_id = model_id
         self.model_type = model_type
@@ -402,17 +401,20 @@ class ServerState:
         logger.info(f"Device: {self.device}")
         logger.info(f"Dtype: {model_dtype}")
 
-        # Load tokenizer
-        tokenizer = AutoTokenizer.from_pretrained(
-            model_id,
-            trust_remote_code=trust_remote_code,
-        )
+        # Load tokenizer (decision models try AutoProcessor first, below)
+        if model_type != "decision":
+            from transformers import AutoTokenizer
 
-        # Ensure pad token exists
-        if tokenizer.pad_token is None:
-            tokenizer.pad_token = tokenizer.eos_token
+            tokenizer = AutoTokenizer.from_pretrained(
+                model_id,
+                trust_remote_code=trust_remote_code,
+            )
 
-        self.tokenizer = tokenizer
+            # Ensure pad token exists
+            if tokenizer.pad_token is None:
+                tokenizer.pad_token = tokenizer.eos_token
+
+            self.tokenizer = tokenizer
 
         # Load model based on type
         if model_type == "causal":
@@ -533,16 +535,26 @@ class ServerState:
             )
 
         elif model_type == "decision":
-            from transformers import AutoProcessor
+            from transformers import AutoProcessor, AutoTokenizer
             from transformers.decision import DecisionConfig
             from transformers.pipelines import DecisionPipeline
             from transformers.processing_utils import ProcessorMixin
 
+            # AutoProcessor itself falls back to the tokenizer when the repo
+            # has no processor class, so a standalone tokenizer is only loaded
+            # when AutoProcessor cannot resolve the checkpoint at all: a
+            # checkpoint that ships only a processor must still load.
             try:
                 processor = AutoProcessor.from_pretrained(
                     model_id, trust_remote_code=trust_remote_code
                 )
             except (ImportError, KeyError, OSError, ValueError):
+                tokenizer = AutoTokenizer.from_pretrained(
+                    model_id, trust_remote_code=trust_remote_code
+                )
+                # Ensure pad token exists
+                if tokenizer.pad_token is None:
+                    tokenizer.pad_token = tokenizer.eos_token
                 processor = tokenizer
             self.processor = processor
             self.tokenizer = getattr(processor, "tokenizer", processor)

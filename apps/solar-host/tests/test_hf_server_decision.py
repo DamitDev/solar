@@ -486,12 +486,14 @@ def _load_decision_state(
     processor: _FakeProcessor | None = None,
     processor_error: Exception | None = None,
     processor_result=None,
+    tokenizer: _FakeTokenizer | None = None,
+    tokenizer_error: Exception | None = None,
     decision_config: str | None = None,
     resolved_decision_config=None,
 ):
     import transformers
 
-    tokenizer = _FakeTokenizer()
+    tokenizer = tokenizer or _FakeTokenizer()
     if processor_error is not None:
 
         def _raise_processor(*args, **kwargs):
@@ -511,9 +513,20 @@ def _load_decision_state(
             "from_pretrained",
             lambda *args, **kwargs: processor,
         )
-    monkeypatch.setattr(
-        transformers.AutoTokenizer, "from_pretrained", lambda *args, **kwargs: tokenizer
-    )
+    if tokenizer_error is not None:
+
+        def _raise_tokenizer(*args, **kwargs):
+            raise tokenizer_error
+
+        monkeypatch.setattr(
+            transformers.AutoTokenizer, "from_pretrained", _raise_tokenizer
+        )
+    else:
+        monkeypatch.setattr(
+            transformers.AutoTokenizer,
+            "from_pretrained",
+            lambda *args, **kwargs: tokenizer,
+        )
 
     model = _FakeModel()
     state = hf.ServerState()
@@ -614,6 +627,42 @@ def test_the_decision_load_branch_falls_back_to_the_tokenizer(monkeypatch):
     assert pipeline_kwargs["tokenizer"] is tokenizer
     assert pipeline_kwargs["processor"] is None
     assert pipeline_kwargs["decision_config"] is None
+
+
+def test_the_decision_load_branch_loads_through_autoprocessor_when_no_tokenizer_ships(
+    monkeypatch,
+):
+    tokenizer = _FakeTokenizer()
+    processor = _FakeProcessor(tokenizer, image_processor=object())
+    state, _, _, _, pipeline_kwargs, _ = _load_decision_state(
+        monkeypatch,
+        processor=processor,
+        tokenizer_error=OSError("no standalone tokenizer"),
+    )
+
+    assert state.processor is processor
+    assert state.tokenizer is tokenizer
+    assert pipeline_kwargs["tokenizer"] is tokenizer
+    assert pipeline_kwargs["processor"] is processor
+
+
+def test_the_decision_load_branch_pad_token_fallback_applies_to_the_tokenizer(
+    monkeypatch,
+):
+    class _PadlessTokenizer(_FakeTokenizer):
+        pad_token = None
+
+    tokenizer = _PadlessTokenizer()
+    state, _, _, _, pipeline_kwargs, _ = _load_decision_state(
+        monkeypatch,
+        processor_error=OSError("no processor"),
+        tokenizer=tokenizer,
+    )
+
+    assert tokenizer.pad_token == "</s>"
+    assert state.processor is tokenizer
+    assert state.tokenizer is tokenizer
+    assert pipeline_kwargs["tokenizer"] is tokenizer
 
 
 def test_the_decision_load_branch_adopts_the_pipelines_resolved_config(monkeypatch):

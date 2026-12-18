@@ -268,6 +268,24 @@ def test_llamacpp_malformed_assets_are_rejected(assets):
         OpenAIGateway._upstream_body(_entry(), data, endpoint="/v1/systemone")
 
 
+@pytest.mark.parametrize(
+    ("fmt", "expected"),
+    [
+        ("PNG", "data:image/png;base64,AQ=="),
+        (" jpeg ", "data:image/jpeg;base64,AQ=="),
+        ("JPG", "data:image/jpg;base64,AQ=="),
+    ],
+)
+def test_llamacpp_asset_format_is_normalized_in_the_data_url(fmt, expected):
+    data = _payload(
+        assets={REF_A: {"type": "image", "format": fmt, "data_base64": "AQ=="}}
+    )
+
+    body, _ = OpenAIGateway._upstream_body(_entry(), data, endpoint="/v1/systemone")
+
+    assert body["images"] == [expected]
+
+
 def test_llamacpp_deeply_nested_state_is_translated_without_recursion_error():
     depth = 1200
     nested = REF_A
