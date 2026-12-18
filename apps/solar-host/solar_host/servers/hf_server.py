@@ -1285,7 +1285,9 @@ async def systemone(
 
     try:
         safe_assets = (
-            sanitize_systemone_assets(request.assets) if request.assets else {}
+            await asyncio.to_thread(sanitize_systemone_assets, request.assets)
+            if request.assets
+            else {}
         )
     except ValueError as error:
         raise HTTPException(

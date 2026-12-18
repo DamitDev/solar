@@ -3276,6 +3276,7 @@ _PATH_RESOLVED_KEYS: frozenset[str] = frozenset(
         "spec_draft_model",
         "encoder",
         "diar_model",
+        "decision_config",
     }
 )
 

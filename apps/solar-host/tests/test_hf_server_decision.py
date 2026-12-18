@@ -384,6 +384,37 @@ async def test_decision_inference_runs_off_the_event_loop_thread():
 
 
 @pytest.mark.anyio
+async def test_asset_sanitization_runs_off_the_event_loop_thread(monkeypatch):
+    worker_threads: list[int] = []
+    real_sanitize = hf.sanitize_systemone_assets
+
+    def _recording_sanitize(assets):
+        worker_threads.append(threading.get_ident())
+        return real_sanitize(assets)
+
+    monkeypatch.setattr(hf, "sanitize_systemone_assets", _recording_sanitize)
+    assets = {
+        "img-1": {
+            "type": "image",
+            "format": "png",
+            "data_base64": VALID_PNG_B64,
+        }
+    }
+    main_thread = threading.get_ident()
+    pipeline = _FakeDecisionPipeline()
+    hf.state.pipeline = pipeline
+
+    await hf.systemone(
+        _request(state="Is <img-1> a receipt for a refund?", assets=assets)
+    )
+
+    assert worker_threads and worker_threads[0] != main_thread
+    assert pipeline.calls[0]["assets"]["img-1"]["data_base64"] == (
+        f"data:image/png;base64,{VALID_PNG_B64}"
+    )
+
+
+@pytest.mark.anyio
 async def test_a_non_decision_model_is_refused():
     hf.state.model_type = "causal"
 

@@ -388,9 +388,11 @@ def _resolve_huggingface_decision_config(
     try:
         resolved.relative_to(resolved_base)
     except ValueError as exc:
-        raise ValueError(
-            "decision_config must stay inside the model directory: " f"{value!r}"
-        ) from exc
+        message = "decision_config must stay inside the model directory: " f"{value!r}"
+        if strict:
+            raise ValueError(message) from exc
+        logger.warning("%s", message)
+        return
     if not resolved.is_file():
         message = f"Cannot resolve decision_config '{value}' inside {resolved_base}"
         if strict:

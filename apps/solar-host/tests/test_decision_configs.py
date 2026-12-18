@@ -1,5 +1,7 @@
 """Tests for the decision-model configuration models and capabilities."""
 
+import logging
+
 import pytest
 from pydantic import TypeAdapter
 
@@ -132,6 +134,31 @@ def test_relative_decision_config_cannot_escape_the_model_directory(tmp_path):
                 "decision_config": "../outside.json",
             }
         )
+
+
+def test_relative_decision_config_escape_keeps_config_when_not_strict(tmp_path, caplog):
+    """A config reload must warn instead of dropping the whole instance."""
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    (tmp_path / "outside.json").write_text("{}", encoding="utf-8")
+
+    with caplog.at_level(logging.WARNING, logger="solar_host.config"):
+        parsed = parse_instance_config(
+            {
+                "backend_type": "huggingface_decision",
+                "model_id": str(model_dir),
+                "alias": "decision:demo",
+                "decision_config": "../outside.json",
+            },
+            strict=False,
+        )
+
+    assert isinstance(parsed, HuggingFaceDecisionConfig)
+    assert parsed.decision_config == "../outside.json"
+    assert any(
+        "stay inside the model directory" in record.getMessage()
+        for record in caplog.records
+    )
 
 
 def test_llamacpp_accepts_the_decision_model_type():
