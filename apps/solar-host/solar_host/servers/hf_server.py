@@ -275,7 +275,8 @@ def _load_decision_model(
     A checkpoint that ships its decision head next to its weights loads
     through the class ``decision_model_class`` detects (for example
     ``JevForDecision``), because ``AutoModelForDecision`` alone only maps a
-    few text backbones; any other chat model loads through its own
+    few text backbones; a multimodal ``model_type`` loads through
+    ``AutoModelForMultimodalLM``; any other chat model loads through its own
     architecture and the decision pipeline scores options by the next-token
     logits of their labels.
     """
@@ -295,6 +296,14 @@ def _load_decision_model(
         return decision_cls.from_pretrained(model_id, **model_kwargs)
 
     config = AutoConfig.from_pretrained(model_id, trust_remote_code=trust_remote_code)
+    from transformers.models.auto.modeling_auto import (
+        MODEL_FOR_MULTIMODAL_LM_MAPPING_NAMES,
+    )
+
+    if getattr(config, "model_type", None) in MODEL_FOR_MULTIMODAL_LM_MAPPING_NAMES:
+        from transformers import AutoModelForMultimodalLM
+
+        return AutoModelForMultimodalLM.from_pretrained(model_id, **model_kwargs)
     architectures = getattr(config, "architectures", None) or []
     if architectures:
         import transformers

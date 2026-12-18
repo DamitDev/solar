@@ -20,6 +20,7 @@ from transformers.processing_utils import ProcessorMixin
 
 import solar_host.servers.hf_server as hf
 from solar_host.backends.huggingface import HuggingFaceRunner
+from solar_host.servers.decision_assets import sanitize_decision_error
 
 QUESTIONS = {
     "tone": {
@@ -349,6 +350,18 @@ async def test_pipeline_errors_do_not_echo_base64_payloads(caplog):
     assert "[redacted]" in excinfo.value.detail
     log_text = "\n".join(record.getMessage() for record in caplog.records)
     assert "A" * 64 not in log_text
+
+
+def test_sanitize_decision_error_keeps_long_paths_and_model_ids():
+    model_id = "org/verylongmodelnamewithoutseparators000000000000000000000000000"
+    path = "/srv/models/verylongcheckpointdirectorynamewithoutdashes/checkpoint/0001"
+
+    message = sanitize_decision_error(
+        ValueError(f"Could not load {model_id} from {path}")
+    )
+
+    assert model_id in message
+    assert path in message
 
 
 @pytest.mark.anyio
@@ -958,6 +971,47 @@ def test_load_decision_model_falls_back_to_the_checkpoint_architecture(monkeypat
     assert result is sentinel
     assert config_calls == [("/models/plain", {"trust_remote_code": True})]
     assert model_calls == [("/models/plain", {"dtype": "float32"})]
+
+
+def test_load_decision_model_uses_multimodal_lm_for_a_multimodal_config(monkeypatch):
+    import transformers
+
+    sentinel = object()
+    calls: list[tuple] = []
+    monkeypatch.setattr(
+        "transformers.cli.serving.utils.decision_model_class",
+        lambda model_id: None,
+    )
+    monkeypatch.setattr(
+        transformers.AutoConfig,
+        "from_pretrained",
+        staticmethod(
+            lambda *args, **kwargs: SimpleNamespace(
+                model_type="llava", architectures=[]
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        transformers.AutoModelForMultimodalLM,
+        "from_pretrained",
+        staticmethod(
+            lambda model_id, **kwargs: calls.append((model_id, kwargs)) or sentinel
+        ),
+    )
+    monkeypatch.setattr(
+        transformers.AutoModelForCausalLM,
+        "from_pretrained",
+        staticmethod(
+            lambda *args, **kwargs: pytest.fail("must not fall back to the causal LM")
+        ),
+    )
+
+    result = hf._load_decision_model(
+        "/models/multimodal", {"dtype": "float32"}, trust_remote_code=True
+    )
+
+    assert result is sentinel
+    assert calls == [("/models/multimodal", {"dtype": "float32"})]
 
 
 def test_load_decision_model_falls_back_to_causal_lm_without_an_architecture(

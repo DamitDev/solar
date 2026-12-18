@@ -158,14 +158,16 @@ def sanitize_systemone_assets(
 
 
 _DATA_URL_PAYLOAD = re.compile(r"(data:image/[A-Za-z0-9.+-]+;base64,)[A-Za-z0-9+/=]+")
-_LONG_BASE64_RUN = re.compile(r"[A-Za-z0-9+/]{64,}={0,2}")
+# Require the data-URI marker: a bare run of letters, digits and slashes is more
+# likely a long path or model id than an image payload.
+_LONG_BASE64_RUN = re.compile(r"(base64,)[A-Za-z0-9+/]{64,}={0,2}")
 
 
 def sanitize_decision_error(error: BaseException, limit: int = 500) -> str:
     """Bound an error message and redact image payloads before logging/returning."""
     text = str(error)
     text = _DATA_URL_PAYLOAD.sub(r"\1[redacted]", text)
-    text = _LONG_BASE64_RUN.sub("[redacted]", text)
+    text = _LONG_BASE64_RUN.sub(r"\1[redacted]", text)
     if len(text) > limit:
         text = text[: limit - 3] + "..."
     return text
