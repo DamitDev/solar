@@ -344,6 +344,18 @@ def test_llamacpp_assets_conflicting_with_a_native_media_field_are_rejected(
         OpenAIGateway._upstream_body(_entry(), data, endpoint="/v1/systemone")
 
 
+@pytest.mark.parametrize("native_field", ["files", "images", "audio"])
+def test_llamacpp_empty_native_media_fields_do_not_conflict_with_assets(
+    native_field,
+):
+    data = _payload(**{native_field: []})
+
+    body, _ = OpenAIGateway._upstream_body(_entry(), data, endpoint="/v1/systemone")
+
+    assert "assets" not in body
+    assert body["images"] == IMAGES
+
+
 def test_huggingface_decision_receives_assets_as_is():
     data = _payload()
     entry = _entry(backend_type="huggingface_decision")

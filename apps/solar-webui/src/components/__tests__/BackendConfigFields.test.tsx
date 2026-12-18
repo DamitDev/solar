@@ -2,6 +2,7 @@ import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { BackendConfigFields } from '@/components/BackendConfigFields';
+import { stripEmptyOptionalFields } from '@/lib/backendConfig';
 
 const sglangButton = () => screen.getByRole('button', { name: /SGLang/ });
 const vllmButton = () => screen.getByRole('button', { name: /vLLM/ });
@@ -202,8 +203,79 @@ describe('BackendConfigFields mode switching', () => {
         alias: 'model:1',
       }),
     );
-    expect(next.mmproj).toBe('');
+    // mmproj is shared by the projector-rendering modes, so the switch keeps
+    // it in the form and stripEmptyOptionalFields drops it at submit.
+    expect(next.mmproj).toBe('/models/mmproj.gguf');
+    expect(stripEmptyOptionalFields(next)).not.toHaveProperty('mmproj');
     expect(next.chat_template_kwargs).toBe('');
+  });
+
+  it('keeps the llama.cpp mmproj when switching from llm to decision', async () => {
+    const onChange = vi.fn();
+    render(
+      <BackendConfigFields
+        value={{
+          backend_type: 'llamacpp',
+          model_type: 'llm',
+          model: '/models/model.gguf',
+          alias: 'model:1',
+          mmproj: '/models/mmproj.gguf',
+          mmproj_offload: false,
+        }}
+        onChange={onChange}
+        showAlias
+        showModelFields
+      />,
+    );
+
+    await userEvent.click(screen.getByRole('button', { name: /Decision/ }));
+
+    const next = onChange.mock.calls[0][0];
+    expect(next).toEqual(
+      expect.objectContaining({
+        backend_type: 'llamacpp',
+        model_type: 'decision',
+        model: '/models/model.gguf',
+        alias: 'model:1',
+        mmproj: '/models/mmproj.gguf',
+        mmproj_offload: false,
+      }),
+    );
+    expect(stripEmptyOptionalFields(next)).toMatchObject({
+      mmproj: '/models/mmproj.gguf',
+      mmproj_offload: false,
+    });
+  });
+
+  it('strips the preserved mmproj for embedding and reranker at submit', async () => {
+    const onChange = vi.fn();
+    render(
+      <BackendConfigFields
+        value={{
+          backend_type: 'llamacpp',
+          model_type: 'llm',
+          model: '/models/model.gguf',
+          mmproj: '/models/mmproj.gguf',
+          mmproj_offload: false,
+        }}
+        onChange={onChange}
+        showModelFields
+      />,
+    );
+
+    await userEvent.click(screen.getByRole('button', { name: /Embedding/ }));
+    const embeddingSwitch = onChange.mock.calls[0][0];
+    expect(embeddingSwitch.mmproj).toBe('/models/mmproj.gguf');
+    const embedding = stripEmptyOptionalFields(embeddingSwitch);
+    expect(embedding).not.toHaveProperty('mmproj');
+    expect(embedding).not.toHaveProperty('mmproj_offload');
+
+    await userEvent.click(screen.getByRole('button', { name: /Reranker/ }));
+    const rerankerSwitch = onChange.mock.calls[1][0];
+    expect(rerankerSwitch.mmproj).toBe('/models/mmproj.gguf');
+    const reranker = stripEmptyOptionalFields(rerankerSwitch);
+    expect(reranker).not.toHaveProperty('mmproj');
+    expect(reranker).not.toHaveProperty('mmproj_offload');
   });
 
   it('clears the previous backend model_id and alias when switching backends', async () => {

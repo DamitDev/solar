@@ -83,6 +83,12 @@ def _b64(data: bytes) -> str:
     return base64.b64encode(data).decode("ascii")
 
 
+def _wrapped_b64(data: bytes) -> str:
+    encoded = _b64(data)
+    lines = [encoded[index : index + 20] for index in range(0, len(encoded), 20)]
+    return "\r\n".join(lines)
+
+
 PNG = _png_bytes()
 JPEG = _jpeg_bytes()
 
@@ -114,6 +120,7 @@ VALIDATE_CASES = [
     pytest.param("jpg", _b64(JPEG), id="jpg-alias"),
     pytest.param(" PNG ", _b64(PNG), id="format-is-stripped-and-lowercased"),
     pytest.param("png", f"  {_b64(PNG)}\n", id="payload-is-stripped"),
+    pytest.param("png", _wrapped_b64(PNG), id="wrapped-base64-payload"),
     pytest.param(None, _b64(PNG), id="missing-format"),
     pytest.param(b"png", _b64(PNG), id="non-string-format"),
     pytest.param("gif", _b64(PNG), id="unsupported-format"),
@@ -147,6 +154,15 @@ def test_validate_systemone_image_matches_the_host(format_value, data_base64):
     assert _outcome(
         systemone_assets.validate_systemone_image, format_value, data_base64
     ) == _outcome(host_assets.validate_systemone_image, format_value, data_base64)
+
+
+def test_wrapped_base64_payload_is_accepted_and_canonicalized():
+    wrapped = _wrapped_b64(PNG)
+    assert "\r\n" in wrapped
+
+    expected = ("png", _b64(PNG))
+    assert systemone_assets.validate_systemone_image("png", wrapped) == expected
+    assert host_assets.validate_systemone_image("png", wrapped) == expected
 
 
 DIMENSION_CASES = [

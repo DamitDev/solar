@@ -161,6 +161,21 @@ async def test_assets_are_validated_and_forwarded_as_safe_data_urls():
     assert hf.state.pipeline.calls[0]["state"] == "Is <img-1> a receipt for a refund?"
 
 
+@pytest.mark.anyio
+async def test_a_wrapped_base64_asset_is_canonicalized_into_a_data_url():
+    wrapped = "\r\n".join(
+        VALID_PNG_B64[i : i + 16] for i in range(0, len(VALID_PNG_B64), 16)
+    )
+    assets = {"img-1": {"type": "image", "format": "png", "data_base64": wrapped}}
+    await hf.systemone(
+        _request(state="Is <img-1> a receipt for a refund?", assets=assets)
+    )
+
+    assert hf.state.pipeline.calls[0]["assets"]["img-1"]["data_base64"] == (
+        f"data:image/png;base64,{VALID_PNG_B64}"
+    )
+
+
 @pytest.mark.parametrize(
     "asset",
     [

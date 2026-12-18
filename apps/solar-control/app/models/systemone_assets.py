@@ -28,6 +28,8 @@ _JPEG_SOF_MARKERS = frozenset(
     marker for marker in range(0xC0, 0xD0) if marker not in (0xC4, 0xC8, 0xCC)
 )
 
+_ASCII_WHITESPACE = str.maketrans("", "", " \t\r\n\v\f")
+
 
 def normalize_image_format(value: object) -> str:
     """Normalize an asset format to the canonical ``png``/``jpeg`` value."""
@@ -97,7 +99,11 @@ def validate_systemone_image(
     image_format = normalize_image_format(format_value)
     if not isinstance(data_base64, str) or not data_base64.strip():
         raise ValueError("asset 'data_base64' must be a non-empty base64 string")
-    encoded = data_base64.strip()
+    # transformers' ``load_image`` decodes the payload with
+    # ``base64.decodebytes``, which ignores whitespace, so a wrapped payload
+    # is valid there. Strip ASCII whitespace before the strict decode; the
+    # magic-byte and dimension checks below still guarantee a valid image.
+    encoded = data_base64.translate(_ASCII_WHITESPACE)
     try:
         decoded = base64.b64decode(encoded, validate=True)
     except (binascii.Error, ValueError) as error:

@@ -189,7 +189,7 @@ class SystemOneRequest(BaseModel):
     def reject_native_media_conflict(self) -> "SystemOneRequest":
         extra = self.model_extra or {}
         if self.assets and any(
-            extra.get(field) is not None for field in ("files", "images", "audio")
+            extra.get(field) for field in ("files", "images", "audio")
         ):
             raise ValueError(
                 "cannot combine 'assets' with native llama.cpp 'files', "

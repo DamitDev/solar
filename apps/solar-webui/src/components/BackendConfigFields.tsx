@@ -140,7 +140,18 @@ export function BackendConfigFields({
     const identityFields =
       primaryBackend === 'huggingface'
         ? ['model_id', 'model_source', 'file_filters', 'alias']
-        : ['model', 'model_source', 'model_file', 'file_filters', 'alias'];
+        : [
+            'model',
+            'model_source',
+            'model_file',
+            'file_filters',
+            'alias',
+            // Shared by the two projector-rendering llama.cpp modes (llm and
+            // decision): stripEmptyOptionalFields drops them at submit for
+            // the modes that reject them.
+            'mmproj',
+            'mmproj_offload',
+          ];
     for (const field of identityFields) {
       if (field in value && value[field] !== undefined) {
         preserved[field] = value[field];

@@ -180,6 +180,19 @@ def test_system_one_state_accepts_object_and_array_values(state):
 
 
 @pytest.mark.anyio
+async def test_a_wrapped_base64_asset_is_accepted_and_forwarded_canonically():
+    encoded = base64.b64encode(PNG).decode()
+    wrapped = "\r\n".join(encoded[i : i + 16] for i in range(0, len(encoded), 16))
+    payload = _payload(
+        assets={"img-1": {"type": "image", "format": "png", "data_base64": wrapped}}
+    )
+    response, captured = await _call(payload, result=SUCCESS)
+
+    assert response is SUCCESS
+    assert captured["args"][2]["assets"]["img-1"]["data_base64"] == encoded
+
+
+@pytest.mark.anyio
 async def test_json_request_is_forwarded_with_the_system_one_contract():
     payload = _payload(
         assets={
@@ -780,6 +793,28 @@ def test_native_media_fields_conflicting_with_assets_are_rejected(
 
     assert response.status_code == 422
     assert route.await_count == 0
+
+
+@pytest.mark.parametrize(
+    "native_field",
+    ["files", "images", "audio"],
+)
+@pytest.mark.anyio
+async def test_empty_native_media_lists_do_not_conflict_with_assets(native_field):
+    payload = _payload(
+        assets={
+            "img-1": {
+                "type": "image",
+                "format": "png",
+                "data_base64": base64.b64encode(PNG).decode(),
+            }
+        },
+        **{native_field: []},
+    )
+    response, captured = await _call(payload, result=SUCCESS)
+
+    assert response is SUCCESS
+    assert captured["args"][2][native_field] == []
 
 
 def test_validation_errors_do_not_echo_asset_payloads():

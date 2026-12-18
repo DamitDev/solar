@@ -1011,9 +1011,7 @@ class OpenAIGateway:
 
         updated = {key: value for key, value in data.items() if key != "assets"}
         if images:
-            if any(
-                updated.get(key) is not None for key in ("images", "files", "audio")
-            ):
+            if any(updated.get(key) for key in ("images", "files", "audio")):
                 raise SystemOneAssetConflictError(
                     "cannot combine 'assets' with native 'images', 'files' or "
                     "'audio' fields"
