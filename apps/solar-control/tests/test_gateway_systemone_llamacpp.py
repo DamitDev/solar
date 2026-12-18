@@ -311,46 +311,21 @@ def test_llamacpp_native_media_fields_pass_through_untouched():
     assert "assets" not in body
 
 
-def test_llamacpp_assets_conflicting_with_all_native_media_fields_are_rejected():
-    data = _payload(
-        files=["data:image/png;base64,native-file"],
-        images=["data:image/jpeg;base64,native-image"],
-        audio=["data:audio/wav;base64,native-audio"],
-    )
-
-    with pytest.raises(SystemOneAssetConflictError):
-        OpenAIGateway._upstream_body(_entry(), data, endpoint="/v1/systemone")
-
-
 @pytest.mark.parametrize(
     ("native_field", "native_value"),
     [
         ("files", ["data:image/png;base64,native-file"]),
+        ("images", ["data:image/jpeg;base64,native-image"]),
         ("audio", ["data:audio/wav;base64,native-audio"]),
     ],
 )
-def test_llamacpp_native_fields_stay_untouched_while_assets_convert(
+def test_llamacpp_assets_conflicting_with_a_native_media_field_are_rejected(
     native_field, native_value
 ):
     data = _payload(**{native_field: native_value})
 
-    body, _ = OpenAIGateway._upstream_body(_entry(), data, endpoint="/v1/systemone")
-
-    assert body[native_field] == native_value
-    assert body["images"] == IMAGES
-    assert "assets" not in body
-    assert body["state"] == "Compare [image 1] with [image 2]."
-
-
-def test_llamacpp_assets_use_a_free_alias_when_native_images_exist():
-    data = _payload(images=["data:image/png;base64,native-image"])
-
-    body, _ = OpenAIGateway._upstream_body(_entry(), data, endpoint="/v1/systemone")
-
-    assert body["images"] == ["data:image/png;base64,native-image"]
-    assert body["files"] == IMAGES
-    assert "assets" not in body
-    assert body["state"] == "Compare [image 1] with [image 2]."
+    with pytest.raises(SystemOneAssetConflictError):
+        OpenAIGateway._upstream_body(_entry(), data, endpoint="/v1/systemone")
 
 
 def test_huggingface_decision_receives_assets_as_is():

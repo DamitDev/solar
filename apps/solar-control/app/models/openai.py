@@ -171,7 +171,7 @@ class SystemOneRequest(BaseModel):
     model: str
     state: str | dict[str, Any] | list[Any]
     questions: dict[str, dict[str, Any]] = Field(..., min_length=1, max_length=64)
-    assets: dict[str, SystemOneAsset] | None = Field(default=None, max_length=4)
+    assets: dict[str, SystemOneAsset] | None = None
 
     @field_validator("assets")
     @classmethod
@@ -188,12 +188,12 @@ class SystemOneRequest(BaseModel):
     @model_validator(mode="after")
     def reject_native_media_conflict(self) -> "SystemOneRequest":
         extra = self.model_extra or {}
-        if self.assets and all(
+        if self.assets and any(
             extra.get(field) is not None for field in ("files", "images", "audio")
         ):
             raise ValueError(
                 "cannot combine 'assets' with native llama.cpp 'files', "
-                "'images' and 'audio' media fields"
+                "'images' or 'audio' media fields"
             )
         return self
 

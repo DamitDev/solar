@@ -647,27 +647,39 @@ def test_asset_images_over_16_mib_are_rejected(monkeypatch):
     assert route.await_count == 0
 
 
-def test_asset_count_is_bounded_and_reference_keys_must_be_non_empty():
+def test_asset_count_is_not_capped_and_reference_keys_must_be_non_empty():
     route = AsyncMock(return_value=SUCCESS)
     valid = {
         "type": "image",
         "format": "png",
         "data_base64": base64.b64encode(PNG).decode(),
     }
-    too_many = {f"img-{i}": valid for i in range(5)}
+    many = {f"img-{i}": valid for i in range(5)}
     with (
         patch.object(openai_routes.gateway, "route_request", route),
         TestClient(_app()) as client,
     ):
-        response = client.post("/v1/systemone", json=_payload(assets=too_many))
+        response = client.post("/v1/systemone", json=_payload(assets=many))
         empty_key = client.post("/v1/systemone", json=_payload(assets={"": valid}))
 
-    assert response.status_code == 422
+    assert response.status_code == 200
+    assert route.await_args is not None
+    assert route.await_args.args[2]["assets"] == many
     assert empty_key.status_code == 422
-    assert route.await_count == 0
+    assert route.await_count == 1
 
 
-def test_native_media_fields_conflicting_with_assets_are_rejected():
+@pytest.mark.parametrize(
+    ("native_field", "native_value"),
+    [
+        ("files", ["data:image/png;base64,AA=="]),
+        ("images", ["data:image/png;base64,AA=="]),
+        ("audio", ["data:audio/wav;base64,AA=="]),
+    ],
+)
+def test_native_media_fields_conflicting_with_assets_are_rejected(
+    native_field, native_value
+):
     route = AsyncMock(return_value=SUCCESS)
     payload = _payload(
         assets={
@@ -677,9 +689,7 @@ def test_native_media_fields_conflicting_with_assets_are_rejected():
                 "data_base64": base64.b64encode(PNG).decode(),
             }
         },
-        files=["data:image/png;base64,AA=="],
-        images=["data:image/png;base64,AA=="],
-        audio=["data:audio/wav;base64,AA=="],
+        **{native_field: native_value},
     )
     with (
         patch.object(openai_routes.gateway, "route_request", route),

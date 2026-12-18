@@ -966,9 +966,9 @@ class OpenAIGateway:
         and places them before the state without supporting asset-reference
         placeholders. Build the data URLs in request order and replace each
         reference inside the supported string fields with a positional
-        ``[image N]`` marker. Existing llama.cpp-native media fields are never
-        modified; if all three aliases are already occupied the request is
-        left for llama.cpp to validate.
+        ``[image N]`` marker. Mixing ``assets`` with any llama.cpp-native
+        media field is rejected: native media is placed before the converted
+        assets, so the positional markers would address the wrong image.
         """
         assets = data.get("assets")
         if not isinstance(assets, dict):
@@ -994,16 +994,14 @@ class OpenAIGateway:
 
         updated = {key: value for key, value in data.items() if key != "assets"}
         if images:
-            target_key = next(
-                (key for key in ("images", "files", "audio") if key not in updated),
-                None,
-            )
-            if target_key is None:
+            if any(
+                updated.get(key) is not None for key in ("images", "files", "audio")
+            ):
                 raise SystemOneAssetConflictError(
-                    "cannot combine 'assets' with native 'images', 'files' and "
+                    "cannot combine 'assets' with native 'images', 'files' or "
                     "'audio' fields"
                 )
-            updated[target_key] = images
+            updated["images"] = images
 
         if markers:
             ordered_refs = sorted(markers, key=len, reverse=True)
@@ -1527,12 +1525,12 @@ class OpenAIGateway:
         handles images.
 
         Host-reported capabilities are a precondition for the override: a
-        llama.cpp registry entry without them falls back to
-        ``_fallback_capabilities("llamacpp") == ["completion"]`` and keeps the
-        upstream advertisement, since ``RegistryEntry`` carries no model-type
-        marker to identify a decision GGUF. When neither upstream nor host
-        provides capabilities and the backend has no known fallback, return
-        ``None`` so the key stays absent instead of inventing ``completion``.
+        llama.cpp registry entry without them reaches this method with an
+        empty ``fallback_caps`` and keeps the upstream advertisement, since
+        ``RegistryEntry`` carries no model-type marker to identify a decision
+        GGUF. When upstream provides no capabilities either, that empty
+        fallback resolves to ``None`` so the key stays absent instead of
+        inventing ``completion``.
         """
         if instance.backend_type == "llamacpp" and "decision" in fallback_caps:
             return list(fallback_caps)
