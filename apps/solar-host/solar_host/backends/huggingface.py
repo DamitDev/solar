@@ -137,9 +137,17 @@ class HuggingFaceRunner(BackendRunner):
                     and isinstance(model_id, str)
                     and Path(model_id).is_dir()
                 ):
-                    candidate = (Path(model_id) / decision_config).resolve()
-                    if candidate.is_file():
-                        decision_config = str(candidate)
+                    model_dir = Path(model_id).resolve()
+                    candidate = (model_dir / decision_config).resolve()
+                    try:
+                        candidate.relative_to(model_dir)
+                    except ValueError:
+                        # Escaping path: leave the raw value unresolved, matching
+                        # config.py:_resolve_huggingface_decision_config.
+                        pass
+                    else:
+                        if candidate.is_file():
+                            decision_config = str(candidate)
                 cmd.extend(["--decision-config", decision_config])
         else:
             cmd.extend(["--max-length", str(getattr(config, "max_length", 4096))])

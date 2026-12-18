@@ -87,6 +87,28 @@ def test_the_decision_mode_resolves_a_relative_decision_config(tmp_path):
     )
 
 
+def test_the_decision_mode_promotes_only_in_dir_relative_decision_configs(tmp_path):
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    inside = model_dir / "decision.json"
+    inside.write_text("{}", encoding="utf-8")
+    (tmp_path / "outside.json").write_text("{}", encoding="utf-8")
+
+    inside_cmd = HuggingFaceRunner().build_command(
+        _hf_instance(model_id=str(model_dir), decision_config="decision.json")
+    )
+    escaping_cmd = HuggingFaceRunner().build_command(
+        _hf_instance(model_id=str(model_dir), decision_config="../outside.json")
+    )
+
+    assert inside_cmd[inside_cmd.index("--decision-config") + 1] == str(
+        inside.resolve()
+    )
+    assert (
+        escaping_cmd[escaping_cmd.index("--decision-config") + 1] == "../outside.json"
+    )
+
+
 @pytest.mark.parametrize("blank", ["", "   "])
 def test_the_decision_mode_omits_blank_decision_config(blank):
     cmd = HuggingFaceRunner().build_command(_hf_instance(decision_config=blank))
