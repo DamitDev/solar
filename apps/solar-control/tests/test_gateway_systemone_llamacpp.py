@@ -254,20 +254,18 @@ def test_llamacpp_placeholders_recurse_but_never_touch_object_keys():
         {"bad": {"type": "image", "format": "png"}},
         {"bad": {"type": "image", "format": "png", "data_base64": ""}},
         {"bad": {"type": "audio", "format": "wav", "data_base64": "AQ=="}},
+        {"bad": {"type": "image", "format": "gif", "data_base64": "AQ=="}},
         {
             "good": {"type": "image", "format": "png", "data_base64": "AQ=="},
             "bad": {"type": "image", "format": "png"},
         },
     ],
 )
-def test_llamacpp_malformed_assets_are_left_untouched(assets):
+def test_llamacpp_malformed_assets_are_rejected(assets):
     data = _payload(assets=assets)
 
-    body, _ = OpenAIGateway._upstream_body(_entry(), data, endpoint="/v1/systemone")
-
-    assert body is data
-    assert body["assets"] == assets
-    assert "images" not in body
+    with pytest.raises(SystemOneAssetConflictError):
+        OpenAIGateway._upstream_body(_entry(), data, endpoint="/v1/systemone")
 
 
 def test_llamacpp_deeply_nested_state_is_translated_without_recursion_error():

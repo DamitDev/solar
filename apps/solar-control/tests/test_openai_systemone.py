@@ -2,6 +2,7 @@
 
 import base64
 import json
+import threading
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -365,6 +366,86 @@ def test_multipart_derives_a_missing_asset_format(content_type, image, expected_
         "format": expected_format,
         "data_base64": base64.b64encode(image).decode(),
     }
+
+
+@pytest.mark.anyio
+async def test_systemone_base64_and_validation_work_runs_in_a_worker_thread():
+    payload = _payload(
+        assets={"img-1": {"type": "image", "format": "png", "part": "asset-0"}},
+    )
+    boundary = "systemone-boundary"
+    body = b"".join(
+        [
+            f"--{boundary}\r\n".encode(),
+            b'Content-Disposition: form-data; name="request"\r\n\r\n',
+            json.dumps(payload).encode(),
+            b"\r\n",
+            f"--{boundary}\r\n".encode(),
+            b'Content-Disposition: form-data; name="asset-0"; filename="asset-0"\r\n',
+            b"Content-Type: image/png\r\n\r\n",
+            PNG,
+            b"\r\n",
+            f"--{boundary}--\r\n".encode(),
+        ]
+    )
+
+    async def receive():
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/systemone",
+            "headers": [
+                (
+                    b"content-type",
+                    f"multipart/form-data; boundary={boundary}".encode(),
+                )
+            ],
+            "client": ("10.42.1.2", 1234),
+            "query_string": b"",
+        },
+        receive,
+    )
+
+    loop_thread = threading.get_ident()
+    encode_threads: list[int] = []
+    decode_threads: list[int] = []
+    validate_threads: list[int] = []
+    real_b64encode = base64.b64encode
+    real_b64decode = base64.b64decode
+    real_validate = SystemOneRequest.model_validate
+
+    def recording_b64encode(data, *args, **kwargs):
+        encode_threads.append(threading.get_ident())
+        return real_b64encode(data, *args, **kwargs)
+
+    def recording_b64decode(data, *args, **kwargs):
+        decode_threads.append(threading.get_ident())
+        return real_b64decode(data, *args, **kwargs)
+
+    def recording_validate(value, *args, **kwargs):
+        validate_threads.append(threading.get_ident())
+        return real_validate(value, *args, **kwargs)
+
+    with (
+        patch.object(base64, "b64encode", side_effect=recording_b64encode),
+        patch.object(base64, "b64decode", side_effect=recording_b64decode),
+        patch.object(
+            SystemOneRequest, "model_validate", side_effect=recording_validate
+        ),
+    ):
+        parsed = await openai_routes._parse_systemone_request(request)
+
+    assert parsed.assets is not None
+    assert parsed.assets["img-1"].data_base64 == base64.b64encode(PNG).decode()
+    assert len(encode_threads) == 2
+    assert len(decode_threads) == 1
+    assert len(validate_threads) == 1
+    assert loop_thread not in encode_threads
+    assert loop_thread not in decode_threads
+    assert loop_thread not in validate_threads
 
 
 def test_multipart_with_a_shared_image_part_is_a_400():

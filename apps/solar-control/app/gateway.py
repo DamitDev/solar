@@ -54,7 +54,11 @@ def _abandon_reason(exc: BaseException | None) -> str:
 
 
 class SystemOneAssetConflictError(ValueError):
-    """A System One request mixes conflicting native and assets media fields."""
+    """A System One asset cannot be translated for a llama.cpp target.
+
+    Raised when the request mixes ``assets`` with native llama.cpp media
+    fields or carries an asset that cannot be converted.
+    """
 
 
 class VirtualModelUnavailableError(ValueError):
@@ -968,7 +972,10 @@ class OpenAIGateway:
         reference inside the supported string fields with a positional
         ``[image N]`` marker. Mixing ``assets`` with any llama.cpp-native
         media field is rejected: native media is placed before the converted
-        assets, so the positional markers would address the wrong image.
+        assets, so the positional markers would address the wrong image. A
+        malformed or unsupported asset is rejected too instead of being
+        forwarded untranslated, which would let a llama.cpp target answer
+        text-only to an image question.
         """
         assets = data.get("assets")
         if not isinstance(assets, dict):
@@ -977,18 +984,27 @@ class OpenAIGateway:
         markers: dict[str, str] = {}
         for ref, asset in assets.items():
             if not isinstance(ref, str) or not ref or not isinstance(asset, dict):
-                return data
+                raise SystemOneAssetConflictError(
+                    "asset map keys must be non-empty strings and assets must "
+                    "be objects"
+                )
             asset_type = asset.get("type", "image")
             if asset_type not in (None, "", "image"):
-                return data
+                raise SystemOneAssetConflictError(
+                    f"unsupported asset type {asset_type!r} for asset {ref!r}"
+                )
             fmt = asset.get("format")
             data_base64 = asset.get("data_base64")
             if not isinstance(fmt, str) or not fmt:
-                return data
+                raise SystemOneAssetConflictError(f"asset {ref!r} is missing a format")
             if fmt.strip().lower() not in ("png", "jpeg", "jpg"):
-                return data
+                raise SystemOneAssetConflictError(
+                    f"unsupported asset format {fmt!r} for asset {ref!r}"
+                )
             if not isinstance(data_base64, str) or not data_base64:
-                return data
+                raise SystemOneAssetConflictError(
+                    f"asset {ref!r} is missing data_base64"
+                )
             markers[ref] = f"[image {len(images) + 1}]"
             images.append(f"data:image/{fmt};base64,{data_base64}")
 

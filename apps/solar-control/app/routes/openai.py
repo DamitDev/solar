@@ -454,6 +454,11 @@ def _multipart_asset_format(upload: UploadFile, data: bytes) -> str | None:
     return known.get(content_type)
 
 
+def _encode_asset_base64(data: bytes) -> str:
+    """Encode one multipart asset for the JSON contract (runs in a worker thread)."""
+    return base64.b64encode(data).decode("ascii")
+
+
 async def _parse_systemone_request(request: Request) -> SystemOneRequest:
     """Read a System One request from JSON or the SDK's multipart form.
 
@@ -529,7 +534,10 @@ async def _parse_systemone_request(request: Request) -> SystemOneRequest:
                         derived_format = _multipart_asset_format(upload, data)
                         if derived_format is not None:
                             asset["format"] = derived_format
-                    asset["data_base64"] = base64.b64encode(data).decode("ascii")
+                    # Up to 32 MiB of images per request: encode off the event loop.
+                    asset["data_base64"] = await asyncio.to_thread(
+                        _encode_asset_base64, data
+                    )
                     asset.pop("part", None)
         finally:
             await form.close()
@@ -544,7 +552,9 @@ async def _parse_systemone_request(request: Request) -> SystemOneRequest:
             raise HTTPException(status_code=400, detail="invalid JSON body") from exc
 
     try:
-        return SystemOneRequest.model_validate(payload)
+        # Per-asset base64 decode and re-encode happen in the model validator;
+        # keep that CPU work off the event loop.
+        return await asyncio.to_thread(SystemOneRequest.model_validate, payload)
     except ValidationError as exc:
         detail = []
         for error in exc.errors():
