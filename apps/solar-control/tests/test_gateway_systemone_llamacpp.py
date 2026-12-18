@@ -273,7 +273,7 @@ def test_llamacpp_malformed_assets_are_rejected(assets):
     [
         ("PNG", "data:image/png;base64,AQ=="),
         (" jpeg ", "data:image/jpeg;base64,AQ=="),
-        ("JPG", "data:image/jpg;base64,AQ=="),
+        ("JPG", "data:image/jpeg;base64,AQ=="),
     ],
 )
 def test_llamacpp_asset_format_is_normalized_in_the_data_url(fmt, expected):

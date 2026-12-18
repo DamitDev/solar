@@ -1002,6 +1002,10 @@ class OpenAIGateway:
                 raise SystemOneAssetConflictError(
                     f"unsupported asset format {fmt!r} for asset {ref!r}"
                 )
+            if image_format == "jpg":
+                # Emit the canonical subtype in the data URL; ``image/jpg`` is
+                # not a registered MIME type.
+                image_format = "jpeg"
             if not isinstance(data_base64, str) or not data_base64:
                 raise SystemOneAssetConflictError(
                     f"asset {ref!r} is missing data_base64"
