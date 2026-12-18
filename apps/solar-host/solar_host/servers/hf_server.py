@@ -1332,9 +1332,10 @@ async def systemone(
         raise HTTPException(status_code=500, detail=safe_error) from error
 
     elapsed_ms = (time.time() - start_time) * 1000
-    logger.info(
-        f"[COMPLETE] model={state.alias} tokens={input_tokens} time_ms={elapsed_ms:.1f}"
-    )
+    # A decision request generates nothing: the runner turns the logged token
+    # count into generated_tokens/decode_tps, so log the contract's zero
+    # output_tokens and keep the prompt count only in the response usage.
+    logger.info(f"[COMPLETE] model={state.alias} tokens=0 time_ms={elapsed_ms:.1f}")
     return {
         "model": state.alias,
         "answers": answers,

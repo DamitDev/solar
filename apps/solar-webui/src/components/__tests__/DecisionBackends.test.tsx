@@ -65,6 +65,14 @@ function llamaDecisionConfig(overrides: Record<string, unknown> = {}): InstanceC
   } as InstanceConfig;
 }
 
+const GENERATION_ONLY_FIELDS = {
+  special: true,
+  chat_template_file: '/tmp/template.jinja',
+  chat_template_kwargs: '{"enable_thinking":true}',
+  reasoning: 'on',
+  reasoning_budget: 512,
+};
+
 const decisionMode = () => screen.getByRole('button', { name: /Decision/ });
 const huggingFaceButton = () => screen.getByRole('button', { name: /HuggingFace/ });
 
@@ -128,6 +136,25 @@ describe('decision modes, mappings and defaults', () => {
         spec_draft_model: '*DSpark*.gguf',
       }),
     ).toEqual({ backend_type: 'llamacpp', model_type: 'decision', mmproj: 'mmproj.gguf' });
+  });
+
+  it('keeps generation-only llama.cpp fields on embedding and reranker configs', () => {
+    // llama-server accepts --special, --chat-template-* and --reasoning for
+    // any model type and the host passes them through, so only a decision
+    // config (whose form hides them) drops them.
+    for (const model_type of ['embedding', 'reranker']) {
+      const config = {
+        backend_type: 'llamacpp',
+        model_type,
+        model: '/models/llama.gguf',
+        special: true,
+        chat_template_file: '/tmp/template.jinja',
+        chat_template_kwargs: '{"enable_thinking":true}',
+        reasoning: 'on',
+        reasoning_budget: 512,
+      };
+      expect(stripEmptyOptionalFields(config)).toEqual(config);
+    }
   });
 
   it('strips pooling outside embedding and mmproj outside vision-capable types', () => {
@@ -250,6 +277,7 @@ describe('BackendConfigFields decision surfaces', () => {
 
     expect(screen.getByText('Decision config (Optional)')).toBeInTheDocument();
     expect(screen.getByPlaceholderText('decision.json or /path/to/decision.json')).toHaveValue('decision.json');
+    expect(screen.getByText(/resolves only inside a local model directory/)).toBeInTheDocument();
     expect(screen.queryByText('Max Length')).not.toBeInTheDocument();
     expect(screen.getByText('Trust Remote Code')).toBeInTheDocument();
   });
@@ -368,6 +396,8 @@ describe('EditInstanceModal decision forms', () => {
     );
 
     expect(screen.queryByText('Max Length')).not.toBeInTheDocument();
+    // A relative decision_config resolves inside a local model directory only.
+    expect(screen.getByText(/resolves only inside a local model directory/)).toBeInTheDocument();
     const decisionConfigInput = screen.getByDisplayValue('decision.json');
     await userEvent.clear(decisionConfigInput);
     await userEvent.type(decisionConfigInput, 'custom-decision.json');
@@ -495,6 +525,71 @@ describe('EditInstanceModal decision forms', () => {
     for (const field of ['chat_template_file', 'chat_template_kwargs', 'reasoning', 'reasoning_budget', 'special']) {
       expect(config).not.toHaveProperty(field);
     }
+  });
+
+  it('keeps the generation-only fields on a pre-existing embedding instance', async () => {
+    const onUpdate = vi.fn().mockResolvedValue(undefined);
+    render(
+      <EditInstanceModal
+        instance={instance('e1', {
+          ...getDefaultConfig('llamacpp', 'embedding'),
+          model: '/models/embed.gguf',
+          alias: 'embed:demo',
+          pooling: 'mean',
+          ...GENERATION_ONLY_FIELDS,
+        } as InstanceConfig)}
+        hostId="h1"
+        onClose={vi.fn()}
+        onUpdate={onUpdate}
+      />,
+    );
+
+    expect(screen.getByText('Chat Template File (Optional)')).toBeInTheDocument();
+    expect(screen.getByText('Chat Template Kwargs (Optional)')).toBeInTheDocument();
+    expect(screen.getByText('Reasoning (Optional)')).toBeInTheDocument();
+    expect(screen.getByText('Reasoning Budget (Optional)')).toBeInTheDocument();
+    expect(screen.getByLabelText(/Enable --special flag/)).toBeChecked();
+    await userEvent.click(screen.getByRole('button', { name: /Save Changes/ }));
+
+    await waitFor(() => expect(onUpdate).toHaveBeenCalledTimes(1));
+    expect(onUpdate).toHaveBeenCalledWith(
+      'h1',
+      'e1',
+      expect.objectContaining({
+        backend_type: 'llamacpp',
+        model_type: 'embedding',
+        pooling: 'mean',
+        ...GENERATION_ONLY_FIELDS,
+      }),
+    );
+  });
+
+  it('does not drop the generation-only fields when switching to reranker', async () => {
+    const onUpdate = vi.fn().mockResolvedValue(undefined);
+    render(
+      <EditInstanceModal
+        instance={instance('e2', {
+          ...getDefaultConfig('llamacpp', 'embedding'),
+          model: '/models/llama.gguf',
+          alias: 'llama:draft',
+          ...GENERATION_ONLY_FIELDS,
+        } as InstanceConfig)}
+        hostId="h1"
+        onClose={vi.fn()}
+        onUpdate={onUpdate}
+      />,
+    );
+
+    const modelTypeSelect = document.querySelector('select[name="model_type"]') as HTMLSelectElement;
+    await userEvent.selectOptions(modelTypeSelect, 'reranker');
+
+    expect(screen.getByText('Chat Template Kwargs (Optional)')).toBeInTheDocument();
+    expect(screen.getByLabelText(/Enable --special flag/)).toBeChecked();
+    await userEvent.click(screen.getByRole('button', { name: /Save Changes/ }));
+
+    await waitFor(() => expect(onUpdate).toHaveBeenCalledTimes(1));
+    const config = onUpdate.mock.calls[0][2];
+    expect(config).toMatchObject({ model_type: 'reranker', ...GENERATION_ONLY_FIELDS });
   });
 
   it('clears stale pooling when leaving embedding for decision', async () => {

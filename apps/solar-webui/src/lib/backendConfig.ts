@@ -625,16 +625,18 @@ export const stripEmptyOptionalFields = (config: Record<string, any>): Record<st
     delete next.extra_env;
   }
 
-  // Generation-only llama.cpp flags do not belong to embedding, reranker or
-  // decision configs (the shared form hides them for those modes).
+  // A decision config takes no generation-only llama.cpp flags (the shared
+  // form hides them for that mode). Embedding and reranker configs keep them:
+  // llama-server accepts those flags for any model type and the host passes
+  // them through unchanged.
+  if (next.backend_type === 'llamacpp' && next.model_type === 'decision') {
+    delete next.special;
+    delete next.chat_template_file;
+    delete next.chat_template_kwargs;
+    delete next.reasoning;
+    delete next.reasoning_budget;
+  }
   if (next.backend_type === 'llamacpp' && next.model_type) {
-    if (next.model_type !== 'llm') {
-      delete next.special;
-      delete next.chat_template_file;
-      delete next.chat_template_kwargs;
-      delete next.reasoning;
-      delete next.reasoning_budget;
-    }
     if (next.model_type !== 'embedding') delete next.pooling;
     if (next.model_type !== 'llm' && next.model_type !== 'decision') {
       delete next.mmproj;

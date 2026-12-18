@@ -396,8 +396,20 @@ async def test_the_request_and_complete_lines_match_the_runner_parser(caplog):
     complete = runner._re_request_complete.search(complete_line)
     assert complete is not None
     assert complete.group(1) == "decision:demo"
-    assert complete.group(2) == "17"
+    # The runner turns group(2) into generated_tokens/decode_tps, and a
+    # decision request generates nothing: the prompt count belongs to the
+    # response usage only.
+    assert complete.group(2) == "0"
     assert complete.group(3) is not None
+
+    context = runner.initialize_context()
+    busy = runner.parse_log_line("inst-1", request_line, context)
+    idle = runner.parse_log_line("inst-1", complete_line, context)
+
+    assert busy is not None and busy.busy is True
+    assert idle is not None and idle.busy is False
+    assert idle.generated_tokens == 0
+    assert idle.decode_tps in (0.0, None)
 
 
 @pytest.mark.anyio

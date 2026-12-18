@@ -42,17 +42,18 @@ interface EditInstanceModalProps {
 const DEVICE_OPTIONS = ['auto', 'cuda', 'mps', 'cpu'];
 const DTYPE_OPTIONS = ['auto', 'float16', 'bfloat16', 'float32'];
 
-const LLAMA_LLM_ONLY_FIELDS = [
+// Generation-only flags a decision model never uses; the form hides them for
+// that mode, so a config saved as decision must not carry them. Embedding and
+// reranker configs keep them (llama-server accepts them for any model type).
+const LLAMA_DECISION_ONLY_FIELDS = [
   'special',
   'chat_template_file',
   'chat_template_kwargs',
   'reasoning',
   'reasoning_budget',
-  'spec_type',
-  'spec_draft_n_max',
-  'spec_draft_model',
-  'spec_draft_conf_min',
 ] as const;
+
+const LLAMA_LLM_ONLY_FIELDS = ['spec_type', 'spec_draft_n_max', 'spec_draft_model', 'spec_draft_conf_min'] as const;
 
 const BackendIcon = ({ config }: { config: InstanceConfig }) => {
   const backendType = getBackendType(config);
@@ -207,10 +208,14 @@ export function EditInstanceModal({ instance, hostId, onClose, onUpdate }: EditI
         [name]:
           type === 'number' ? (value === '' ? undefined : parseFloat(value)) : type === 'checkbox' ? checked : value,
       };
-      // Switching a llama.cpp instance away from LLM drops generation-only
-      // flags so stale values cannot be saved on the new model type. Fields
-      // hidden for the newly selected mode must be cleared as well.
+      // A decision model hides the generation-only llama.cpp flags, so
+      // switching to one drops their stale values. Speculative decoding is
+      // LLM-only, and pooling / mmproj are dropped for the modes that do not
+      // take them.
       if (name === 'model_type' && isLlamaCppConfig(prev)) {
+        if (value === 'decision') {
+          for (const field of LLAMA_DECISION_ONLY_FIELDS) delete next[field];
+        }
         if (value !== 'llm') {
           for (const field of LLAMA_LLM_ONLY_FIELDS) delete next[field];
         }
@@ -320,8 +325,8 @@ export function EditInstanceModal({ instance, hostId, onClose, onUpdate }: EditI
                   </div>
                 )}
 
-                {/* Special Flag - only for LLM mode */}
-                {(formData as LlamaCppConfig).model_type === 'llm' && (
+                {/* Special Flag - hidden for decision mode */}
+                {(formData as LlamaCppConfig).model_type !== 'decision' && (
                   <div className="md:col-span-2 flex items-start gap-3">
                     <div className="flex items-center gap-2">
                       <input
@@ -418,8 +423,8 @@ export function EditInstanceModal({ instance, hostId, onClose, onUpdate }: EditI
                   />
                 </div>
 
-                {/* Chat Template File - only for LLM mode */}
-                {(formData as LlamaCppConfig).model_type === 'llm' && (
+                {/* Chat Template File - hidden for decision mode */}
+                {(formData as LlamaCppConfig).model_type !== 'decision' && (
                   <div className="md:col-span-2">
                     <label className="block text-sm font-medium text-nord-4 mb-1">Chat Template File (Optional)</label>
                     <input
@@ -433,8 +438,8 @@ export function EditInstanceModal({ instance, hostId, onClose, onUpdate }: EditI
                   </div>
                 )}
 
-                {/* Chat Template Kwargs - only for LLM mode */}
-                {(formData as LlamaCppConfig).model_type === 'llm' && (
+                {/* Chat Template Kwargs - hidden for decision mode */}
+                {(formData as LlamaCppConfig).model_type !== 'decision' && (
                   <div className="md:col-span-2">
                     <label className="block text-sm font-medium text-nord-4 mb-1">
                       Chat Template Kwargs (Optional)
@@ -453,8 +458,8 @@ export function EditInstanceModal({ instance, hostId, onClose, onUpdate }: EditI
                   </div>
                 )}
 
-                {/* Reasoning - only for LLM mode */}
-                {(formData as LlamaCppConfig).model_type === 'llm' && (
+                {/* Reasoning - hidden for decision mode */}
+                {(formData as LlamaCppConfig).model_type !== 'decision' && (
                   <div className="md:col-span-2">
                     <label className="block text-sm font-medium text-nord-4 mb-1">Reasoning (Optional)</label>
                     <select
@@ -474,8 +479,8 @@ export function EditInstanceModal({ instance, hostId, onClose, onUpdate }: EditI
                   </div>
                 )}
 
-                {/* Reasoning Budget - only for LLM mode */}
-                {(formData as LlamaCppConfig).model_type === 'llm' && (
+                {/* Reasoning Budget - hidden for decision mode */}
+                {(formData as LlamaCppConfig).model_type !== 'decision' && (
                   <div className="md:col-span-2">
                     <label className="block text-sm font-medium text-nord-4 mb-1">Reasoning Budget (Optional)</label>
                     <input
@@ -1128,8 +1133,9 @@ export function EditInstanceModal({ instance, hostId, onClose, onUpdate }: EditI
                       className="w-full px-3 py-2 bg-nord-2 border border-nord-3 text-nord-6 placeholder-nord-4 placeholder:opacity-60 rounded-md focus:ring-2 focus:ring-nord-10 focus:border-transparent font-mono text-sm"
                     />
                     <p className="text-xs text-nord-4 mt-1">
-                      Optional path passed as <code>--decision-config</code>. When unset the model repo&apos;s own{' '}
-                      <code>decision.json</code> / <code>decision_template.jinja</code> is used.
+                      Optional path passed as <code>--decision-config</code>. A relative name resolves only inside a
+                      local model directory, so a HuggingFace repo id needs an absolute path. When unset the model
+                      repo&apos;s own <code>decision.json</code> / <code>decision_template.jinja</code> is used.
                     </p>
                   </div>
                 )}

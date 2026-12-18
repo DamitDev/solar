@@ -1415,8 +1415,9 @@ export function BackendConfigFields({
                     className="w-full px-3 py-2 bg-nord-2 border border-nord-3 text-nord-6 placeholder-nord-4 placeholder:opacity-60 rounded-md focus:ring-2 focus:ring-nord-10 focus:border-transparent font-mono text-sm"
                   />
                   <p className="text-xs text-nord-4 mt-1">
-                    Optional path passed as <code>--decision-config</code>. When unset the model repo&apos;s own{' '}
-                    <code>decision.json</code> / <code>decision_template.jinja</code> is used.
+                    Optional path passed as <code>--decision-config</code>. A relative name resolves only inside a local
+                    model directory, so a HuggingFace repo id needs an absolute path. When unset the model repo&apos;s
+                    own <code>decision.json</code> / <code>decision_template.jinja</code> is used.
                   </p>
                   {fieldError('backend.decision_config')}
                 </div>
