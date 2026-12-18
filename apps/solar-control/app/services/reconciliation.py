@@ -16,6 +16,7 @@ Design:
 
 import asyncio
 import fnmatch
+import inspect
 import json
 import logging
 import os
@@ -31,12 +32,13 @@ from app.config import settings
 from app.redis_state.connection import redis_client
 from app.redis_state.freshness import entry_age_s
 from app.redis_state.hosts import PULLS_MAP
+from app.services.reconcile_lease import LeaseLostError, RedisLease
 from app.validation import normalize_gpu_type
 
 logger = logging.getLogger(__name__)
 
-# Per-intent lock key prefix and TTL.
-# _LOCK_TTL auto-expires so a crashed reconciler doesn't block forever.
+# Per-intent lease key prefix and TTL. The lease renews its own TTL for as
+# long as the action runs; _LOCK_TTL is the crash-recovery expiry.
 _LOCK_PREFIX = "solar:reconcile:lock:"
 _LOCK_TTL = 30
 
@@ -283,7 +285,75 @@ async def _failure_is_recoverable(
     return await _pull_progress_state(host_id, source_uri) is _PullState.FRESH
 
 
-async def _await_action_with_progress(coro: Any, action: Action, intent: Any) -> Any:
+async def _await_action_with_progress(
+    coro: Any,
+    action: Action,
+    intent: Any,
+    *,
+    lease: RedisLease | None = None,
+) -> Any:
+    """Await *coro* with a progress-aware bound, aborting if *lease* is lost.
+
+    Without a lease this delegates to the plain progress-aware wait. With a
+    lease, a lost lease cancels the in-flight action and raises
+    :class:`LeaseLostError` so no replica keeps acting after its single-writer
+    claim expired.
+    """
+    if lease is None:
+        return await _await_action_with_progress_inner(coro, action, intent)
+    if not await lease.ensure_owned():
+        if inspect.iscoroutine(coro):
+            coro.close()
+        raise LeaseLostError(f"Lease {lease.key} lost before action {action.type}")
+
+    action_task = asyncio.ensure_future(
+        _await_action_with_progress_inner(coro, action, intent)
+    )
+    lost_task = asyncio.ensure_future(lease.wait_lost())
+    try:
+        done, _pending = await asyncio.wait(
+            {action_task, lost_task}, return_when=asyncio.FIRST_COMPLETED
+        )
+        if lost_task in done:
+            if not action_task.done():
+                action_task.cancel()
+            try:
+                await action_task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                logger.debug(
+                    "Discarded %s action error after lease loss for intent %s",
+                    action.type,
+                    getattr(intent, "alias", "?"),
+                    exc_info=True,
+                )
+            raise LeaseLostError(
+                f"Lease {lease.key} lost while action {action.type} was running"
+            )
+        return action_task.result()
+    finally:
+        if not lost_task.done():
+            lost_task.cancel()
+            try:
+                await lost_task
+            except asyncio.CancelledError:
+                pass
+        if not action_task.done():
+            action_task.cancel()
+            try:
+                await action_task
+            except BaseException:  # noqa: BLE001 - CancelledError and task errors alike
+                logger.debug(
+                    "Cancelled in-flight %s action task for intent %s",
+                    action.type,
+                    getattr(intent, "alias", "?"),
+                )
+
+
+async def _await_action_with_progress_inner(
+    coro: Any, action: Action, intent: Any
+) -> Any:
     """Await *coro* with a progress-aware bound (C4, fixes the 60 s trap).
 
     Cold-start actions (CREATE/EVACUATE/MIGRATE) are bounded by
@@ -608,26 +678,43 @@ class Reconciler:
             if not self._running:
                 break
 
-            # Acquire per-intent lock to avoid concurrent reconciliation
+            # Acquire a renewable per-intent lease to avoid concurrent
+            # reconciliation from another replica. The lease is held for the
+            # whole reconcile pass, including a long cold-start action.
             lock_key = f"{_LOCK_PREFIX}{intent.id}"
-            r = redis_client()
-            acquired = await r.set(lock_key, "1", nx=True, ex=_LOCK_TTL)
-            if not acquired:
+            try:
+                lease = await RedisLease.acquire(lock_key, _LOCK_TTL)
+            except Exception:
+                logger.exception(
+                    "Could not acquire lease for intent %s; skipping", intent.id
+                )
+                continue
+            if lease is None:
                 logger.debug("Intent %s locked by another replica, skipping", intent.id)
                 continue
             try:
-                # Reload under the lock: the list above was read before the
-                # lock, so the spec may have been edited (S-044) or the intent
-                # deleted since. Acting on the copy we listed would converge
-                # toward a spec that no longer exists.
+                # Reload under the lease: the list above was read before
+                # acquiring it, so the spec may have been edited (S-044) or the
+                # intent deleted since. Acting on the copy we listed would
+                # converge toward a spec that no longer exists.
                 fresh = await intent_db.get_intent(intent.id)
                 if fresh is None:
                     continue
-                await self._reconcile_one(fresh)
+                if not await lease.ensure_owned():
+                    logger.warning(
+                        "Intent %s lease was lost before reconciling; skipping",
+                        intent.id,
+                    )
+                    continue
+                await self._reconcile_one(fresh, lease=lease)
+            except LeaseLostError as exc:
+                logger.warning(
+                    "Reconciliation for intent %s aborted: %s", intent.id, exc
+                )
             except Exception:
                 logger.exception("Reconciliation failed for intent %s", intent.id)
             finally:
-                await r.delete(lock_key)
+                await lease.release()
 
         # A drain finishes once its host is empty. Checked after the intents
         # so this tick's evacuations are already reflected (S-043 §4.4), and
@@ -672,15 +759,38 @@ class Reconciler:
 
     # ── Per-intent reconciliation ──────────────────────────────
 
-    async def _reconcile_one(self, intent: Any) -> None:
+    async def _ensure_lease_owned(self, lease: RedisLease | None) -> None:
+        if lease is not None and not await lease.ensure_owned():
+            raise LeaseLostError(f"Lease {lease.key} is no longer owned")
+
+    async def _execute_action(
+        self,
+        intent: Any,
+        action: Action,
+        *,
+        lease: RedisLease | None = None,
+    ) -> Any:
+        """Run one action under the lease, aborting if ownership is lost."""
+        await self._ensure_lease_owned(lease)
+        result = await _await_action_with_progress(
+            self._act(intent, action), action, intent, lease=lease
+        )
+        await self._ensure_lease_owned(lease)
+        return result
+
+    async def _reconcile_one(
+        self, intent: Any, *, lease: RedisLease | None = None
+    ) -> None:
         """Reconcile a single intent: observe → diff → act → update status.
 
         Implements deployment-intent.md §8.1 reconciliation loop.
 
         When a deployment strategy is in-flight (strategy_progress is set),
         delegates to the strategy state machine instead of the normal
-        diff/act path (S-042 §11).
+        diff/act path (S-042 §11). With a *lease*, lost ownership aborts the
+        pass before any action or status write.
         """
+        await self._ensure_lease_owned(lease)
         # An edit voids the failure backoff earned by the previous spec.
         # The reservation sweep runs first so releases happen even while
         # the intent is in backoff or settle.
@@ -699,7 +809,9 @@ class Reconciler:
             # normal (delete) flow; anything else only refreshes status. The
             # phase is trustworthy here because the intent was just reloaded.
             if _intent_phase(intent) != "deleting":
-                await self._update_status(intent, await self._observe(intent))
+                await self._update_status(
+                    intent, await self._observe(intent), lease=lease
+                )
                 return
 
         # 1. Observe
@@ -715,7 +827,9 @@ class Reconciler:
         # ── S-042: Check if a strategy is already in-flight ──────
         strategy_progress = self._get_strategy_progress(intent)
         if strategy_progress is not None:
-            await self._continue_strategy(intent, observed, strategy_progress)
+            await self._continue_strategy(
+                intent, observed, strategy_progress, lease=lease
+            )
             return
 
         # ── Delete / scale-to-zero takes priority over strategies ─
@@ -726,7 +840,7 @@ class Reconciler:
             # Normal delete/scale-to-zero flow via _diff
             actions = self._diff(intent, observed)
             if not actions:
-                await self._update_status(intent, observed)
+                await self._update_status(intent, observed, lease=lease)
                 return
             actions.sort(key=lambda a: a.priority)
             action = actions[0]
@@ -735,9 +849,7 @@ class Reconciler:
             action_succeeded = False
             try:
                 t_act = time.monotonic()
-                result = await asyncio.wait_for(
-                    self._act(intent, action), timeout=_action_timeout_s(action)
-                )
+                result = await self._execute_action(intent, action, lease=lease)
                 logger.debug(
                     "act %s for %s took %.1fs",
                     action.type,
@@ -748,7 +860,10 @@ class Reconciler:
                 if action.type in (ActionType.CREATE, ActionType.MIGRATE) and result:
                     await asyncio.sleep(0.5)
                     observed = await self._observe(intent)
+                    await self._ensure_lease_owned(lease)
                     self._settle_until[intent.id] = time.monotonic() + _SETTLE_S
+            except LeaseLostError:
+                raise
             except Exception as e:  # noqa: BLE001
                 logger.error(
                     "Action %s failed for intent %s: %s",
@@ -785,6 +900,7 @@ class Reconciler:
                 observed,
                 last_error=last_error,
                 drift_replace=drift_replace and action_succeeded,
+                lease=lease,
             )
             logger.debug(
                 "update_status for %s took %.1fs",
@@ -807,6 +923,7 @@ class Reconciler:
                 intent,
                 observed,
                 strategy_progress=strategy_progress_data,
+                lease=lease,
             )
             return
 
@@ -819,6 +936,7 @@ class Reconciler:
                 intent,
                 observed,
                 spec_settled=_spec_settled(observed, actions),
+                lease=lease,
             )
             return
 
@@ -849,18 +967,19 @@ class Reconciler:
             # C4: cold-start actions use the progress-aware bound instead of
             # the raw 60 s — a shortfall CREATE pulls the model and blocks on
             # the host's start, which legitimately takes minutes.
-            result = await _await_action_with_progress(
-                self._act(intent, action), action, intent
-            )
+            result = await self._execute_action(intent, action, lease=lease)
             action_succeeded = True
 
             # If we created/migrated, re-observe for fresh state
             if action.type in (ActionType.CREATE, ActionType.MIGRATE) and result:
                 await asyncio.sleep(0.5)
                 observed = await self._observe(intent)
+                await self._ensure_lease_owned(lease)
                 # Let the host's WS instances_update land before the next
                 # diff (see _settle_until above).
                 self._settle_until[intent.id] = time.monotonic() + _SETTLE_S
+        except LeaseLostError:
+            raise
         except Exception as e:  # noqa: BLE001
             logger.error(
                 "Action %s failed for intent %s: %s",
@@ -900,6 +1019,7 @@ class Reconciler:
             # a pending spec change (S-044).
             spec_settled=_spec_settled(observed, actions),
             drift_replace=drift_replace and action_succeeded,
+            lease=lease,
         )
 
     # ── S-042: Strategy helpers ──────────────────────────────────
@@ -957,6 +1077,8 @@ class Reconciler:
         intent: Any,
         observed: dict[str, Any],
         strategy_progress: dict[str, Any],
+        *,
+        lease: RedisLease | None = None,
     ) -> None:
         """Continue an in-flight deployment strategy.
 
@@ -1030,7 +1152,7 @@ class Reconciler:
                     reason=action_dict.get("reason", ""),
                     priority=20 if action_type == "create" else 0,
                 )
-                result = await self._act(intent, action)
+                result = await self._execute_action(intent, action, lease=lease)
 
                 # If create succeeded, capture instance_id for progress
                 if action_type == "create" and result and new_progress:
@@ -1038,6 +1160,8 @@ class Reconciler:
                     new_progress["current_instance_id"] = created.get(
                         "id"
                     ) or created.get("instance_id")
+            except LeaseLostError:
+                raise
             except Exception as e:  # noqa: BLE001
                 logger.error(
                     "Strategy action %s failed for intent %s: %s",
@@ -1088,6 +1212,7 @@ class Reconciler:
             observed,
             last_error=last_error,
             strategy_progress=new_progress,
+            lease=lease,
         )
 
     # ── Observe ────────────────────────────────────────────────
@@ -2662,6 +2787,7 @@ class Reconciler:
         strategy_progress: dict[str, Any] | None = None,
         spec_settled: bool = False,
         drift_replace: bool = False,
+        lease: RedisLease | None = None,
     ) -> None:
         """Compute and persist the intent status after reconciliation.
 
@@ -2690,6 +2816,7 @@ class Reconciler:
             ReplicaEntry,
         )
 
+        await self._ensure_lease_owned(lease)
         managed = observed["managed_instances"]
         gateway_aliases = observed["gateway_aliases"]
 
