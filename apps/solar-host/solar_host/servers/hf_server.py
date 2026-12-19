@@ -273,14 +273,23 @@ def _load_decision_model(
     """Load a decision checkpoint the way ``transformers serve`` does.
 
     A checkpoint that ships its decision head next to its weights loads
-    through the class ``decision_model_class`` detects (for example
-    ``JevForDecision``), because ``AutoModelForDecision`` alone only maps a
-    few text backbones; a multimodal ``model_type`` loads through
+    through ``AutoModelForDecision`` first (for example ``JevForDecision``).
+    An ordinary chat checkpoint whose ``model_type`` is in the decision
+    mapping has no decision head next to its weights and raises ``ValueError``
+    there, so the CLI's ``decision_model_class`` probe is kept as a secondary
+    path; a multimodal ``model_type`` loads through
     ``AutoModelForMultimodalLM``; any other chat model loads through its own
     architecture and the decision pipeline scores options by the next-token
     logits of their labels.
     """
-    from transformers import AutoConfig, AutoModelForCausalLM
+    from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForDecision
+
+    try:
+        return AutoModelForDecision.from_pretrained(model_id, **model_kwargs)
+    except ValueError:
+        # e.g. an ordinary chat checkpoint (qwen2) has no decision head next
+        # to its weights; continue through the existing probes.
+        pass
 
     try:
         from transformers.cli.serving.utils import decision_model_class
@@ -1277,7 +1286,7 @@ async def systemone(
     """System One typed-decision endpoint for HuggingFace decision models."""
     if state.model_type != "decision":
         raise HTTPException(
-            status_code=400,
+            status_code=501,
             detail="System One only available for decision models",
         )
 

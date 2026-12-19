@@ -219,6 +219,26 @@ async def test_json_request_is_forwarded_with_the_system_one_contract():
 
 
 @pytest.mark.anyio
+async def test_json_request_drops_the_multipart_part_key_from_assets():
+    payload = _payload(
+        assets={
+            "img-1": {
+                "type": "image",
+                "format": "png",
+                "data_base64": base64.b64encode(PNG).decode(),
+                "part": "photo-1",
+            }
+        }
+    )
+    response, captured = await _call(payload, result=SUCCESS)
+
+    assert response is SUCCESS
+    forwarded = captured["args"][2]
+    assert "part" not in forwarded["assets"]["img-1"]
+    assert forwarded["assets"]["img-1"]["format"] == "png"
+
+
+@pytest.mark.anyio
 async def test_endpoint_scoping_and_key_attribution_are_forwarded():
     _, captured = await _call(_payload(), result=SUCCESS, scoped=True)
 

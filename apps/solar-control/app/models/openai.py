@@ -155,6 +155,14 @@ class SystemOneAsset(BaseModel):
     format: str = Field(..., min_length=1)
     data_base64: str = Field(..., min_length=1)
 
+    @model_validator(mode="before")
+    @classmethod
+    def drop_multipart_part(cls, data: Any) -> Any:
+        """Drop the multipart-only ``part`` selector from both request shapes."""
+        if isinstance(data, dict) and "part" in data:
+            return {key: value for key, value in data.items() if key != "part"}
+        return data
+
     @model_validator(mode="after")
     def validate_image_payload(self) -> "SystemOneAsset":
         image_format, encoded = validate_systemone_image(self.format, self.data_base64)

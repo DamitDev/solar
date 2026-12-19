@@ -161,6 +161,30 @@ def test_relative_decision_config_escape_keeps_config_when_not_strict(tmp_path, 
     )
 
 
+def test_resolve_relative_decision_config_returns_none_when_outside_or_missing(
+    tmp_path,
+):
+    from solar_host.config import resolve_relative_decision_config
+
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    inside = model_dir / "decision.json"
+    inside.write_text("{}", encoding="utf-8")
+    (tmp_path / "outside.json").write_text("{}", encoding="utf-8")
+
+    resolved, reason = resolve_relative_decision_config("decision.json", model_dir)
+    assert resolved == inside.resolve()
+    assert reason is None
+
+    resolved, reason = resolve_relative_decision_config("../outside.json", model_dir)
+    assert resolved is None
+    assert "stay inside the model directory" in reason
+
+    resolved, reason = resolve_relative_decision_config("missing.json", model_dir)
+    assert resolved is None
+    assert "Cannot resolve decision_config" in reason
+
+
 def test_llamacpp_accepts_the_decision_model_type():
     config = LlamaCppConfig(
         alias="decision:gguf", model="/models/d.gguf", model_type="decision"

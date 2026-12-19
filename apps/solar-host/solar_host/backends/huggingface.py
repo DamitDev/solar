@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from solar_host.backends.base import BackendRunner, RuntimeStateUpdate
-from solar_host.config import settings
+from solar_host.config import resolve_relative_decision_config, settings
 from solar_host.models.base import BackendType, GenerationMetrics, InstancePhase
 
 # Readiness contract for the lifecycle status (starting -> running): the
@@ -137,17 +137,11 @@ class HuggingFaceRunner(BackendRunner):
                     and isinstance(model_id, str)
                     and Path(model_id).is_dir()
                 ):
-                    model_dir = Path(model_id).resolve()
-                    candidate = (model_dir / decision_config).resolve()
-                    try:
-                        candidate.relative_to(model_dir)
-                    except ValueError:
-                        # Escaping path: leave the raw value unresolved, matching
-                        # config.py:_resolve_huggingface_decision_config.
-                        pass
-                    else:
-                        if candidate.is_file():
-                            decision_config = str(candidate)
+                    resolved, _ = resolve_relative_decision_config(
+                        decision_config, Path(model_id)
+                    )
+                    if resolved is not None:
+                        decision_config = str(resolved)
                 cmd.extend(["--decision-config", decision_config])
         else:
             cmd.extend(["--max-length", str(getattr(config, "max_length", 4096))])

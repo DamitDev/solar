@@ -345,6 +345,28 @@ def _resolve_sidecar_patterns(
             logger.warning("Cannot resolve %s pattern: %s", field, exc)
 
 
+def resolve_relative_decision_config(
+    value: str, base_dir: Path
+) -> tuple[Path | None, str | None]:
+    """Resolve a relative ``decision_config`` inside *base_dir*.
+
+    Returns the resolved path when *value* names an existing file inside
+    *base_dir*, or ``(None, message)`` when the path escapes the directory or
+    is not a file.
+    """
+    resolved_base = base_dir.resolve()
+    resolved = (resolved_base / value).resolve()
+    try:
+        resolved.relative_to(resolved_base)
+    except ValueError:
+        return None, (
+            "decision_config must stay inside the model directory: " f"{value!r}"
+        )
+    if not resolved.is_file():
+        return None, f"Cannot resolve decision_config '{value}' inside {resolved_base}"
+    return resolved, None
+
+
 def _resolve_huggingface_decision_config(
     config_data: dict[str, Any], strict: bool
 ) -> None:
@@ -383,18 +405,9 @@ def _resolve_huggingface_decision_config(
         logger.warning("%s", message)
         return
 
-    resolved_base = base_dir.resolve()
-    resolved = (resolved_base / value).resolve()
-    try:
-        resolved.relative_to(resolved_base)
-    except ValueError as exc:
-        message = "decision_config must stay inside the model directory: " f"{value!r}"
-        if strict:
-            raise ValueError(message) from exc
-        logger.warning("%s", message)
-        return
-    if not resolved.is_file():
-        message = f"Cannot resolve decision_config '{value}' inside {resolved_base}"
+    resolved, reason = resolve_relative_decision_config(value, base_dir)
+    if resolved is None:
+        message = reason or f"Cannot resolve decision_config '{value}'"
         if strict:
             raise ValueError(message)
         logger.warning("%s", message)

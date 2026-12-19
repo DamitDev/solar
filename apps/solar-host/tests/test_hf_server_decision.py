@@ -468,7 +468,7 @@ async def test_a_non_decision_model_is_refused():
     with pytest.raises(HTTPException) as excinfo:
         await hf.systemone(_request())
 
-    assert excinfo.value.status_code == 400
+    assert excinfo.value.status_code == 501
     assert "decision models" in excinfo.value.detail
 
 
@@ -991,6 +991,47 @@ def test_main_forwards_the_decision_config_file_to_load_model(monkeypatch, tmp_p
     assert loaded["ran"] is True
 
 
+def _no_decision_head(monkeypatch):
+    import transformers
+
+    def _raise(model_id, **kwargs):
+        raise ValueError(f"{model_id} has no JevForDecision head next to its weights.")
+
+    monkeypatch.setattr(
+        transformers.AutoModelForDecision,
+        "from_pretrained",
+        staticmethod(_raise),
+    )
+
+
+def test_load_decision_model_uses_auto_model_for_decision_first(monkeypatch):
+    import transformers
+
+    sentinel = object()
+    calls: list[tuple] = []
+
+    monkeypatch.setattr(
+        transformers.AutoModelForDecision,
+        "from_pretrained",
+        staticmethod(
+            lambda model_id, **kwargs: calls.append((model_id, kwargs)) or sentinel
+        ),
+    )
+    monkeypatch.setattr(
+        "transformers.cli.serving.utils.decision_model_class",
+        lambda model_id: pytest.fail(
+            "must not probe the CLI helper when AutoModelForDecision loads"
+        ),
+    )
+
+    result = hf._load_decision_model(
+        "/models/decision", {"dtype": "float32"}, trust_remote_code=True
+    )
+
+    assert result is sentinel
+    assert calls == [("/models/decision", {"dtype": "float32"})]
+
+
 def test_load_decision_model_uses_the_detected_decision_class(monkeypatch):
     sentinel = object()
     calls: list[tuple] = []
@@ -1001,6 +1042,7 @@ def test_load_decision_model_uses_the_detected_decision_class(monkeypatch):
             calls.append((model_id, kwargs))
             return sentinel
 
+    _no_decision_head(monkeypatch)
     monkeypatch.setattr(
         "transformers.cli.serving.utils.decision_model_class",
         lambda model_id: FakeDecisionClass,
@@ -1031,6 +1073,7 @@ def test_load_decision_model_falls_back_to_the_checkpoint_architecture(monkeypat
         config_calls.append((model_id, kwargs))
         return SimpleNamespace(architectures=["FakeArchitecture"])
 
+    _no_decision_head(monkeypatch)
     monkeypatch.setattr(
         "transformers.cli.serving.utils.decision_model_class",
         lambda model_id: None,
@@ -1056,6 +1099,7 @@ def test_load_decision_model_uses_multimodal_lm_for_a_multimodal_config(monkeypa
 
     sentinel = object()
     calls: list[tuple] = []
+    _no_decision_head(monkeypatch)
     monkeypatch.setattr(
         "transformers.cli.serving.utils.decision_model_class",
         lambda model_id: None,
@@ -1099,6 +1143,7 @@ def test_load_decision_model_falls_back_to_causal_lm_without_an_architecture(
 
     sentinel = object()
     calls: list[tuple] = []
+    _no_decision_head(monkeypatch)
     monkeypatch.setattr(
         "transformers.cli.serving.utils.decision_model_class",
         lambda model_id: None,
@@ -1131,6 +1176,7 @@ def test_load_decision_model_falls_back_to_causal_lm_for_unknown_architecture(
 
     sentinel = object()
     calls: list[tuple] = []
+    _no_decision_head(monkeypatch)
     monkeypatch.setattr(
         "transformers.cli.serving.utils.decision_model_class",
         lambda model_id: None,
@@ -1167,6 +1213,7 @@ def test_load_decision_model_survives_a_missing_serving_helper(monkeypatch):
     def _raise_import(model_id):
         raise ImportError("serving helper unavailable")
 
+    _no_decision_head(monkeypatch)
     monkeypatch.setattr(
         "transformers.cli.serving.utils.decision_model_class", _raise_import
     )
@@ -1197,6 +1244,7 @@ def test_load_decision_model_propagates_checkpoint_read_errors(monkeypatch):
     def _raise_oserror(model_id):
         raise OSError("unreadable checkpoint config")
 
+    _no_decision_head(monkeypatch)
     monkeypatch.setattr(
         "transformers.cli.serving.utils.decision_model_class", _raise_oserror
     )
@@ -1204,6 +1252,28 @@ def test_load_decision_model_propagates_checkpoint_read_errors(monkeypatch):
         transformers.AutoConfig,
         "from_pretrained",
         staticmethod(lambda *args, **kwargs: pytest.fail("must not fall back")),
+    )
+
+    with pytest.raises(OSError, match="unreadable checkpoint config"):
+        hf._load_decision_model(
+            "/models/broken", {"dtype": "float32"}, trust_remote_code=False
+        )
+
+
+def test_load_decision_model_propagates_auto_model_decision_read_errors(monkeypatch):
+    import transformers
+
+    def _raise_oserror(model_id, **kwargs):
+        raise OSError("unreadable checkpoint config")
+
+    monkeypatch.setattr(
+        transformers.AutoModelForDecision,
+        "from_pretrained",
+        staticmethod(_raise_oserror),
+    )
+    monkeypatch.setattr(
+        "transformers.cli.serving.utils.decision_model_class",
+        lambda model_id: pytest.fail("must not fall back after a read error"),
     )
 
     with pytest.raises(OSError, match="unreadable checkpoint config"):
