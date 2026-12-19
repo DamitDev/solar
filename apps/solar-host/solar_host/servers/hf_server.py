@@ -1301,8 +1301,20 @@ async def systemone(
             ],
         ) from error
 
+    state.ensure_loaded()
+    pipeline = state.pipeline
+    if pipeline is None:
+        raise HTTPException(status_code=500, detail="Decision pipeline not loaded")
+
+    # Validate against the loaded pipeline's resolved decision config (the
+    # config its questions are answered with) rather than a blank default.
     try:
-        parse_questions(request.questions, state.decision_config or DecisionConfig())
+        parse_questions(
+            request.questions,
+            getattr(pipeline, "decision_config", None)
+            or state.decision_config
+            or DecisionConfig(),
+        )
     except ValueError as error:
         raise HTTPException(
             status_code=422,
@@ -1314,11 +1326,6 @@ async def systemone(
                 }
             ],
         ) from error
-
-    state.ensure_loaded()
-    pipeline = state.pipeline
-    if pipeline is None:
-        raise HTTPException(status_code=500, detail="Decision pipeline not loaded")
 
     start_time = time.time()
     logger.info(f"[REQUEST] model={state.alias} endpoint=/v1/systemone")

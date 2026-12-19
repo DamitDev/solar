@@ -267,6 +267,38 @@ async def test_validation_uses_the_decision_config_override(monkeypatch):
     assert "at most 1 options for a choice question" in detail[0]["msg"]
 
 
+@pytest.mark.anyio
+async def test_validation_uses_the_loaded_pipelines_decision_config(monkeypatch):
+    from transformers.decision import DecisionConfig
+
+    monkeypatch.setattr(
+        hf.state.pipeline,
+        "decision_config",
+        DecisionConfig(
+            labels={"choice": ["A"], "score": ["A", "B"], "noul": ["Yes", "No"]}
+        ),
+        raising=False,
+    )
+
+    with pytest.raises(HTTPException) as excinfo:
+        await hf.systemone(_request())
+
+    assert excinfo.value.status_code == 422
+    detail = excinfo.value.detail
+    assert isinstance(detail, list)
+    assert detail[0]["loc"] == ("body", "questions")
+    assert detail[0]["type"] == "value_error"
+    assert "at most 1 options for a choice question" in detail[0]["msg"]
+
+
+@pytest.mark.anyio
+async def test_an_unloaded_model_is_reported_before_question_validation():
+    hf.state.model = None
+
+    with pytest.raises(RuntimeError, match="Model not loaded"):
+        await hf.systemone(_request(questions={"bad": {"type": "bogus"}}))
+
+
 def test_question_count_is_bounded_to_one_through_sixty_four():
     questions = {f"q{i}": {"type": "noul"} for i in range(64)}
     assert (

@@ -930,6 +930,91 @@ async def test_models_response_stamps_effective_capabilities_when_upstream_omits
     assert by_id["decision-explicit"]["capabilities"] == ["decision"]
 
 
+@pytest.mark.anyio
+async def test_models_response_decision_fallback_uses_the_shared_capabilities_helper(
+    monkeypatch,
+):
+    registry_entry = RegistryEntry(
+        host_id="host-1",
+        instance_id="inst-1",
+        url="http://test-host:3500",
+        api_key="instance-api-key",
+        model_alias="decision-demo",
+        backend_type="huggingface_decision",
+    )
+    upstream_models = {
+        "models": [{"name": "decision-demo"}],
+        "data": [{"id": "decision-demo", "object": "model"}],
+    }
+    calls: list[str] = []
+    real = OpenAIGateway._fallback_capabilities
+
+    def _recording_fallback(backend_type: str) -> list[str]:
+        calls.append(backend_type)
+        return real(backend_type)
+
+    monkeypatch.setattr(
+        OpenAIGateway, "_fallback_capabilities", staticmethod(_recording_fallback)
+    )
+
+    gateway = OpenAIGateway()
+    gateway.session = _URLSession(
+        {"http://test-host:3500/v1/models": _Response(200, upstream_models)}
+    )
+
+    with patch(
+        "app.gateway.registry_store.get_registry",
+        AsyncMock(return_value={"decision-demo": [registry_entry]}),
+    ):
+        result = await gateway.get_available_models()
+
+    assert calls == ["huggingface_decision"]
+    assert result["models"][0]["capabilities"] == ["decision"]
+    assert result["data"][0]["capabilities"] == ["decision"]
+
+
+@pytest.mark.anyio
+async def test_models_response_non_decision_fallback_skips_the_capabilities_helper(
+    monkeypatch,
+):
+    registry_entry = RegistryEntry(
+        host_id="host-1",
+        instance_id="inst-1",
+        url="http://test-host:3500",
+        api_key="instance-api-key",
+        model_alias="chat-model",
+        backend_type="sglang",
+    )
+    upstream_models = {
+        "models": [{"name": "chat-model"}],
+        "data": [{"id": "chat-model", "object": "model"}],
+    }
+    calls: list[str] = []
+
+    def _recording_fallback(backend_type: str) -> list[str]:
+        calls.append(backend_type)
+        return ["completion"]
+
+    monkeypatch.setattr(
+        OpenAIGateway, "_fallback_capabilities", staticmethod(_recording_fallback)
+    )
+
+    gateway = OpenAIGateway()
+    gateway.session = _URLSession(
+        {"http://test-host:3500/v1/models": _Response(200, upstream_models)}
+    )
+
+    with patch(
+        "app.gateway.registry_store.get_registry",
+        AsyncMock(return_value={"chat-model": [registry_entry]}),
+    ):
+        result = await gateway.get_available_models()
+
+    assert calls == []
+    assert "capabilities" not in result["models"][0]
+    assert "capabilities" not in result["data"][0]
+
+
 def test_ws_instance_payload_carries_capabilities():
     entry = RegistryEntry.from_ws_instance(
         host_id="host-1",

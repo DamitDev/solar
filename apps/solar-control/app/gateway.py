@@ -1387,7 +1387,7 @@ class OpenAIGateway:
                             list(instance.capabilities)
                             if instance.capabilities
                             else (
-                                ["decision"]
+                                self._fallback_capabilities(instance.backend_type)
                                 if instance.backend_type == "huggingface_decision"
                                 else []
                             )
