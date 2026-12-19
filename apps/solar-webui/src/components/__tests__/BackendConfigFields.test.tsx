@@ -2,6 +2,7 @@ import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { BackendConfigFields } from '@/components/BackendConfigFields';
+import { stripEmptyOptionalFields } from '@/lib/backendConfig';
 
 const sglangButton = () => screen.getByRole('button', { name: /SGLang/ });
 const vllmButton = () => screen.getByRole('button', { name: /vLLM/ });
@@ -137,5 +138,162 @@ describe('BackendConfigFields backend selection', () => {
     expect((262144 - min) % step).toBe(0);
     expect(input.validity.stepMismatch).toBe(false);
     expect(input.validity.rangeUnderflow).toBe(false);
+  });
+});
+
+describe('BackendConfigFields mode switching', () => {
+  it('keeps model_id and alias when switching HuggingFace modes', async () => {
+    const onChange = vi.fn();
+    render(
+      <BackendConfigFields
+        value={{
+          backend_type: 'huggingface_causal',
+          model_id: 'org/model',
+          alias: 'model:1',
+          max_length: 4096,
+          trust_remote_code: true,
+        }}
+        onChange={onChange}
+        showAlias
+        showModelFields
+      />,
+    );
+
+    await userEvent.click(screen.getByRole('button', { name: /Decision/ }));
+
+    const next = onChange.mock.calls[0][0];
+    expect(next).toEqual(
+      expect.objectContaining({
+        backend_type: 'huggingface_decision',
+        model_id: 'org/model',
+        alias: 'model:1',
+        decision_config: '',
+        trust_remote_code: false,
+      }),
+    );
+    expect(next.max_length).toBeUndefined();
+  });
+
+  it('keeps the llama.cpp model path and alias when switching modes', async () => {
+    const onChange = vi.fn();
+    render(
+      <BackendConfigFields
+        value={{
+          backend_type: 'llamacpp',
+          model_type: 'llm',
+          model: '/models/model.gguf',
+          alias: 'model:1',
+          mmproj: '/models/mmproj.gguf',
+          chat_template_kwargs: '{"enable_thinking":true}',
+        }}
+        onChange={onChange}
+        showAlias
+        showModelFields
+      />,
+    );
+
+    await userEvent.click(screen.getByRole('button', { name: /Embedding/ }));
+
+    const next = onChange.mock.calls[0][0];
+    expect(next).toEqual(
+      expect.objectContaining({
+        backend_type: 'llamacpp',
+        model_type: 'embedding',
+        model: '/models/model.gguf',
+        alias: 'model:1',
+      }),
+    );
+    // mmproj is shared by the projector-rendering modes, so the switch keeps
+    // it in the form and stripEmptyOptionalFields drops it at submit.
+    expect(next.mmproj).toBe('/models/mmproj.gguf');
+    expect(stripEmptyOptionalFields(next)).not.toHaveProperty('mmproj');
+    expect(next.chat_template_kwargs).toBe('');
+  });
+
+  it('keeps the llama.cpp mmproj when switching from llm to decision', async () => {
+    const onChange = vi.fn();
+    render(
+      <BackendConfigFields
+        value={{
+          backend_type: 'llamacpp',
+          model_type: 'llm',
+          model: '/models/model.gguf',
+          alias: 'model:1',
+          mmproj: '/models/mmproj.gguf',
+          mmproj_offload: false,
+        }}
+        onChange={onChange}
+        showAlias
+        showModelFields
+      />,
+    );
+
+    await userEvent.click(screen.getByRole('button', { name: /Decision/ }));
+
+    const next = onChange.mock.calls[0][0];
+    expect(next).toEqual(
+      expect.objectContaining({
+        backend_type: 'llamacpp',
+        model_type: 'decision',
+        model: '/models/model.gguf',
+        alias: 'model:1',
+        mmproj: '/models/mmproj.gguf',
+        mmproj_offload: false,
+      }),
+    );
+    expect(stripEmptyOptionalFields(next)).toMatchObject({
+      mmproj: '/models/mmproj.gguf',
+      mmproj_offload: false,
+    });
+  });
+
+  it('strips the preserved mmproj for embedding and reranker at submit', async () => {
+    const onChange = vi.fn();
+    render(
+      <BackendConfigFields
+        value={{
+          backend_type: 'llamacpp',
+          model_type: 'llm',
+          model: '/models/model.gguf',
+          mmproj: '/models/mmproj.gguf',
+          mmproj_offload: false,
+        }}
+        onChange={onChange}
+        showModelFields
+      />,
+    );
+
+    await userEvent.click(screen.getByRole('button', { name: /Embedding/ }));
+    const embeddingSwitch = onChange.mock.calls[0][0];
+    expect(embeddingSwitch.mmproj).toBe('/models/mmproj.gguf');
+    const embedding = stripEmptyOptionalFields(embeddingSwitch);
+    expect(embedding).not.toHaveProperty('mmproj');
+    expect(embedding).not.toHaveProperty('mmproj_offload');
+
+    await userEvent.click(screen.getByRole('button', { name: /Reranker/ }));
+    const rerankerSwitch = onChange.mock.calls[1][0];
+    expect(rerankerSwitch.mmproj).toBe('/models/mmproj.gguf');
+    const reranker = stripEmptyOptionalFields(rerankerSwitch);
+    expect(reranker).not.toHaveProperty('mmproj');
+    expect(reranker).not.toHaveProperty('mmproj_offload');
+  });
+
+  it('clears the previous backend model_id and alias when switching backends', async () => {
+    const onChange = vi.fn();
+    render(
+      <BackendConfigFields
+        value={{ backend_type: 'huggingface_causal', model_id: 'org/model', alias: 'model:1' }}
+        onChange={onChange}
+        showAlias
+        showModelFields
+      />,
+    );
+
+    await userEvent.click(screen.getByRole('button', { name: /llama\.cpp/ }));
+
+    const next = onChange.mock.calls[0][0];
+    expect(next.backend_type).toBe('llamacpp');
+    expect(next.model_id).toBeUndefined();
+    expect(next.alias).toBe('');
   });
 });

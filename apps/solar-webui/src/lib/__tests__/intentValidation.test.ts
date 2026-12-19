@@ -84,6 +84,77 @@ describe('validateIntentRequest', () => {
       expect(fieldNames({ backend: { backend_type: 'quantum' } })).toContain('backend');
     });
 
+    it('accepts the HuggingFace decision backend with its decision fields', () => {
+      expect(
+        errorsFor({
+          model_source: 'huggingface://org/decision-model',
+          backend: {
+            backend_type: 'huggingface_decision',
+            device: 'cuda',
+            dtype: 'float16',
+            trust_remote_code: true,
+            decision_config: 'decision.json',
+            file_filters: ['*.safetensors'],
+          },
+        }),
+      ).toEqual([]);
+    });
+
+    it('rejects model_file on the HuggingFace decision backend', () => {
+      expect(
+        fieldNames({
+          model_source: 'huggingface://org/decision-model',
+          backend: { backend_type: 'huggingface_decision', model_file: 'x.bin' },
+        }),
+      ).toEqual(['backend.model_file']);
+    });
+
+    it('accepts mmproj on a llama.cpp decision intent and rejects decision_config there', () => {
+      expect(
+        errorsFor({
+          model_source: 'repo://org/decision:v1',
+          backend: { backend_type: 'llamacpp', model_type: 'decision', mmproj: 'mmproj.gguf' },
+        }),
+      ).toEqual([]);
+      expect(
+        fieldNames({
+          model_source: 'repo://org/decision:v1',
+          backend: { backend_type: 'llamacpp', model_type: 'decision', decision_config: 'decision.json' },
+        }),
+      ).toContain('backend.decision_config');
+    });
+
+    it('rejects decision_config on other HuggingFace backends', () => {
+      expect(
+        fieldNames({
+          model_source: 'huggingface://org/model',
+          backend: { backend_type: 'huggingface_causal', decision_config: 'decision.json' },
+        }),
+      ).toContain('backend.decision_config');
+    });
+
+    it('rejects max_length on the HuggingFace decision backend', () => {
+      expect(
+        fieldNames({
+          model_source: 'huggingface://org/decision-model',
+          backend: { backend_type: 'huggingface_decision', max_length: 512 },
+        }),
+      ).toContain('backend.max_length');
+    });
+
+    it('grandfathers an unchanged decision field on edit', () => {
+      expect(
+        validateIntentRequest(
+          {
+            ...validRequest,
+            model_source: 'huggingface://org/model',
+            backend: { backend_type: 'huggingface_causal', decision_config: 'decision.json' },
+          } as any,
+          ['decision_config'],
+        ),
+      ).toEqual([]);
+    });
+
     it('rejects server-derived fields inside backend', () => {
       const withForbidden = {
         backend: {

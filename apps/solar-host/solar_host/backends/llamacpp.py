@@ -281,11 +281,13 @@ class LlamaCppRunner(BackendRunner):
         ]
 
     def get_supported_endpoints_for_model_type(self, model_type: str) -> list[str]:
-        """Return endpoints based on llama.cpp model_type (llm, embedding, reranker)."""
+        """Return endpoints by llama.cpp model_type (llm, embedding, reranker, decision)."""
         if model_type == "embedding":
             return ["/v1/embeddings", "/v1/models"]
         elif model_type == "reranker":
             return ["/v1/rerank", "/v1/models"]
+        elif model_type == "decision":
+            return ["/v1/systemone", "/v1/models"]
         return ["/v1/chat/completions", "/v1/completions", "/v1/models"]
 
     def initialize_context(self) -> dict[str, Any]:

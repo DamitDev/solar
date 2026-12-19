@@ -1,3 +1,4 @@
+from typing import Any, cast
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -518,7 +519,500 @@ async def test_models_response_prefers_upstream_capabilities_over_host_ones():
     ):
         result = await gateway.get_available_models()
 
+    assert result["models"][0]["capabilities"] == ["completion"]
     assert result["data"][0]["capabilities"] == ["completion"]
+
+
+@pytest.mark.parametrize(
+    ("host_caps", "expected"),
+    [
+        (["decision"], ["decision"]),
+        (["decision", "multimodal"], ["decision", "multimodal"]),
+    ],
+)
+@pytest.mark.anyio
+async def test_models_response_llama_decision_overrides_upstream_chat_capabilities(
+    host_caps, expected
+):
+    """llama-server advertises chat capabilities even for decision GGUFs."""
+    registry_entry = RegistryEntry(
+        host_id="host-1",
+        instance_id="inst-1",
+        url="http://test-host:3500",
+        api_key="instance-api-key",
+        model_alias="decision-llama",
+        backend_type="llamacpp",
+        capabilities=host_caps,
+    )
+    upstream_models = {
+        "models": [
+            {
+                "name": "decision-llama",
+                "model": "decision-llama",
+                "capabilities": ["completion", "multimodal"],
+            }
+        ],
+        "data": [
+            {
+                "id": "decision-llama",
+                "object": "model",
+                "owned_by": "llamacpp",
+            }
+        ],
+    }
+
+    gateway = OpenAIGateway()
+    gateway.session = _URLSession(
+        {"http://test-host:3500/v1/models": _Response(200, upstream_models)}
+    )
+
+    with patch(
+        "app.gateway.registry_store.get_registry",
+        AsyncMock(return_value={"decision-llama": [registry_entry]}),
+    ):
+        result = await gateway.get_available_models()
+
+    assert result["models"][0]["capabilities"] == expected
+    assert result["data"][0]["capabilities"] == expected
+
+
+@pytest.mark.anyio
+async def test_models_response_llama_without_host_capabilities_keeps_upstream():
+    """A legacy host without capabilities cannot identify a decision GGUF."""
+    registry_entry = RegistryEntry(
+        host_id="host-1",
+        instance_id="inst-1",
+        url="http://test-host:3500",
+        api_key="instance-api-key",
+        model_alias="decision-llama",
+        backend_type="llamacpp",
+    )
+    upstream_models = {
+        "models": [
+            {
+                "name": "decision-llama",
+                "model": "decision-llama",
+                "capabilities": ["completion", "multimodal"],
+            }
+        ],
+        "data": [
+            {
+                "id": "decision-llama",
+                "object": "model",
+                "owned_by": "llamacpp",
+            }
+        ],
+    }
+
+    gateway = OpenAIGateway()
+    gateway.session = _URLSession(
+        {"http://test-host:3500/v1/models": _Response(200, upstream_models)}
+    )
+
+    with patch(
+        "app.gateway.registry_store.get_registry",
+        AsyncMock(return_value={"decision-llama": [registry_entry]}),
+    ):
+        result = await gateway.get_available_models()
+
+    assert result["models"][0]["capabilities"] == ["completion", "multimodal"]
+    assert result["data"][0]["capabilities"] == ["completion", "multimodal"]
+
+
+@pytest.mark.anyio
+async def test_models_response_leaves_capabilities_absent_when_nobody_reports_them():
+    """Non-decision llama.cpp entries must not be mislabeled as completion."""
+    registry_entry = RegistryEntry(
+        host_id="host-1",
+        instance_id="inst-1",
+        url="http://test-host:3500",
+        api_key="instance-api-key",
+        model_alias="embedding-model",
+        backend_type="llamacpp",
+    )
+    upstream_models = {
+        "models": [{"name": "embedding-model", "model": "embedding-model"}],
+        "data": [{"id": "embedding-model", "object": "model", "owned_by": "llamacpp"}],
+    }
+
+    gateway = OpenAIGateway()
+    gateway.session = _URLSession(
+        {"http://test-host:3500/v1/models": _Response(200, upstream_models)}
+    )
+
+    with patch(
+        "app.gateway.registry_store.get_registry",
+        AsyncMock(return_value={"embedding-model": [registry_entry]}),
+    ):
+        result = await gateway.get_available_models()
+
+    assert "capabilities" not in result["models"][0]
+    assert "capabilities" not in result["data"][0]
+
+
+@pytest.mark.anyio
+async def test_models_response_hf_decision_keeps_upstream_multimodal_capability():
+    """hf_server knows whether the loaded processor can accept images."""
+    registry_entry = RegistryEntry(
+        host_id="host-1",
+        instance_id="inst-1",
+        url="http://test-host:3500",
+        api_key="instance-api-key",
+        model_alias="decision-hf",
+        backend_type="huggingface_decision",
+        capabilities=["decision"],
+    )
+    upstream_models = {
+        "models": [
+            {
+                "name": "decision-hf",
+                "model": "decision-hf",
+                "capabilities": ["decision", "multimodal"],
+            }
+        ],
+        "data": [
+            {
+                "id": "decision-hf",
+                "object": "model",
+                "owned_by": "huggingface",
+                "capabilities": ["decision", "multimodal"],
+            }
+        ],
+    }
+
+    gateway = OpenAIGateway()
+    gateway.session = _URLSession(
+        {"http://test-host:3500/v1/models": _Response(200, upstream_models)}
+    )
+
+    with patch(
+        "app.gateway.registry_store.get_registry",
+        AsyncMock(return_value={"decision-hf": [registry_entry]}),
+    ):
+        result = await gateway.get_available_models()
+
+    assert result["models"][0]["capabilities"] == ["decision", "multimodal"]
+    assert result["data"][0]["capabilities"] == ["decision", "multimodal"]
+
+
+def test_fallback_capabilities_advertise_decision():
+    assert OpenAIGateway._fallback_capabilities("huggingface_decision") == ["decision"]
+
+
+@pytest.mark.parametrize(
+    ("advertised", "expected"),
+    [
+        (None, ["decision"]),
+        (["decision", "multimodal"], ["decision", "multimodal"]),
+    ],
+)
+def test_alias_fallback_decision_metadata_and_capabilities(advertised, expected):
+    gateway = OpenAIGateway()
+    entry = RegistryEntry(
+        host_id="host-1",
+        instance_id="inst-1",
+        url="http://test-host:3500",
+        api_key="instance-api-key",
+        model_alias="decision-demo",
+        backend_type="huggingface_decision",
+        capabilities=advertised,
+    )
+
+    data, ollama = gateway._alias_fallback("decision-demo", entry, None)
+
+    assert data["decision-demo"]["capabilities"] == expected
+    fallback = ollama["decision-demo"]
+    assert fallback["name"] == "decision-demo"
+    assert fallback["description"] == ""
+    assert fallback["release_date"] == ""
+    assert fallback["capabilities"] == expected
+
+
+@pytest.mark.anyio
+async def test_models_response_stamps_typesafe_metadata_on_probed_entries():
+    registry_entry = RegistryEntry(
+        host_id="host-1",
+        instance_id="inst-1",
+        url="http://test-host:3500",
+        api_key="instance-api-key",
+        model_alias="decision-demo",
+        backend_type="huggingface_decision",
+        capabilities=["decision", "multimodal"],
+    )
+    upstream_models = {
+        "models": [
+            {
+                "name": "decision-demo",
+                "model": "decision-demo",
+                "description": "Tone decisions",
+                "capabilities": ["decision"],
+            },
+            {
+                "model": "decision-derived",
+                "description": None,
+                "capabilities": ["decision"],
+            },
+            {
+                "name": "decision-dated",
+                "description": "Released",
+                "release_date": "2026-11-01",
+                "capabilities": ["decision", "multimodal"],
+            },
+            {
+                "name": "decision-sanitized",
+                "description": 123,
+                "release_date": ["2026-11-01"],
+                "capabilities": ["decision"],
+            },
+        ],
+        "data": [],
+    }
+
+    gateway = OpenAIGateway()
+    gateway.session = _URLSession(
+        {"http://test-host:3500/v1/models": _Response(200, upstream_models)}
+    )
+
+    with patch(
+        "app.gateway.registry_store.get_registry",
+        AsyncMock(return_value={"decision-demo": [registry_entry]}),
+    ):
+        result = await gateway.get_available_models()
+
+    assert [model["name"] for model in result["models"]] == [
+        "decision-demo",
+        "decision-derived",
+        "decision-dated",
+        "decision-sanitized",
+    ]
+    by_name = {model["name"]: model for model in result["models"]}
+    assert by_name["decision-demo"]["description"] == "Tone decisions"
+    assert by_name["decision-demo"]["release_date"] == ""
+    assert by_name["decision-demo"]["capabilities"] == ["decision"]
+    assert by_name["decision-derived"]["description"] == ""
+    assert by_name["decision-derived"]["release_date"] == ""
+    assert by_name["decision-dated"]["description"] == "Released"
+    assert by_name["decision-dated"]["release_date"] == "2026-11-01"
+    assert by_name["decision-sanitized"]["description"] == ""
+    assert by_name["decision-sanitized"]["release_date"] == ""
+
+
+def test_stamp_model_metadata_coerces_a_non_string_fallback_name():
+    stamped = OpenAIGateway._stamp_model_metadata({"name": 7}, cast(Any, 7))
+
+    assert stamped["name"] == ""
+    assert stamped["description"] == ""
+    assert stamped["release_date"] == ""
+
+
+def test_stamp_model_metadata_uses_a_string_model_name_over_the_fallback():
+    stamped = OpenAIGateway._stamp_model_metadata(
+        {"name": ["bad"], "model": "decision-from-model"}, "fallback"
+    )
+
+    assert stamped["name"] == "decision-from-model"
+
+
+@pytest.mark.anyio
+async def test_models_response_skips_entries_with_malformed_names():
+    registry_entry = RegistryEntry(
+        host_id="host-1",
+        instance_id="inst-1",
+        url="http://test-host:3500",
+        api_key="instance-api-key",
+        model_alias="decision-demo",
+        backend_type="huggingface_decision",
+        capabilities=["decision", "multimodal"],
+    )
+    upstream_models = {
+        "models": [
+            {"name": 7, "description": "integer name"},
+            {"name": ["unhashable"], "description": "list name"},
+            {
+                "name": 42,
+                "model": "decision-from-model",
+                "description": "invalid name with a valid model",
+            },
+            {"name": "", "model": "", "description": "empty names"},
+            {"name": "decision-valid", "description": "valid"},
+        ],
+        "data": [
+            {"id": "decision-valid", "object": "model"},
+            {"id": "decision-from-model", "object": "model"},
+        ],
+    }
+
+    gateway = OpenAIGateway()
+    gateway.session = _URLSession(
+        {"http://test-host:3500/v1/models": _Response(200, upstream_models)}
+    )
+
+    with patch(
+        "app.gateway.registry_store.get_registry",
+        AsyncMock(return_value={"decision-demo": [registry_entry]}),
+    ):
+        result = await gateway.get_available_models()
+
+    assert [model["name"] for model in result["models"]] == [
+        "decision-from-model",
+        "decision-valid",
+    ]
+    assert all(isinstance(model["name"], str) for model in result["models"])
+    by_name = {model["name"]: model for model in result["models"]}
+    assert by_name["decision-from-model"]["description"] == (
+        "invalid name with a valid model"
+    )
+    assert by_name["decision-from-model"]["release_date"] == ""
+    assert by_name["decision-from-model"]["capabilities"] == [
+        "decision",
+        "multimodal",
+    ]
+    assert [model["id"] for model in result["data"]] == [
+        "decision-valid",
+        "decision-from-model",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("advertised", "expected"),
+    [
+        (None, ["decision"]),
+        (["decision", "multimodal"], ["decision", "multimodal"]),
+    ],
+)
+@pytest.mark.anyio
+async def test_models_response_stamps_effective_capabilities_when_upstream_omits_them(
+    advertised, expected
+):
+    registry_entry = RegistryEntry(
+        host_id="host-1",
+        instance_id="inst-1",
+        url="http://test-host:3500",
+        api_key="instance-api-key",
+        model_alias="decision-demo",
+        backend_type="huggingface_decision",
+        capabilities=advertised,
+    )
+    upstream_models = {
+        "models": [
+            {"name": "decision-demo", "description": "No capabilities field"},
+            {"name": "decision-empty", "capabilities": []},
+        ],
+        "data": [
+            {"id": "decision-demo", "object": "model"},
+            {"id": "decision-empty", "object": "model", "capabilities": []},
+            {
+                "id": "decision-explicit",
+                "object": "model",
+                "capabilities": ["decision"],
+            },
+        ],
+    }
+
+    gateway = OpenAIGateway()
+    gateway.session = _URLSession(
+        {"http://test-host:3500/v1/models": _Response(200, upstream_models)}
+    )
+
+    with patch(
+        "app.gateway.registry_store.get_registry",
+        AsyncMock(return_value={"decision-demo": [registry_entry]}),
+    ):
+        result = await gateway.get_available_models()
+
+    assert [model["capabilities"] for model in result["models"]] == [
+        expected,
+        expected,
+    ]
+    by_id = {model["id"]: model for model in result["data"]}
+    assert by_id["decision-demo"]["capabilities"] == expected
+    assert by_id["decision-empty"]["capabilities"] == expected
+    assert by_id["decision-explicit"]["capabilities"] == ["decision"]
+
+
+@pytest.mark.anyio
+async def test_models_response_decision_fallback_uses_the_shared_capabilities_helper(
+    monkeypatch,
+):
+    registry_entry = RegistryEntry(
+        host_id="host-1",
+        instance_id="inst-1",
+        url="http://test-host:3500",
+        api_key="instance-api-key",
+        model_alias="decision-demo",
+        backend_type="huggingface_decision",
+    )
+    upstream_models = {
+        "models": [{"name": "decision-demo"}],
+        "data": [{"id": "decision-demo", "object": "model"}],
+    }
+    calls: list[str] = []
+    real = OpenAIGateway._fallback_capabilities
+
+    def _recording_fallback(backend_type: str) -> list[str]:
+        calls.append(backend_type)
+        return real(backend_type)
+
+    monkeypatch.setattr(
+        OpenAIGateway, "_fallback_capabilities", staticmethod(_recording_fallback)
+    )
+
+    gateway = OpenAIGateway()
+    gateway.session = _URLSession(
+        {"http://test-host:3500/v1/models": _Response(200, upstream_models)}
+    )
+
+    with patch(
+        "app.gateway.registry_store.get_registry",
+        AsyncMock(return_value={"decision-demo": [registry_entry]}),
+    ):
+        result = await gateway.get_available_models()
+
+    assert calls == ["huggingface_decision"]
+    assert result["models"][0]["capabilities"] == ["decision"]
+    assert result["data"][0]["capabilities"] == ["decision"]
+
+
+@pytest.mark.anyio
+async def test_models_response_non_decision_fallback_skips_the_capabilities_helper(
+    monkeypatch,
+):
+    registry_entry = RegistryEntry(
+        host_id="host-1",
+        instance_id="inst-1",
+        url="http://test-host:3500",
+        api_key="instance-api-key",
+        model_alias="chat-model",
+        backend_type="sglang",
+    )
+    upstream_models = {
+        "models": [{"name": "chat-model"}],
+        "data": [{"id": "chat-model", "object": "model"}],
+    }
+    calls: list[str] = []
+
+    def _recording_fallback(backend_type: str) -> list[str]:
+        calls.append(backend_type)
+        return ["completion"]
+
+    monkeypatch.setattr(
+        OpenAIGateway, "_fallback_capabilities", staticmethod(_recording_fallback)
+    )
+
+    gateway = OpenAIGateway()
+    gateway.session = _URLSession(
+        {"http://test-host:3500/v1/models": _Response(200, upstream_models)}
+    )
+
+    with patch(
+        "app.gateway.registry_store.get_registry",
+        AsyncMock(return_value={"chat-model": [registry_entry]}),
+    ):
+        result = await gateway.get_available_models()
+
+    assert calls == []
+    assert "capabilities" not in result["models"][0]
+    assert "capabilities" not in result["data"][0]
 
 
 def test_ws_instance_payload_carries_capabilities():

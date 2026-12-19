@@ -4,7 +4,7 @@
  * fast-refresh keeps working for BackendConfigFields.
  */
 
-import { Cpu, MessageSquare, Binary, Tags, Search, AudioLines } from 'lucide-react';
+import { Cpu, MessageSquare, Binary, Tags, Search, AudioLines, Scale } from 'lucide-react';
 import { BackendType, LlamaCppSplitMode, SpecType } from '@/api/types';
 
 export type PrimaryBackend =
@@ -16,8 +16,8 @@ export type PrimaryBackend =
   | 'whispercpp'
   | 'nemospeech';
 
-export type LlamaCppMode = 'llm' | 'embedding' | 'reranker';
-export type HuggingFaceMode = 'causal' | 'classifier' | 'embedding' | 'audio';
+export type LlamaCppMode = 'llm' | 'embedding' | 'reranker' | 'decision';
+export type HuggingFaceMode = 'causal' | 'classifier' | 'embedding' | 'audio' | 'decision';
 
 export type ModeOption = {
   value: string;
@@ -121,6 +121,7 @@ export const LLAMACPP_MODES: ModeOption[] = [
   { value: 'llm', label: 'Text Generation', icon: MessageSquare, description: 'Chat & text completion' },
   { value: 'embedding', label: 'Embedding', icon: Binary, description: 'Vector embeddings' },
   { value: 'reranker', label: 'Reranker', icon: Search, description: 'Document reranking' },
+  { value: 'decision', label: 'Decision', icon: Scale, description: 'Typed questions with probabilities' },
 ];
 
 export const HUGGINGFACE_MODES: ModeOption[] = [
@@ -132,6 +133,12 @@ export const HUGGINGFACE_MODES: ModeOption[] = [
     label: 'Audio Transcription',
     icon: AudioLines,
     description: 'Speech-to-text models',
+  },
+  {
+    value: 'decision',
+    label: 'Decision',
+    icon: Scale,
+    description: 'Typed questions with probabilities',
   },
 ];
 
@@ -350,6 +357,8 @@ export const getBackendTypeFromSelection = (primary: PrimaryBackend, mode: strin
       return 'huggingface_embedding';
     case 'audio':
       return 'huggingface_audio';
+    case 'decision':
+      return 'huggingface_decision';
     default:
       return 'huggingface_causal';
   }
@@ -541,6 +550,18 @@ export const getDefaultConfig = (primary: PrimaryBackend, mode: string, forInten
         batch_size: 8,
         trust_remote_code: false,
       };
+    case 'decision':
+      return {
+        ...base,
+        backend_type: 'huggingface_decision',
+        // An intent pulls the snapshot itself, so it names the files to keep.
+        ...(forIntent ? { file_filters: [] } : { model_id: '' }),
+        ...(forIntent ? {} : { alias: '' }),
+        device: 'auto',
+        dtype: 'auto',
+        trust_remote_code: false,
+        decision_config: '',
+      };
     default:
       return base;
   }
@@ -589,6 +610,8 @@ export const stripEmptyOptionalFields = (config: Record<string, any>): Record<st
     'diar_model',
     'instruction',
     'translate_to',
+    // HuggingFace decision: an empty path means the repo's own decision.json.
+    'decision_config',
   ]) {
     if (!next[field]) delete next[field];
   }
@@ -600,6 +623,25 @@ export const stripEmptyOptionalFields = (config: Record<string, any>): Record<st
   if (Array.isArray(next.extra_args) && next.extra_args.length === 0) delete next.extra_args;
   if (next.extra_env && typeof next.extra_env === 'object' && Object.keys(next.extra_env).length === 0) {
     delete next.extra_env;
+  }
+
+  // A decision config takes no generation-only llama.cpp flags (the shared
+  // form hides them for that mode). Embedding and reranker configs keep them:
+  // llama-server accepts those flags for any model type and the host passes
+  // them through unchanged.
+  if (next.backend_type === 'llamacpp' && next.model_type === 'decision') {
+    delete next.special;
+    delete next.chat_template_file;
+    delete next.chat_template_kwargs;
+    delete next.reasoning;
+    delete next.reasoning_budget;
+  }
+  if (next.backend_type === 'llamacpp' && next.model_type) {
+    if (next.model_type !== 'embedding') delete next.pooling;
+    if (next.model_type !== 'llm' && next.model_type !== 'decision') {
+      delete next.mmproj;
+      delete next.mmproj_offload;
+    }
   }
 
   // Speculative decoding is a generation-only feature and each type takes a

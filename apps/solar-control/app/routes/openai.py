@@ -7,6 +7,7 @@ exactly one endpoint, whose model scoping restricts the registry.
 """
 
 import asyncio
+import base64
 import json
 import logging
 import shutil
@@ -14,6 +15,7 @@ import tempfile
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import ValidationError
 from python_multipart.exceptions import MultipartParseError
@@ -24,6 +26,7 @@ from starlette.formparsers import MultiPartException
 from app.config import settings
 from app.gateway import (
     MultipartUpload,
+    SystemOneAssetConflictError,
     UpstreamResponse,
     UpstreamServiceError,
     VirtualModelUnavailableError,
@@ -35,6 +38,7 @@ from app.models import (
     CompletionRequest,
     EmbeddingRequest,
     RerankRequest,
+    SystemOneRequest,
     TranscriptionRequest,
 )
 from app.services.client_ip import resolve_client_ip
@@ -400,6 +404,215 @@ async def classify(request: ClassifyRequest, client: Request):
         _raise_model_not_found(request.model)
     except Exception as e:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=str(e))
+
+
+_SYSTEMONE_RELAY_STATUSES = frozenset({400, 422, 501})
+_SYSTEMONE_MAX_BODY_BYTES = 32 * 1024 * 1024
+
+
+class _SystemOneBodyTooLarge(Exception):
+    pass
+
+
+def _limit_systemone_body(request: Request) -> Request:
+    """Cap the System One request body at the contract's 32 MiB budget."""
+    content_length = request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            if int(content_length) > _SYSTEMONE_MAX_BODY_BYTES:
+                raise HTTPException(status_code=413, detail="request body too large")
+        except ValueError:
+            pass
+
+    original_receive = request.receive
+    received = 0
+
+    async def limited_receive():
+        nonlocal received
+        message = await original_receive()
+        if message.get("type") == "http.request":
+            received += len(message.get("body", b""))
+            if received > _SYSTEMONE_MAX_BODY_BYTES:
+                raise _SystemOneBodyTooLarge
+        return message
+
+    return Request(request.scope, receive=limited_receive)
+
+
+def _multipart_asset_format(upload: UploadFile, data: bytes) -> str | None:
+    """Derive an asset format from leading bytes, falling back to content type."""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "jpeg"
+    content_type = (upload.content_type or "").split(";", 1)[0].strip().lower()
+    known = {
+        "image/png": "png",
+        "image/jpeg": "jpeg",
+        "image/jpg": "jpeg",
+    }
+    return known.get(content_type)
+
+
+def _encode_asset_base64(data: bytes) -> str:
+    """Encode one multipart asset for the JSON contract (runs in a worker thread)."""
+    return base64.b64encode(data).decode("ascii")
+
+
+async def _parse_systemone_request(request: Request) -> SystemOneRequest:
+    """Read a System One request from JSON or the SDK's multipart form.
+
+    The multipart form carries the JSON request in the ``request`` part and one
+    image part per asset named by its ``part`` field; fold those bytes back
+    into ``assets[*].data_base64`` so the forwarded body is the standard JSON
+    contract. The ``TypeSafe-Danger-Zone-*`` headers are accepted and ignored.
+    """
+    content_type = request.headers.get("content-type", "").lower()
+    if content_type.startswith("multipart/form-data"):
+        try:
+            # Deliberate exception to Starlette's default 1 MiB per-field cap:
+            # the System One `request` JSON part carries the whole request
+            # (long state, questions, inline assets) and the contract allows a
+            # 32 MiB body. Only this route raises the cap; the audio route
+            # keeps the default. _limit_systemone_body enforces the overall
+            # 32 MiB body budget.
+            form = await request.form(max_part_size=_SYSTEMONE_MAX_BODY_BYTES)
+        except _SystemOneBodyTooLarge as exc:
+            raise HTTPException(
+                status_code=413, detail="request body too large"
+            ) from exc
+        except (MultipartParseError, MultiPartException, StarletteHTTPException):
+            raise HTTPException(status_code=400, detail="malformed multipart body")
+        try:
+            raw = form.get("request")
+            if not isinstance(raw, str):
+                raise HTTPException(
+                    status_code=400, detail="multipart field 'request' is required"
+                )
+            try:
+                payload = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                raise HTTPException(
+                    status_code=400,
+                    detail="multipart 'request' part is not valid JSON",
+                ) from exc
+            if not isinstance(payload, dict):
+                raise HTTPException(
+                    status_code=400,
+                    detail="multipart 'request' part must be a JSON object",
+                )
+            assets = payload.get("assets")
+            if isinstance(assets, dict):
+                used_parts: set[str] = set()
+                for asset in assets.values():
+                    if not isinstance(asset, dict):
+                        continue
+                    part = asset.get("part")
+                    if part is None:
+                        continue
+                    if not isinstance(part, str) or not part:
+                        raise HTTPException(
+                            status_code=400,
+                            detail="asset 'part' must be a non-empty string",
+                        )
+                    if part in used_parts:
+                        raise HTTPException(
+                            status_code=400,
+                            detail=(
+                                f"multipart part '{part}' is used by more than one asset"
+                            ),
+                        )
+                    used_parts.add(part)
+                    upload = form.get(part)
+                    if not isinstance(upload, UploadFile):
+                        raise HTTPException(
+                            status_code=400,
+                            detail=f"multipart part '{part}' is missing",
+                        )
+                    data = await upload.read()
+                    if not asset.get("format"):
+                        derived_format = _multipart_asset_format(upload, data)
+                        if derived_format is not None:
+                            asset["format"] = derived_format
+                    # Up to 32 MiB of images per request: encode off the event loop.
+                    asset["data_base64"] = await asyncio.to_thread(
+                        _encode_asset_base64, data
+                    )
+                    asset.pop("part", None)
+        finally:
+            await form.close()
+    else:
+        try:
+            payload = await request.json()
+        except _SystemOneBodyTooLarge as exc:
+            raise HTTPException(
+                status_code=413, detail="request body too large"
+            ) from exc
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise HTTPException(status_code=400, detail="invalid JSON body") from exc
+
+    try:
+        # Per-asset base64 decode and re-encode happen in the model validator;
+        # keep that CPU work off the event loop.
+        return await asyncio.to_thread(SystemOneRequest.model_validate, payload)
+    except ValidationError as exc:
+        detail = []
+        for error in exc.errors():
+            # Never echo the submitted input (which may be a multi-megabyte
+            # base64 image) in a validation response.
+            item = {
+                key: value
+                for key, value in error.items()
+                if key not in ("input", "url")
+            }
+            loc = item.get("loc")
+            item["loc"] = ["body", *loc] if isinstance(loc, (list, tuple)) else ["body"]
+            detail.append(item)
+        raise HTTPException(status_code=422, detail=jsonable_encoder(detail)) from exc
+
+
+@router.post("/systemone")
+async def systemone(request: Request):
+    payload = await _parse_systemone_request(_limit_systemone_body(request))
+    try:
+        client_ip = resolve_client_ip(request)
+        endpoint_id = _get_endpoint_id(request)
+        api_key_id, api_key_name = _get_api_key_attribution(request)
+        model_patterns = _model_patterns(request)
+        request_data = payload.model_dump(exclude_none=True)
+        result = await gateway.route_request(
+            payload.model,
+            "/v1/systemone",
+            request_data,
+            client_ip,
+            required_endpoint="/v1/systemone",
+            endpoint_id=endpoint_id,
+            model_patterns=model_patterns,
+            api_key_id=api_key_id,
+            api_key_name=api_key_name,
+            relay_statuses=_SYSTEMONE_RELAY_STATUSES,
+        )
+        if isinstance(result, UpstreamResponse):
+            return Response(
+                content=result.body,
+                status_code=result.status_code,
+                media_type=result.content_type,
+            )
+        return result
+    except VirtualModelUnavailableError as exc:
+        _raise_virtual_unavailable(exc)
+    except UpstreamServiceError as exc:
+        return Response(
+            content=exc.body.encode("utf-8", "replace"),
+            status_code=exc.status_code,
+            media_type=exc.content_type,
+        )
+    except SystemOneAssetConflictError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except ValueError:
+        _raise_model_not_found(payload.model)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=str(exc))
 
 
 @router.post("/embeddings")

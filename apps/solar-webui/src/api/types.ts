@@ -17,6 +17,7 @@ export type BackendType =
   | 'huggingface_embedding'
   | 'huggingface_vision'
   | 'huggingface_audio'
+  | 'huggingface_decision'
   | 'whispercpp'
   | 'nemospeech'
   | 'sglang'
@@ -101,7 +102,7 @@ export interface LlamaCppConfig extends BaseInstanceConfig {
   yarn_orig_ctx?: number;
   special?: boolean;
   ot?: string;
-  model_type?: 'llm' | 'embedding' | 'reranker';
+  model_type?: 'llm' | 'embedding' | 'reranker' | 'decision';
   pooling?: 'none' | 'mean' | 'cls' | 'last' | 'rank';
 }
 
@@ -202,6 +203,22 @@ export interface HuggingFaceAudioConfig extends BaseInstanceConfig {
 }
 
 /**
+ * HuggingFace decision config: Transformers' DecisionPipeline behind
+ * POST /v1/systemone. The model repo carries its own decision.json and
+ * decision_template.jinja; `decision_config` overrides the config path.
+ */
+export interface HuggingFaceDecisionConfig extends BaseInstanceConfig {
+  backend_type: 'huggingface_decision';
+  model_id: string;
+  model_source?: string;
+  file_filters?: string[];
+  device: string;
+  dtype: string;
+  trust_remote_code?: boolean;
+  decision_config?: string;
+}
+
+/**
  * SGLang config. Typed fields cover the knobs that are stable across SGLang
  * releases; `extra_args` / `extra_env` carry everything else, since SGLang's
  * flag surface moves faster than this type can.
@@ -293,6 +310,7 @@ export type InstanceConfig =
   | HuggingFaceClassificationConfig
   | HuggingFaceEmbeddingConfig
   | HuggingFaceAudioConfig
+  | HuggingFaceDecisionConfig
   | WhisperCppConfig
   | NemoSpeechConfig
   | SglangConfig
@@ -317,6 +335,10 @@ export function isHuggingFaceEmbeddingConfig(config: InstanceConfig): config is 
 
 export function isHuggingFaceAudioConfig(config: InstanceConfig): config is HuggingFaceAudioConfig {
   return config.backend_type === 'huggingface_audio';
+}
+
+export function isHuggingFaceDecisionConfig(config: InstanceConfig): config is HuggingFaceDecisionConfig {
+  return config.backend_type === 'huggingface_decision';
 }
 
 export function isWhisperCppConfig(config: InstanceConfig): config is WhisperCppConfig {
@@ -360,6 +382,8 @@ export function getBackendLabel(backendType: BackendType): string {
       return 'HF Embedding';
     case 'huggingface_audio':
       return 'HF Audio';
+    case 'huggingface_decision':
+      return 'HF Decision';
     case 'whispercpp':
       return 'whisper.cpp';
     case 'nemospeech':
@@ -385,6 +409,8 @@ export function getBackendColor(backendType: BackendType): string {
       return 'bg-nord-15 text-nord-6'; // Purple
     case 'huggingface_audio':
       return 'bg-nord-9 text-nord-6'; // Deep blue
+    case 'huggingface_decision':
+      return 'bg-nord-6 text-nord-0'; // Snow
     case 'whispercpp':
       return 'bg-nord-4 text-nord-0'; // Light blue
     case 'nemospeech':
@@ -399,7 +425,7 @@ export function getBackendColor(backendType: BackendType): string {
 }
 
 // Model category type for routing/display purposes
-export type ModelCategory = 'generation' | 'embedding' | 'classification' | 'reranker' | 'transcription';
+export type ModelCategory = 'generation' | 'embedding' | 'classification' | 'reranker' | 'transcription' | 'decision';
 
 // Get the effective model category considering llama.cpp model_type
 export function getModelCategory(config: InstanceConfig): ModelCategory {
@@ -410,6 +436,8 @@ export function getModelCategory(config: InstanceConfig): ModelCategory {
         return 'embedding';
       case 'reranker':
         return 'reranker';
+      case 'decision':
+        return 'decision';
       default:
         return 'generation';
     }
@@ -419,6 +447,9 @@ export function getModelCategory(config: InstanceConfig): ModelCategory {
   }
   if (isHuggingFaceEmbeddingConfig(config)) {
     return 'embedding';
+  }
+  if (isHuggingFaceDecisionConfig(config)) {
+    return 'decision';
   }
   if (isAudioConfig(config)) {
     return 'transcription';
@@ -435,6 +466,8 @@ export function getFullModelLabel(config: InstanceConfig): string {
         return 'llama.cpp Embedding';
       case 'reranker':
         return 'llama.cpp Reranker';
+      case 'decision':
+        return 'llama.cpp Decision';
       default:
         return 'llama.cpp';
     }
@@ -451,6 +484,8 @@ export function getFullModelColor(config: InstanceConfig): string {
         return 'bg-nord-15 text-nord-6'; // Purple (same as HF Embedding)
       case 'reranker':
         return 'bg-nord-12 text-nord-6'; // Orange for reranker
+      case 'decision':
+        return 'bg-nord-6 text-nord-0'; // Snow for decision
       default:
         return 'bg-nord-10 text-nord-6'; // Blue
     }
@@ -467,6 +502,8 @@ export function getFullModelHexColor(config: InstanceConfig): string {
         return '#B48EAD'; // Purple
       case 'reranker':
         return '#D08770'; // Orange
+      case 'decision':
+        return '#ECEFF4'; // Snow
       default:
         return '#5E81AC'; // Blue
     }
@@ -480,6 +517,8 @@ export function getFullModelHexColor(config: InstanceConfig): string {
       return '#B48EAD'; // Purple
     case 'huggingface_audio':
       return '#81A1C1'; // Deep blue
+    case 'huggingface_decision':
+      return '#ECEFF4'; // Snow
     case 'whispercpp':
       return '#88C0D0'; // Light blue
     case 'nemospeech':

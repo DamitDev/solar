@@ -34,7 +34,7 @@ from sqlalchemy import text
 
 from app.auth import auth_middleware
 from app.config import settings
-from app.database.connection import close_db, get_session_factory, init_db
+from app.database.connection import close_db, get_session_factory, init_db, run_isolated
 
 pytestmark = pytest.mark.infrastructure
 
@@ -115,12 +115,17 @@ def _make_app(include_management: bool = False):
     @app.get("/v1/stream")
     async def stream():
         async def generator():
-            factory = get_session_factory()
-            async with factory() as session:
-                await session.execute(text("SELECT 1"))
+            session = get_session_factory()()
+            try:
+                await run_isolated(session.execute(text("SELECT 1")))
                 for i in range(10):
                     yield f"data: chunk {i}\n\n".encode()
                     await asyncio.sleep(1.0)
+            finally:
+                # Match production: DB work and session close run
+                # cancellation-isolated so a client abort cannot strand
+                # the checked-out connection record until GC (#99).
+                await run_isolated(session.close())
 
         return StreamingResponse(generator(), media_type="text/event-stream")
 

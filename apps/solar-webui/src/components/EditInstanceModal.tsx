@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { X, MessageSquare, Tags, Binary, Search, Zap, Rocket, Mic, AudioLines } from 'lucide-react';
+import { X, MessageSquare, Tags, Binary, Search, Zap, Rocket, Mic, AudioLines, Scale } from 'lucide-react';
 import {
   Instance,
   InstanceConfig,
@@ -10,6 +10,7 @@ import {
   isHuggingFaceClassificationConfig,
   isHuggingFaceEmbeddingConfig,
   isHuggingFaceAudioConfig,
+  isHuggingFaceDecisionConfig,
   isAudioConfig,
   isWhisperCppConfig,
   isNemoSpeechConfig,
@@ -20,6 +21,7 @@ import {
   HuggingFaceClassificationConfig,
   HuggingFaceEmbeddingConfig,
   HuggingFaceAudioConfig,
+  HuggingFaceDecisionConfig,
   WhisperCppConfig,
   NemoSpeechConfig,
   SglangConfig,
@@ -40,6 +42,19 @@ interface EditInstanceModalProps {
 const DEVICE_OPTIONS = ['auto', 'cuda', 'mps', 'cpu'];
 const DTYPE_OPTIONS = ['auto', 'float16', 'bfloat16', 'float32'];
 
+// Generation-only flags a decision model never uses; the form hides them for
+// that mode, so a config saved as decision must not carry them. Embedding and
+// reranker configs keep them (llama-server accepts them for any model type).
+const LLAMA_DECISION_ONLY_FIELDS = [
+  'special',
+  'chat_template_file',
+  'chat_template_kwargs',
+  'reasoning',
+  'reasoning_budget',
+] as const;
+
+const LLAMA_LLM_ONLY_FIELDS = ['spec_type', 'spec_draft_n_max', 'spec_draft_model', 'spec_draft_conf_min'] as const;
+
 const BackendIcon = ({ config }: { config: InstanceConfig }) => {
   const backendType = getBackendType(config);
 
@@ -50,6 +65,8 @@ const BackendIcon = ({ config }: { config: InstanceConfig }) => {
         return <Binary size={18} className="text-nord-15" />;
       case 'reranker':
         return <Search size={18} className="text-nord-12" />;
+      case 'decision':
+        return <Scale size={18} className="text-nord-6" />;
       default:
         return <MessageSquare size={18} className="text-nord-10" />;
     }
@@ -64,6 +81,8 @@ const BackendIcon = ({ config }: { config: InstanceConfig }) => {
       return <Binary size={18} className="text-nord-15" />;
     case 'huggingface_audio':
       return <AudioLines size={18} className="text-nord-9" />;
+    case 'huggingface_decision':
+      return <Scale size={18} className="text-nord-6" />;
     case 'whispercpp':
       return <Mic size={18} className="text-nord-4" />;
     case 'nemospeech':
@@ -157,7 +176,13 @@ export function EditInstanceModal({ instance, hostId, onClose, onUpdate }: EditI
     // Strip empty strings from optional fields so the backend receives None
     // and llama.cpp uses its own defaults. Shared with the add/intent form so
     // the two editors cannot submit differently shaped configs.
-    if (isLlamaCppConfig(formData) || isSglangConfig(formData) || isVllmConfig(formData) || isAudioConfig(formData)) {
+    if (
+      isLlamaCppConfig(formData) ||
+      isSglangConfig(formData) ||
+      isVllmConfig(formData) ||
+      isAudioConfig(formData) ||
+      isHuggingFaceDecisionConfig(formData)
+    ) {
       finalConfig = stripEmptyOptionalFields(finalConfig as Record<string, any>) as InstanceConfig;
     }
 
@@ -177,11 +202,31 @@ export function EditInstanceModal({ instance, hostId, onClose, onUpdate }: EditI
     const { name, value, type } = e.target;
     const checked = (e.target as HTMLInputElement).checked;
 
-    setFormData((prev) => ({
-      ...prev,
-      [name]:
-        type === 'number' ? (value === '' ? undefined : parseFloat(value)) : type === 'checkbox' ? checked : value,
-    }));
+    setFormData((prev) => {
+      const next: Record<string, any> = {
+        ...prev,
+        [name]:
+          type === 'number' ? (value === '' ? undefined : parseFloat(value)) : type === 'checkbox' ? checked : value,
+      };
+      // A decision model hides the generation-only llama.cpp flags, so
+      // switching to one drops their stale values. Speculative decoding is
+      // LLM-only, and pooling / mmproj are dropped for the modes that do not
+      // take them.
+      if (name === 'model_type' && isLlamaCppConfig(prev)) {
+        if (value === 'decision') {
+          for (const field of LLAMA_DECISION_ONLY_FIELDS) delete next[field];
+        }
+        if (value !== 'llm') {
+          for (const field of LLAMA_LLM_ONLY_FIELDS) delete next[field];
+        }
+        if (value !== 'embedding') delete next.pooling;
+        if (value !== 'llm' && value !== 'decision') {
+          delete next.mmproj;
+          delete next.mmproj_offload;
+        }
+      }
+      return next as InstanceConfig;
+    });
   };
 
   return (
@@ -256,7 +301,8 @@ export function EditInstanceModal({ instance, hostId, onClose, onUpdate }: EditI
                     className="w-full px-3 py-2 bg-nord-2 border border-nord-3 text-nord-6 placeholder-nord-4 placeholder:opacity-60 rounded-md focus:ring-2 focus:ring-nord-10 focus:border-transparent"
                   />
                   <p className="text-xs text-nord-4 mt-1">
-                    Passed to llama-server as <code>--mmproj</code> for vision-capable models.
+                    Passed to llama-server as <code>--mmproj</code> for vision-capable models and image-capable decision
+                    models.
                   </p>
                 </div>
 
@@ -279,27 +325,29 @@ export function EditInstanceModal({ instance, hostId, onClose, onUpdate }: EditI
                   </div>
                 )}
 
-                {/* Special Flag */}
-                <div className="md:col-span-2 flex items-start gap-3">
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="checkbox"
-                      id="special"
-                      name="special"
-                      checked={!!(formData as LlamaCppConfig).special}
-                      onChange={handleChange}
-                      className="h-4 w-4 rounded border-nord-3 bg-nord-1 text-nord-10 focus:ring-nord-10"
-                    />
+                {/* Special Flag - hidden for decision mode */}
+                {(formData as LlamaCppConfig).model_type !== 'decision' && (
+                  <div className="md:col-span-2 flex items-start gap-3">
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="checkbox"
+                        id="special"
+                        name="special"
+                        checked={!!(formData as LlamaCppConfig).special}
+                        onChange={handleChange}
+                        className="h-4 w-4 rounded border-nord-3 bg-nord-1 text-nord-10 focus:ring-nord-10"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="special" className="block text-sm font-medium text-nord-4 mb-1">
+                        Enable --special flag
+                      </label>
+                      <p className="text-xs text-nord-4">
+                        When enabled, llama-server will be started with the <code>--special</code> flag.
+                      </p>
+                    </div>
                   </div>
-                  <div>
-                    <label htmlFor="special" className="block text-sm font-medium text-nord-4 mb-1">
-                      Enable --special flag
-                    </label>
-                    <p className="text-xs text-nord-4">
-                      When enabled, llama-server will be started with the <code>--special</code> flag.
-                    </p>
-                  </div>
-                </div>
+                )}
 
                 {/* Override Tensor (ot) */}
                 <div className="md:col-span-2">
@@ -329,9 +377,11 @@ export function EditInstanceModal({ instance, hostId, onClose, onUpdate }: EditI
                     <option value="llm">LLM</option>
                     <option value="embedding">Embedding</option>
                     <option value="reranker">Reranker</option>
+                    <option value="decision">Decision</option>
                   </select>
                   <p className="text-xs text-nord-4 mt-1">
-                    Select the model type. Embedding and Reranker models will add the respective flags to llama-server.
+                    Select the model type. Embedding and Reranker models will add the respective flags to llama-server;
+                    Decision models are detected from the GGUF metadata.
                   </p>
                 </div>
 
@@ -373,72 +423,82 @@ export function EditInstanceModal({ instance, hostId, onClose, onUpdate }: EditI
                   />
                 </div>
 
-                {/* Chat Template File */}
-                <div className="md:col-span-2">
-                  <label className="block text-sm font-medium text-nord-4 mb-1">Chat Template File (Optional)</label>
-                  <input
-                    type="text"
-                    name="chat_template_file"
-                    value={(formData as LlamaCppConfig).chat_template_file || ''}
-                    onChange={handleChange}
-                    placeholder="/path/to/template.jinja"
-                    className="w-full px-3 py-2 bg-nord-2 border border-nord-3 text-nord-6 placeholder-nord-4 placeholder:opacity-60 rounded-md focus:ring-2 focus:ring-nord-10 focus:border-transparent"
-                  />
-                </div>
+                {/* Chat Template File - hidden for decision mode */}
+                {(formData as LlamaCppConfig).model_type !== 'decision' && (
+                  <div className="md:col-span-2">
+                    <label className="block text-sm font-medium text-nord-4 mb-1">Chat Template File (Optional)</label>
+                    <input
+                      type="text"
+                      name="chat_template_file"
+                      value={(formData as LlamaCppConfig).chat_template_file || ''}
+                      onChange={handleChange}
+                      placeholder="/path/to/template.jinja"
+                      className="w-full px-3 py-2 bg-nord-2 border border-nord-3 text-nord-6 placeholder-nord-4 placeholder:opacity-60 rounded-md focus:ring-2 focus:ring-nord-10 focus:border-transparent"
+                    />
+                  </div>
+                )}
 
-                {/* Chat Template Kwargs */}
-                <div className="md:col-span-2">
-                  <label className="block text-sm font-medium text-nord-4 mb-1">Chat Template Kwargs (Optional)</label>
-                  <input
-                    type="text"
-                    name="chat_template_kwargs"
-                    value={(formData as LlamaCppConfig).chat_template_kwargs || ''}
-                    onChange={handleChange}
-                    placeholder='{"enable_thinking":true}'
-                    className="w-full px-3 py-2 bg-nord-2 border border-nord-3 text-nord-6 placeholder-nord-4 placeholder:opacity-60 rounded-md focus:ring-2 focus:ring-nord-10 focus:border-transparent font-mono text-sm"
-                  />
-                  <p className="text-xs text-nord-4 mt-1">
-                    JSON string passed to llama-server as <code>--chat-template-kwargs</code>.
-                  </p>
-                </div>
+                {/* Chat Template Kwargs - hidden for decision mode */}
+                {(formData as LlamaCppConfig).model_type !== 'decision' && (
+                  <div className="md:col-span-2">
+                    <label className="block text-sm font-medium text-nord-4 mb-1">
+                      Chat Template Kwargs (Optional)
+                    </label>
+                    <input
+                      type="text"
+                      name="chat_template_kwargs"
+                      value={(formData as LlamaCppConfig).chat_template_kwargs || ''}
+                      onChange={handleChange}
+                      placeholder='{"enable_thinking":true}'
+                      className="w-full px-3 py-2 bg-nord-2 border border-nord-3 text-nord-6 placeholder-nord-4 placeholder:opacity-60 rounded-md focus:ring-2 focus:ring-nord-10 focus:border-transparent font-mono text-sm"
+                    />
+                    <p className="text-xs text-nord-4 mt-1">
+                      JSON string passed to llama-server as <code>--chat-template-kwargs</code>.
+                    </p>
+                  </div>
+                )}
 
-                {/* Reasoning */}
-                <div className="md:col-span-2">
-                  <label className="block text-sm font-medium text-nord-4 mb-1">Reasoning (Optional)</label>
-                  <select
-                    name="reasoning"
-                    value={(formData as LlamaCppConfig).reasoning || ''}
-                    onChange={handleChange}
-                    className="w-full px-3 py-2 bg-nord-2 border border-nord-3 text-nord-6 rounded-md focus:ring-2 focus:ring-nord-10 focus:border-transparent"
-                  >
-                    <option value="">Default (not set)</option>
-                    <option value="on">On</option>
-                    <option value="off">Off</option>
-                    <option value="auto">Auto (detect from template)</option>
-                  </select>
-                  <p className="text-xs text-nord-4 mt-1">
-                    Passed as <code>--reasoning</code>. Controls thinking/reasoning mode for models that support it.
-                  </p>
-                </div>
+                {/* Reasoning - hidden for decision mode */}
+                {(formData as LlamaCppConfig).model_type !== 'decision' && (
+                  <div className="md:col-span-2">
+                    <label className="block text-sm font-medium text-nord-4 mb-1">Reasoning (Optional)</label>
+                    <select
+                      name="reasoning"
+                      value={(formData as LlamaCppConfig).reasoning || ''}
+                      onChange={handleChange}
+                      className="w-full px-3 py-2 bg-nord-2 border border-nord-3 text-nord-6 rounded-md focus:ring-2 focus:ring-nord-10 focus:border-transparent"
+                    >
+                      <option value="">Default (not set)</option>
+                      <option value="on">On</option>
+                      <option value="off">Off</option>
+                      <option value="auto">Auto (detect from template)</option>
+                    </select>
+                    <p className="text-xs text-nord-4 mt-1">
+                      Passed as <code>--reasoning</code>. Controls thinking/reasoning mode for models that support it.
+                    </p>
+                  </div>
+                )}
 
-                {/* Reasoning Budget */}
-                <div className="md:col-span-2">
-                  <label className="block text-sm font-medium text-nord-4 mb-1">Reasoning Budget (Optional)</label>
-                  <input
-                    type="number"
-                    name="reasoning_budget"
-                    value={(formData as LlamaCppConfig).reasoning_budget ?? ''}
-                    onChange={handleChange}
-                    placeholder="-1 = unrestricted, 0 = disable, blank = omit"
-                    min="-1"
-                    step="1"
-                    className="w-full px-3 py-2 bg-nord-2 border border-nord-3 text-nord-6 placeholder-nord-4 placeholder:opacity-60 rounded-md focus:ring-2 focus:ring-nord-10 focus:border-transparent"
-                  />
-                  <p className="text-xs text-nord-4 mt-1">
-                    Passed as <code>--reasoning-budget</code>. Use <code>-1</code> for unrestricted, <code>0</code> to
-                    disable thinking. Leave blank to omit.
-                  </p>
-                </div>
+                {/* Reasoning Budget - hidden for decision mode */}
+                {(formData as LlamaCppConfig).model_type !== 'decision' && (
+                  <div className="md:col-span-2">
+                    <label className="block text-sm font-medium text-nord-4 mb-1">Reasoning Budget (Optional)</label>
+                    <input
+                      type="number"
+                      name="reasoning_budget"
+                      value={(formData as LlamaCppConfig).reasoning_budget ?? ''}
+                      onChange={handleChange}
+                      placeholder="-1 = unrestricted, 0 = disable, blank = omit"
+                      min="-1"
+                      step="1"
+                      className="w-full px-3 py-2 bg-nord-2 border border-nord-3 text-nord-6 placeholder-nord-4 placeholder:opacity-60 rounded-md focus:ring-2 focus:ring-nord-10 focus:border-transparent"
+                    />
+                    <p className="text-xs text-nord-4 mt-1">
+                      Passed as <code>--reasoning-budget</code>. Use <code>-1</code> for unrestricted, <code>0</code> to
+                      disable thinking. Leave blank to omit.
+                    </p>
+                  </div>
+                )}
 
                 {/* Speculative decoding - LLM only */}
                 {(formData as LlamaCppConfig).model_type === 'llm' && (
@@ -1060,8 +1120,28 @@ export function EditInstanceModal({ instance, hostId, onClose, onUpdate }: EditI
                   </select>
                 </div>
 
-                {/* Max Length — audio models chunk instead of truncating */}
-                {!isHuggingFaceAudioConfig(formData) && (
+                {/* Decision-specific: optional decision.json override */}
+                {isHuggingFaceDecisionConfig(formData) && (
+                  <div className="md:col-span-2">
+                    <label className="block text-sm font-medium text-nord-4 mb-1">Decision config (Optional)</label>
+                    <input
+                      type="text"
+                      name="decision_config"
+                      value={(formData as HuggingFaceDecisionConfig).decision_config || ''}
+                      onChange={handleChange}
+                      placeholder="decision.json or /path/to/decision.json"
+                      className="w-full px-3 py-2 bg-nord-2 border border-nord-3 text-nord-6 placeholder-nord-4 placeholder:opacity-60 rounded-md focus:ring-2 focus:ring-nord-10 focus:border-transparent font-mono text-sm"
+                    />
+                    <p className="text-xs text-nord-4 mt-1">
+                      Optional path passed as <code>--decision-config</code>. A relative name resolves only inside a
+                      local model directory, so a HuggingFace repo id needs an absolute path. When unset the model
+                      repo&apos;s own <code>decision.json</code> / <code>decision_template.jinja</code> is used.
+                    </p>
+                  </div>
+                )}
+
+                {/* Max Length — audio models chunk instead of truncating, decision models have none */}
+                {!isHuggingFaceAudioConfig(formData) && !isHuggingFaceDecisionConfig(formData) && (
                   <div>
                     <label className="block text-sm font-medium text-nord-4 mb-1">Max Length</label>
                     <input

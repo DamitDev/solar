@@ -14,6 +14,7 @@ import {
   Loader2,
   Mic,
   AudioLines,
+  Scale,
 } from 'lucide-react';
 import {
   Instance,
@@ -25,6 +26,7 @@ import {
   isHuggingFaceCausalConfig,
   isHuggingFaceClassificationConfig,
   isHuggingFaceEmbeddingConfig,
+  isHuggingFaceDecisionConfig,
   isAudioConfig,
   LlamaCppConfig,
   HuggingFaceCausalConfig,
@@ -33,6 +35,7 @@ import {
   WhisperCppConfig,
   NemoSpeechConfig,
   HuggingFaceAudioConfig,
+  HuggingFaceDecisionConfig,
 } from '@/api/types';
 import { cn, getStatusColor, formatUptime } from '@/lib/utils';
 import { getModelDisplay } from '@/lib/modelDisplay';
@@ -63,6 +66,8 @@ const BackendIcon = ({ config }: { config: InstanceConfig }) => {
         return <Binary size={14} />;
       case 'reranker':
         return <Search size={14} />;
+      case 'decision':
+        return <Scale size={14} />;
       default:
         return <MessageSquare size={14} />;
     }
@@ -77,6 +82,8 @@ const BackendIcon = ({ config }: { config: InstanceConfig }) => {
       return <Binary size={14} />;
     case 'huggingface_audio':
       return <AudioLines size={14} />;
+    case 'huggingface_decision':
+      return <Scale size={14} />;
     case 'whispercpp':
       return <Mic size={14} />;
     case 'nemospeech':
@@ -249,6 +256,34 @@ export function InstanceCard({
       );
     }
 
+    if (isHuggingFaceDecisionConfig(instance.config)) {
+      const config = instance.config as HuggingFaceDecisionConfig;
+      return (
+        <>
+          {config.device && (
+            <div className="flex justify-between">
+              <span>Device:</span>
+              <span className="font-mono text-nord-8">{config.device}</span>
+            </div>
+          )}
+          {config.dtype && (
+            <div className="flex justify-between">
+              <span>Dtype:</span>
+              <span className="font-mono text-nord-8">{config.dtype}</span>
+            </div>
+          )}
+          {config.decision_config && (
+            <div className="flex justify-between">
+              <span>Decision config:</span>
+              <span className="font-mono text-nord-8 text-right truncate max-w-[140px]" title={config.decision_config}>
+                {config.decision_config}
+              </span>
+            </div>
+          )}
+        </>
+      );
+    }
+
     if (isAudioConfig(instance.config)) {
       const config = instance.config as WhisperCppConfig | NemoSpeechConfig | HuggingFaceAudioConfig;
       return (
@@ -281,7 +316,7 @@ export function InstanceCard({
 
   return (
     <>
-      <div className="bg-nord-2 rounded-lg shadow-lg p-4 hover:shadow-xl transition-shadow border border-nord-3">
+      <div className="h-full flex flex-col bg-nord-2 rounded-lg shadow-lg p-4 hover:shadow-xl transition-shadow border border-nord-3">
         {/* Header */}
         <div className="flex items-start justify-between gap-2 mb-3">
           <div className="flex items-start gap-2 flex-1 min-w-0">
@@ -427,8 +462,8 @@ export function InstanceCard({
           </div>
         )}
 
-        {/* Actions */}
-        <div className="flex gap-2">
+        {/* Actions — pinned to the bottom so cards in a grid row align */}
+        <div className="flex gap-2 mt-auto">
           {pendingAction === 'start' || pendingAction === 'restart' ? (
             <button
               disabled

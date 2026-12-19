@@ -253,7 +253,8 @@ export function Dashboard() {
           /* Cards view with drag-and-drop host reordering */
           <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleHostDragEnd}>
             <SortableContext items={hosts.map((h) => h.id)} strategy={verticalListSortingStrategy}>
-              <div className="space-y-6">
+              {/* Flex gap (not space-y-6): the fixed modal sibling must not inherit a margin-top. */}
+              <div className="flex flex-col gap-6">
                 {hosts.map((host) => (
                   <HostCard
                     key={host.id}

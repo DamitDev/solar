@@ -555,6 +555,35 @@ class TestBackendValueMatching:
         }
         assert _detect_backend_drift(intent, instance_config) == []
 
+    def test_decision_config_relative_path_matches_resolved_path(self):
+        """The host rewrites a relative decision_config to an absolute path
+        (solar_host/config.py:_resolve_huggingface_decision_config), so a
+        pending intent edit with 'decision.json' must not read as drift."""
+        intent = _make_intent(
+            backend={
+                "backend_type": "huggingface_decision",
+                "decision_config": "decision.json",
+            }
+        )
+        instance_config = {
+            "backend_type": "huggingface_decision",
+            "decision_config": "/opt/models/hf--x--y/decision.json",
+        }
+        assert _detect_backend_drift(intent, instance_config) == []
+
+    def test_decision_config_different_relative_name_drifts(self):
+        intent = _make_intent(
+            backend={
+                "backend_type": "huggingface_decision",
+                "decision_config": "decision.json",
+            }
+        )
+        instance_config = {
+            "backend_type": "huggingface_decision",
+            "decision_config": "/opt/models/hf--x--y/other.json",
+        }
+        assert _detect_backend_drift(intent, instance_config) == ["decision_config"]
+
     def test_mmproj_glob_with_a_directory_component_matches(self):
         """Matching the pattern against the basename alone made any glob with a
         directory component unmatchable, so every replacement read as drift."""

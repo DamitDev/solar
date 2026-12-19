@@ -16,6 +16,7 @@ from solar_host.models.huggingface import (
     HuggingFaceAudioConfig,
     HuggingFaceCausalConfig,
     HuggingFaceClassificationConfig,
+    HuggingFaceDecisionConfig,
     HuggingFaceEmbeddingConfig,
     HuggingFaceVisionConfig,
 )
@@ -344,6 +345,76 @@ def _resolve_sidecar_patterns(
             logger.warning("Cannot resolve %s pattern: %s", field, exc)
 
 
+def resolve_relative_decision_config(
+    value: str, base_dir: Path
+) -> tuple[Path | None, str | None]:
+    """Resolve a relative ``decision_config`` inside *base_dir*.
+
+    Returns the resolved path when *value* names an existing file inside
+    *base_dir*, or ``(None, message)`` when the path escapes the directory or
+    is not a file.
+    """
+    resolved_base = base_dir.resolve()
+    resolved = (resolved_base / value).resolve()
+    try:
+        resolved.relative_to(resolved_base)
+    except ValueError:
+        return None, (
+            "decision_config must stay inside the model directory: " f"{value!r}"
+        )
+    if not resolved.is_file():
+        return None, f"Cannot resolve decision_config '{value}' inside {resolved_base}"
+    return resolved, None
+
+
+def _resolve_huggingface_decision_config(
+    config_data: dict[str, Any], strict: bool
+) -> None:
+    """Resolve a relative ``decision_config`` against the model directory.
+
+    The decision config override is commonly entered as a bare filename such as
+    ``decision.json`` (the UI placeholder suggests it).  ``hf_server`` opens the
+    path relative to the process cwd, so resolve it against the local model
+    directory here, allowing explicit absolute paths verbatim.
+    """
+    value = config_data.get("decision_config")
+    if not isinstance(value, str) or not value.strip():
+        return
+    value = value.strip()
+    if Path(value).is_absolute():
+        config_data["decision_config"] = value
+        return
+
+    base_dir: Path | None = None
+    for key in ("model_id", "model_path"):
+        candidate_model = config_data.get(key)
+        if isinstance(candidate_model, str) and candidate_model:
+            path = Path(candidate_model)
+            if path.is_dir():
+                base_dir = path
+                break
+    if base_dir is None:
+        base_dir = _artifact_base_dir(config_data)
+    if base_dir is None or not base_dir.is_dir():
+        message = (
+            "Cannot resolve relative decision_config "
+            f"'{value}': no local model directory found"
+        )
+        if strict:
+            raise ValueError(message)
+        logger.warning("%s", message)
+        return
+
+    resolved, reason = resolve_relative_decision_config(value, base_dir)
+    if resolved is None:
+        message = reason or f"Cannot resolve decision_config '{value}'"
+        if strict:
+            raise ValueError(message)
+        logger.warning("%s", message)
+        return
+    config_data["decision_config"] = str(resolved)
+
+
 def parse_instance_config(config_data: dict[str, Any], strict: bool = True) -> Any:
     """Parse config data into the appropriate config type based on backend_type."""
     # Migrate first
@@ -393,6 +464,9 @@ def parse_instance_config(config_data: dict[str, Any], strict: bool = True) -> A
         return HuggingFaceVisionConfig(**config_data)
     elif backend_type == "huggingface_audio":
         return HuggingFaceAudioConfig(**config_data)
+    elif backend_type == "huggingface_decision":
+        _resolve_huggingface_decision_config(config_data, strict)
+        return HuggingFaceDecisionConfig(**config_data)
     elif backend_type == "sglang":
         return SglangConfig(**config_data)
     elif backend_type == "vllm":
