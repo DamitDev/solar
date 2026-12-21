@@ -1383,6 +1383,9 @@ class TestActRecreate:
         with (
             patch.object(reconciler, "_observe", new=AsyncMock(return_value=observed)),
             patch.object(reconciler, "_act", new=AsyncMock(side_effect=boom)),
+            patch.object(
+                reconciler, "_action_target_is_live", new=AsyncMock(return_value=True)
+            ),
             patch.object(reconciler, "_update_status", new=AsyncMock()),
         ):
             await reconciler._reconcile_one(intent)
@@ -1494,6 +1497,98 @@ class TestActMigrate:
         mock_exec.assert_not_awaited()
         assert reconciler._displace_cooldown == {}
         assert reconciler._backoff_active("intent-001") is False
+
+    @pytest.mark.anyio
+    async def test_migrate_reuses_its_claim_and_restores_context(self):
+        """The real MIGRATE branch forwards the held claim and resets the ContextVar."""
+        from app.services.reconcile_lease import RedisLease
+        from app.services.reconciliation import _ACTIVE_INSTANCE_CLAIM
+
+        reconciler = Reconciler()
+        intent = _make_intent(replicas=1)
+        source = _HostStub(id="h1")
+        target = _HostStub(id="h2")
+        action = Action(
+            type=ActionType.MIGRATE,
+            intent_id=intent.id,
+            alias="other-alias",
+            host_id="h1",
+            instance_id="inst-1",
+            reason="displace",
+        )
+        instance = {
+            "instance_id": "inst-1",
+            "config": {
+                "alias": "other-alias",
+                "managed_by": "intent",
+                "intent_id": "other-intent",
+                "priority": "ephemeral",
+                "backend_type": "hf",
+            },
+        }
+        seen: list[tuple[RedisLease | None, RedisLease | None]] = []
+        prior = RedisLease(
+            key="prior",
+            token="prior-token",
+            ttl_ms=30000,
+            client=SimpleNamespace(),
+            renew_interval_s=60,
+        )
+
+        async def fake_migration(**kwargs):
+            seen.append((kwargs["claim"], _ACTIVE_INSTANCE_CLAIM.get()))
+            return SimpleNamespace(migration_id="mig-1", status="completed")
+
+        token = _ACTIVE_INSTANCE_CLAIM.set(prior)
+        try:
+            with (
+                patch(
+                    "app.database.hosts.host_db.get_host",
+                    new=AsyncMock(
+                        side_effect=lambda hid: source if hid == "h1" else target
+                    ),
+                ),
+                patch(
+                    "app.database.hosts.host_db.get_all_hosts",
+                    new=AsyncMock(return_value=[source, target]),
+                ),
+                patch(
+                    "app.redis_state.host_store.get_host_instances",
+                    new=AsyncMock(return_value=[instance]),
+                ),
+                patch(
+                    "app.routes.management.resources._fetch_host_resource_snapshot",
+                    new=AsyncMock(
+                        return_value=SimpleNamespace(gpus=None, host_id="h2")
+                    ),
+                ),
+                patch(
+                    "app.services.placement.find_candidates",
+                    new=AsyncMock(return_value=[(target, SimpleNamespace(gpus=None))]),
+                ),
+                patch(
+                    "app.services.migration.execute_migration",
+                    new=AsyncMock(side_effect=fake_migration),
+                ),
+                patch.object(
+                    reconciler,
+                    "_displaced_instance_info",
+                    new=AsyncMock(return_value=("ephemeral", None)),
+                ),
+                patch.object(reconciler, "_record_displace_cooldown", new=AsyncMock()),
+            ):
+                result = await reconciler._execute_action(intent, action)
+                restored_context = _ACTIVE_INSTANCE_CLAIM.get()
+        finally:
+            _ACTIVE_INSTANCE_CLAIM.reset(token)
+
+        assert result == {"migration_id": "mig-1", "status": "completed"}
+        assert len(seen) == 1
+        claim, active = seen[0]
+        assert isinstance(claim, RedisLease)
+        assert active is claim
+        assert not claim.is_owned
+        assert restored_context is prior
 
 
 class TestSpecEditRollout:
@@ -1879,6 +1974,36 @@ class TestActEvacuate:
         mock_delete.assert_not_called()
         mock_clear.assert_awaited_once_with("h1", "inst-1")
         mock_stall.assert_not_called()
+
+    @pytest.mark.anyio
+    async def test_reuses_the_active_instance_claim(self):
+        """The evacuation wrapper receives the claim held by _execute_action."""
+        from app.services.reconcile_lease import RedisLease
+        from app.services.reconciliation import _ACTIVE_INSTANCE_CLAIM
+
+        reconciler = Reconciler()
+        migration = SimpleNamespace(
+            migration_id="mig-1", status="completed", error=None
+        )
+        holder = await RedisLease.acquire("solar:reconcile:instance:inst-1", 30)
+        assert holder is not None
+        token = _ACTIVE_INSTANCE_CLAIM.set(holder)
+        try:
+            with (
+                patch(
+                    "app.services.migration.execute_evacuation",
+                    new=AsyncMock(return_value=migration),
+                ) as mock_evacuate,
+                patch("app.services.drain.clear_stall", new=AsyncMock()),
+            ):
+                result = await reconciler._act(_make_intent(), self._action())
+        finally:
+            _ACTIVE_INSTANCE_CLAIM.reset(token)
+            await holder.release()
+
+        assert result == {"migration_id": "mig-1", "status": "completed"}
+        assert mock_evacuate.await_args is not None
+        assert mock_evacuate.await_args.kwargs["claim"] is holder
 
     @pytest.mark.anyio
     async def test_no_target_records_stall_without_touching_the_replica(self):

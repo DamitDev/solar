@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from fastapi import HTTPException
 
-from app.models import Host, HostStatus
+from app.models import DrainState, Host, HostStatus
 from app.models.reservation import (
     ReservationRequest,
     ReservationResponse,
@@ -255,6 +255,141 @@ async def test_reserve_with_migration(host_gpu, host_gpu2, reservation_request):
         assert result.migrated is True
         assert len(result.migrations) == 1
         assert result.migrations[0]["status"] == "completed"
+
+
+@pytest.mark.anyio
+async def test_reserve_does_not_displace_a_draining_host(
+    host_gpu, host_gpu2, reservation_request
+):
+    """The S-038 no-candidate path must never migrate a draining host's replica."""
+    host_gpu.drain_state = DrainState.DRAINING
+    with (
+        patch("app.services.reservation.host_db") as mock_db,
+        patch(
+            "app.routes.management.resources._fetch_host_resource_snapshot"
+        ) as mock_fetch,
+        patch("app.services.placement.host_store") as mock_host_store,
+        patch("app.services.reservation.execute_migration") as mock_migrate,
+    ):
+        mock_db.get_all_hosts = AsyncMock(return_value=[host_gpu, host_gpu2])
+        mock_fetch.side_effect = [
+            _snap(host_gpu, vram_avail=5.0, ram_avail=10.0),
+            _snap(host_gpu2, vram_avail=30.0, ram_avail=10.0),
+        ]
+        mock_host_store.get_host_instances = AsyncMock(
+            side_effect=lambda hid: (
+                [
+                    {
+                        "instance_id": "inst-ephem",
+                        "config": {
+                            "alias": "old-model",
+                            "priority": "ephemeral",
+                        },
+                        "vram_gb": 6,
+                    }
+                ]
+                if hid == host_gpu.id
+                else []
+            )
+        )
+
+        with pytest.raises(HTTPException) as exc:
+            await reserve_resources(reservation_request)
+
+    assert exc.value.status_code == 409
+    assert exc.value.detail["reason"] == "insufficient_capacity"
+    mock_migrate.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_reserve_does_not_migrate_onto_a_draining_target(
+    host_gpu, host_gpu2, reservation_request
+):
+    """The fallback target loop must skip a draining host."""
+    host_gpu2.drain_state = DrainState.DRAINING
+    with (
+        patch("app.services.reservation.host_db") as mock_db,
+        patch(
+            "app.routes.management.resources._fetch_host_resource_snapshot"
+        ) as mock_fetch,
+        patch("app.services.placement.host_store") as mock_host_store,
+        patch("app.services.reservation.execute_migration") as mock_migrate,
+    ):
+        mock_db.get_all_hosts = AsyncMock(return_value=[host_gpu, host_gpu2])
+        mock_fetch.side_effect = [
+            _snap(host_gpu, vram_avail=5.0, ram_avail=10.0),
+            _snap(host_gpu2, vram_avail=30.0, ram_avail=10.0),
+        ]
+        mock_host_store.get_host_instances = AsyncMock(
+            side_effect=lambda hid: (
+                [
+                    {
+                        "instance_id": "inst-ephem",
+                        "config": {
+                            "alias": "old-model",
+                            "priority": "ephemeral",
+                        },
+                        "vram_gb": 6,
+                    }
+                ]
+                if hid == host_gpu.id
+                else []
+            )
+        )
+
+        with pytest.raises(HTTPException) as exc:
+            await reserve_resources(reservation_request)
+
+    assert exc.value.status_code == 409
+    assert exc.value.detail["reason"] == "insufficient_capacity"
+    mock_migrate.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_reserve_rechecks_source_drain_after_initial_fetch(
+    host_gpu, host_gpu2, reservation_request
+):
+    """A drain that starts after the first host fetch still blocks migration."""
+    online = host_gpu.model_copy(update={"drain_state": None})
+    draining = host_gpu.model_copy(update={"drain_state": DrainState.DRAINING})
+    with (
+        patch("app.services.reservation.host_db") as mock_db,
+        patch(
+            "app.routes.management.resources._fetch_host_resource_snapshot"
+        ) as mock_fetch,
+        patch("app.services.placement.host_store") as mock_host_store,
+        patch("app.services.reservation.execute_migration") as mock_migrate,
+    ):
+        mock_db.get_all_hosts = AsyncMock(
+            side_effect=[[online, host_gpu2], [draining, host_gpu2]]
+        )
+        mock_fetch.side_effect = [
+            _snap(online, vram_avail=5.0, ram_avail=10.0),
+            _snap(host_gpu2, vram_avail=10.0, ram_avail=10.0),
+        ]
+        mock_host_store.get_host_instances = AsyncMock(
+            side_effect=lambda hid: (
+                [
+                    {
+                        "instance_id": "inst-ephem",
+                        "config": {
+                            "alias": "old-model",
+                            "priority": "ephemeral",
+                        },
+                        "vram_gb": 6,
+                    }
+                ]
+                if hid == host_gpu.id
+                else []
+            )
+        )
+
+        with pytest.raises(HTTPException) as exc:
+            await reserve_resources(reservation_request)
+
+    assert exc.value.status_code == 409
+    assert exc.value.detail["reason"] == "insufficient_capacity"
+    mock_migrate.assert_not_awaited()
 
 
 # ── release_reservation ─────────────────────────────────────────

@@ -1,5 +1,6 @@
 """Tests for instance migration (S-037)."""
 
+import asyncio
 import copy
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -20,6 +21,7 @@ from app.services.migration import (
     stop_source_instance,
     validate_target_fitness,
 )
+from app.services.reconcile_lease import RedisLease
 
 # ── Helpers ──────────────────────────────────────────────────────
 
@@ -668,6 +670,111 @@ async def test_settle_owning_intent_lookup_failure_is_best_effort():
 
 
 @pytest.mark.anyio
+async def test_execute_migration_rejects_a_busy_instance_claim():
+    """A direct migration must not touch the source while its claim is held."""
+    holder = await RedisLease.acquire("solar:reconcile:instance:inst-1", 30)
+    assert holder is not None
+    try:
+        with pytest.raises(HTTPException) as exc:
+            await execute_migration(
+                instance_id="inst-1",
+                source_host_id="host-src",
+                target_host_id="host-tgt",
+            )
+        assert exc.value.status_code == 409
+        assert "already has an action in progress" in exc.value.detail
+    finally:
+        await holder.release()
+
+
+@pytest.mark.anyio
+async def test_execute_migration_keeps_a_caller_supplied_claim():
+    """The reconciler's outer claim must neither be reacquired nor released."""
+    holder = await RedisLease.acquire("solar:reconcile:instance:inst-1", 30)
+    assert holder is not None
+    try:
+        with patch(
+            "app.services.migration._execute_migration_impl",
+            new=AsyncMock(return_value="completed"),
+        ) as impl:
+            result = await execute_migration(
+                instance_id="inst-1",
+                source_host_id="host-src",
+                target_host_id="host-tgt",
+                claim=holder,
+            )
+
+        assert result == "completed"
+        assert impl.await_count == 1
+        assert holder.is_owned
+        assert await holder.ensure_owned() is True
+    finally:
+        await holder.release()
+
+
+@pytest.mark.anyio
+async def test_execute_migration_aborts_when_self_acquired_claim_is_lost():
+    """A direct migration stops as soon as its own claim is lost."""
+    lost = asyncio.Event()
+    started = asyncio.Event()
+    released = asyncio.Event()
+
+    class FakeLease:
+        async def wait_lost(self):
+            await lost.wait()
+
+        async def release(self):
+            released.set()
+
+    async def slow_impl(**_kwargs):
+        started.set()
+        await asyncio.Event().wait()
+
+    with (
+        patch(
+            "app.services.migration.acquire_instance_claim",
+            new=AsyncMock(return_value=FakeLease()),
+        ),
+        patch(
+            "app.services.migration._execute_migration_impl",
+            new=AsyncMock(side_effect=slow_impl),
+        ),
+    ):
+        task = asyncio.create_task(
+            execute_migration(
+                instance_id="inst-1",
+                source_host_id="host-src",
+                target_host_id="host-tgt",
+            )
+        )
+        await asyncio.wait_for(started.wait(), timeout=1.0)
+        lost.set()
+        with pytest.raises(HTTPException) as exc:
+            await asyncio.wait_for(task, timeout=1.0)
+
+    assert exc.value.status_code == 409
+    assert "Lost the instance claim" in exc.value.detail
+    assert released.is_set()
+
+
+@pytest.mark.anyio
+async def test_execute_migration_returns_503_when_claim_acquisition_errors():
+    with (
+        patch(
+            "app.services.migration.acquire_instance_claim",
+            new=AsyncMock(side_effect=ConnectionError("redis down")),
+        ),
+        pytest.raises(HTTPException) as exc,
+    ):
+        await execute_migration(
+            instance_id="inst-1",
+            source_host_id="host-src",
+            target_host_id="host-tgt",
+        )
+    assert exc.value.status_code == 503
+
+
+@pytest.mark.anyio
 async def test_migrate_happy_path(source_host, target_host, instance_config):
     """Full happy-path migration: all steps succeed."""
     from app.services.reconciliation import reconciler
@@ -743,6 +850,11 @@ async def test_migrate_happy_path(source_host, target_host, instance_config):
         assert len(result.steps) == 9
         for step in result.steps:
             assert step.status == "ok", f"Step '{step.step}' failed"
+
+        # A direct migration releases its self-acquired instance claim.
+        probe = await RedisLease.acquire("solar:reconcile:instance:inst-1", 30)
+        assert probe is not None
+        await probe.release()
 
         step_names = [s.step for s in result.steps]
         assert "disown_source" in step_names

@@ -1,5 +1,6 @@
 """Tests for create-then-stop evacuation (S-043 §4.2, S-057)."""
 
+import asyncio
 import copy
 from contextlib import ExitStack
 from types import SimpleNamespace
@@ -15,6 +16,7 @@ from app.services.migration import (
     execute_evacuation,
     start_instance_on_host,
 )
+from app.services.reconcile_lease import RedisLease
 
 
 @pytest.fixture
@@ -137,6 +139,86 @@ async def _run(contexts, coro):
 
 
 # ── execute_evacuation ───────────────────────────────────────────
+
+
+@pytest.mark.anyio
+async def test_execute_evacuation_rejects_a_busy_instance_claim():
+    """A direct evacuation must not touch the source while its claim is held."""
+    holder = await RedisLease.acquire("solar:reconcile:instance:inst-1", 30)
+    assert holder is not None
+    try:
+        with pytest.raises(HTTPException) as exc:
+            await execute_evacuation(
+                instance_id="inst-1",
+                source_host_id="host-src",
+                target_host_id="host-tgt",
+            )
+        assert exc.value.status_code == 409
+        assert "already has an action in progress" in exc.value.detail
+    finally:
+        await holder.release()
+
+
+@pytest.mark.anyio
+async def test_execute_evacuation_aborts_when_self_acquired_claim_is_lost():
+    """A direct evacuation stops as soon as its own claim is lost."""
+    lost = asyncio.Event()
+    started = asyncio.Event()
+    released = asyncio.Event()
+
+    class FakeLease:
+        async def wait_lost(self):
+            await lost.wait()
+
+        async def release(self):
+            released.set()
+
+    async def slow_impl(**_kwargs):
+        started.set()
+        await asyncio.Event().wait()
+
+    with (
+        patch(
+            "app.services.migration.acquire_instance_claim",
+            new=AsyncMock(return_value=FakeLease()),
+        ),
+        patch(
+            "app.services.migration._execute_evacuation_impl",
+            new=AsyncMock(side_effect=slow_impl),
+        ),
+    ):
+        task = asyncio.create_task(
+            execute_evacuation(
+                instance_id="inst-1",
+                source_host_id="host-src",
+                target_host_id="host-tgt",
+            )
+        )
+        await asyncio.wait_for(started.wait(), timeout=1.0)
+        lost.set()
+        with pytest.raises(HTTPException) as exc:
+            await asyncio.wait_for(task, timeout=1.0)
+
+    assert exc.value.status_code == 409
+    assert "Lost the instance claim" in exc.value.detail
+    assert released.is_set()
+
+
+@pytest.mark.anyio
+async def test_execute_evacuation_returns_503_when_claim_acquisition_errors():
+    with (
+        patch(
+            "app.services.migration.acquire_instance_claim",
+            new=AsyncMock(side_effect=ConnectionError("redis down")),
+        ),
+        pytest.raises(HTTPException) as exc,
+    ):
+        await execute_evacuation(
+            instance_id="inst-1",
+            source_host_id="host-src",
+            target_host_id="host-tgt",
+        )
+    assert exc.value.status_code == 503
 
 
 @pytest.mark.anyio

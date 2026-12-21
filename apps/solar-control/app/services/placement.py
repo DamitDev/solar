@@ -396,6 +396,7 @@ async def find_displaceable_instances(
     host_id: str,
     request_priority: str,
     *,
+    host: Host,
     preserve_alias: str | None = None,
 ) -> list[dict[str, Any]]:
     """Find instances on *host_id* that could be displaced by *request_priority*.
@@ -403,8 +404,13 @@ async def find_displaceable_instances(
     Returns instances eligible for migration, sorted lowest-priority first.
     Respects the one-replica-per-host rule: if *preserve_alias* is set,
     instances with that alias are only displaceable if more than one replica
-    of that alias exists on this host.
+    of that alias exists on this host. Draining and drained hosts are never
+    displacement sources (deployment-intent.md §8.5), so every caller must
+    pass the host and inherit the same exclusion.
     """
+    if host.drain_state is not None:
+        return []
+
     instances = await host_store.get_host_instances(host_id)
 
     displaceable: list[dict[str, Any]] = []

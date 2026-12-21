@@ -64,6 +64,18 @@ def host_offline() -> Host:
     )
 
 
+@pytest.fixture
+def host_h1() -> Host:
+    return Host(
+        id="h1",
+        name="H1 Node",
+        url="http://h1:8000",
+        api_key="k",
+        status=HostStatus.ONLINE,
+        roles=["inference", "training"],
+    )
+
+
 def _make_snap(
     host: Host,
     *,
@@ -547,7 +559,7 @@ def test_can_displace_unknown_priority():
 
 
 @pytest.mark.anyio
-async def test_find_displaceable_basic():
+async def test_find_displaceable_basic(host_h1):
     instances = [
         {"config": {"alias": "m1", "priority": "ephemeral"}, "vram_gb": 4},
         {"config": {"alias": "m2", "priority": "staging"}, "vram_gb": 6},
@@ -557,7 +569,7 @@ async def test_find_displaceable_basic():
     with patch("app.services.placement.host_store") as mock_store:
         mock_store.get_host_instances = AsyncMock(return_value=instances)
 
-        result = await find_displaceable_instances("h1", "production")
+        result = await find_displaceable_instances("h1", "production", host=host_h1)
 
         # Both ephemeral and staging are displaceable by production
         assert len(result) == 2
@@ -566,7 +578,7 @@ async def test_find_displaceable_basic():
 
 
 @pytest.mark.anyio
-async def test_find_displaceable_staging_only():
+async def test_find_displaceable_staging_only(host_h1):
     """Staging can only displace ephemeral."""
     instances = [
         {"config": {"alias": "m1", "priority": "ephemeral"}, "vram_gb": 4},
@@ -576,14 +588,14 @@ async def test_find_displaceable_staging_only():
     with patch("app.services.placement.host_store") as mock_store:
         mock_store.get_host_instances = AsyncMock(return_value=instances)
 
-        result = await find_displaceable_instances("h1", "staging")
+        result = await find_displaceable_instances("h1", "staging", host=host_h1)
 
         assert len(result) == 1
         assert result[0].get("config", {}).get("priority") == "ephemeral"
 
 
 @pytest.mark.anyio
-async def test_find_displaceable_preserve_alias():
+async def test_find_displaceable_preserve_alias(host_h1):
     instances = [
         {
             "config": {"alias": "iris:v1", "priority": "ephemeral"},
@@ -596,7 +608,7 @@ async def test_find_displaceable_preserve_alias():
         mock_store.get_host_instances = AsyncMock(return_value=instances)
 
         result = await find_displaceable_instances(
-            "h1", "production", preserve_alias="iris:v1"
+            "h1", "production", host=host_h1, preserve_alias="iris:v1"
         )
 
         # Must preserve at least one — and there's only one
@@ -604,7 +616,7 @@ async def test_find_displaceable_preserve_alias():
 
 
 @pytest.mark.anyio
-async def test_find_displaceable_preserve_alias_extra_replica():
+async def test_find_displaceable_preserve_alias_extra_replica(host_h1):
     """With two replicas, one can be displaced while one is preserved."""
     instances = [
         {
@@ -621,11 +633,37 @@ async def test_find_displaceable_preserve_alias_extra_replica():
         mock_store.get_host_instances = AsyncMock(return_value=instances)
 
         result = await find_displaceable_instances(
-            "h1", "production", preserve_alias="iris:v1"
+            "h1", "production", host=host_h1, preserve_alias="iris:v1"
         )
 
         # Both are displaceable (more than one replica exists)
         assert len(result) == 2
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("drain_state", [DrainState.DRAINING, DrainState.DRAINED])
+async def test_find_displaceable_draining_or_drained_host_is_never_a_source(
+    host_h1, drain_state
+):
+    """A draining host's replicas belong to evacuation, never displacement."""
+    host_h1.drain_state = drain_state
+    instances = [
+        {
+            "instance_id": "inst-1",
+            "config": {"alias": "ephemeral-model", "priority": "ephemeral"},
+            "vram_gb": 4,
+        }
+    ]
+
+    with patch("app.services.placement.host_store") as mock_store:
+        mock_store.get_host_instances = AsyncMock(return_value=instances)
+
+        result = await find_displaceable_instances(
+            host_h1.id, "production", host=host_h1
+        )
+
+    assert result == []
+    mock_store.get_host_instances.assert_not_awaited()
 
 
 # ── §8.4 free-disk tiebreak ─────────────────────────────────────

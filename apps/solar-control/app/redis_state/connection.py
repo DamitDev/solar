@@ -13,7 +13,12 @@ def redis_client() -> aioredis.Redis:
 
 async def init_redis(redis_url: str) -> aioredis.Redis:
     global _client
-    _client = aioredis.from_url(redis_url, decode_responses=True)
+    _client = aioredis.from_url(
+        redis_url,
+        decode_responses=True,
+        socket_timeout=5.0,
+        socket_connect_timeout=5.0,
+    )
     await _client.ping()
     return _client
 

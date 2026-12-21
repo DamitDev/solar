@@ -286,6 +286,9 @@ class TestDriftReplaceCounting:
             patch("app.database.intents.intent_db") as mock_db,
             patch("app.services.strategies.initiate_strategy", return_value=None),
             patch.object(reconciler, "_observe", new=AsyncMock(return_value=observed)),
+            patch.object(
+                reconciler, "_action_target_is_live", new=AsyncMock(return_value=True)
+            ),
             patch.object(reconciler, "_act", new=AsyncMock(return_value=True)) as act,
         ):
             mock_db.update_status = AsyncMock()
@@ -331,6 +334,9 @@ class TestDriftReplaceCounting:
             patch("app.database.intents.intent_db") as mock_db,
             patch("app.services.strategies.initiate_strategy", return_value=None),
             patch.object(reconciler, "_observe", new=AsyncMock(return_value=observed)),
+            patch.object(
+                reconciler, "_action_target_is_live", new=AsyncMock(return_value=True)
+            ),
             patch.object(reconciler, "_act", new=AsyncMock(return_value=True)) as act,
         ):
             mock_db.update_status = AsyncMock()
@@ -359,6 +365,9 @@ class TestDriftReplaceCounting:
             patch("app.database.intents.intent_db") as mock_db,
             patch("app.services.strategies.initiate_strategy", return_value=None),
             patch.object(reconciler, "_observe", new=AsyncMock(return_value=observed)),
+            patch.object(
+                reconciler, "_action_target_is_live", new=AsyncMock(return_value=True)
+            ),
             patch.object(
                 reconciler,
                 "_act",
@@ -395,6 +404,11 @@ class TestDriftReplaceCounting:
                     reconciler,
                     "_observe",
                     new=AsyncMock(return_value=_drifted_observed()),
+                ),
+                patch.object(
+                    reconciler,
+                    "_action_target_is_live",
+                    new=AsyncMock(return_value=True),
                 ),
                 patch.object(
                     reconciler,
@@ -436,6 +450,11 @@ class TestDriftReplaceCounting:
                     reconciler,
                     "_observe",
                     new=AsyncMock(return_value=_drifted_observed()),
+                ),
+                patch.object(
+                    reconciler,
+                    "_action_target_is_live",
+                    new=AsyncMock(return_value=True),
                 ),
                 patch.object(reconciler, "_act", new=AsyncMock(return_value=True)),
             ):

@@ -11,12 +11,29 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 import uuid
 from typing import Any
 
 from app.redis_state.connection import redis_client
 
 logger = logging.getLogger(__name__)
+
+# Shared instance-action claim prefix and TTL (deployment-intent.md §8.3).
+INSTANCE_CLAIM_PREFIX = "solar:reconcile:instance:"
+INSTANCE_CLAIM_TTL_S = 30.0
+
+
+def _operation_timeout_s(ttl_s: float) -> float:
+    """Bound one lease Redis round trip well below the lease TTL."""
+    return min(5.0, max(0.01, ttl_s / 3))
+
+
+async def acquire_instance_claim(instance_id: str) -> RedisLease | None:
+    """Acquire the non-blocking per-instance action claim."""
+    return await RedisLease.acquire(
+        f"{INSTANCE_CLAIM_PREFIX}{instance_id}", INSTANCE_CLAIM_TTL_S
+    )
 
 
 class LeaseLostError(RuntimeError):
@@ -57,9 +74,15 @@ class RedisLease:
         self.ttl_ms = ttl_ms
         self._client = client
         self._renew_interval_s = renew_interval_s
+        self._ttl_s = ttl_ms / 1000.0
+        self._last_renewed_at = time.monotonic()
         self._owned = True
         self._lost_event = asyncio.Event()
         self._renew_task: asyncio.Task[None] | None = None
+        self._watchdog_task: asyncio.Task[None] | None = None
+
+    def _operation_timeout_s(self) -> float:
+        return _operation_timeout_s(self._ttl_s)
 
     @classmethod
     async def acquire(
@@ -84,7 +107,10 @@ class RedisLease:
         token = uuid.uuid4().hex
         ttl_ms = max(1, round(ttl_s * 1000))
         client = redis_client()
-        acquired = await client.set(key, token, nx=True, px=ttl_ms)
+        acquired = await asyncio.wait_for(
+            client.set(key, token, nx=True, px=ttl_ms),
+            timeout=_operation_timeout_s(ttl_s),
+        )
         if not acquired:
             return None
 
@@ -97,6 +123,9 @@ class RedisLease:
         )
         lease._renew_task = asyncio.create_task(
             lease._renew_loop(), name=f"redis-lease:{key}"
+        )
+        lease._watchdog_task = asyncio.create_task(
+            lease._watchdog_loop(), name=f"redis-lease-watchdog:{key}"
         )
         return lease
 
@@ -112,14 +141,21 @@ class RedisLease:
     async def ensure_owned(self) -> bool:
         """Verify ownership against Redis before an action.
 
-        A Redis read failure keeps the current ownership state (retrying is the
-        renewal loop's job); only a confirmed missing/foreign token revokes it.
+        A Redis read failure keeps the current ownership state only while the
+        last successful renewal is still within the TTL. Once that renewal
+        deadline passes, the key can have expired and been taken over, so
+        ownership fails closed and the lease is marked lost.
         """
         if not self._owned:
             return False
         try:
-            value = await self._client.get(self.key)
+            value = await asyncio.wait_for(
+                self._client.get(self.key), timeout=self._operation_timeout_s()
+            )
         except Exception:
+            if self._ownership_expired():
+                self._lease_lost("could not verify ownership before lease TTL elapsed")
+                return False
             logger.warning(
                 "Could not verify lease %s; keeping current ownership state",
                 self.key,
@@ -133,6 +169,10 @@ class RedisLease:
             return False
         return True
 
+    def _ownership_expired(self) -> bool:
+        """Whether the last successful renewal is older than the lease TTL."""
+        return (time.monotonic() - self._last_renewed_at) >= self._ttl_s
+
     async def release(self) -> None:
         """Stop renewing and delete the key only if we still own it.
 
@@ -141,37 +181,78 @@ class RedisLease:
         swallowed as if it were the caller's, and the compare-and-delete is
         still attempted before the caller unwinds.
         """
-        task, self._renew_task = self._renew_task, None
+        tasks = [
+            task
+            for task in (self._renew_task, self._watchdog_task)
+            if task is not None and task is not asyncio.current_task()
+        ]
+        self._renew_task = None
+        self._watchdog_task = None
         self._owned = False
         cancelled: asyncio.CancelledError | None = None
 
-        if task is not None and task is not asyncio.current_task():
+        for task in tasks:
             if not task.done():
                 task.cancel()
+        for task in tasks:
+            if task.done():
+                continue
             try:
                 await asyncio.wait({task})
             except asyncio.CancelledError as exc:
                 cancelled = exc
+        for task in tasks:
             if task.done() and not task.cancelled():
                 exc = task.exception()
                 if exc is not None:
                     logger.debug(
-                        "Lease renew task ended with an error",
+                        "Lease background task ended with an error",
                         exc_info=(type(exc), exc, exc.__traceback__),
                     )
 
+        timeout_s = self._operation_timeout_s()
         delete_task = asyncio.ensure_future(
             self._client.eval(RELEASE_SCRIPT, 1, self.key, self.token)
         )
         delete_logged = False
         try:
-            await asyncio.shield(delete_task)
+            await asyncio.wait_for(asyncio.shield(delete_task), timeout=timeout_s)
+        except asyncio.TimeoutError:
+            delete_logged = True
+            delete_task.cancel()
+            try:
+                await delete_task
+            except asyncio.CancelledError:
+                logger.debug("Lease release delete cancelled for %s", self.key)
+            except Exception:
+                logger.debug(
+                    "Lease release delete failed for %s", self.key, exc_info=True
+                )
+            logger.warning(
+                "Could not release lease %s before the operation timeout",
+                self.key,
+            )
         except asyncio.CancelledError as exc:
             cancelled = exc
             # Do not lose the already-issued compare-and-delete: let it finish
-            # before propagating the caller's cancellation.
+            # before propagating the caller's cancellation, but bound it.
             try:
-                await delete_task
+                await asyncio.wait_for(asyncio.shield(delete_task), timeout=timeout_s)
+            except asyncio.TimeoutError:
+                delete_logged = True
+                delete_task.cancel()
+                try:
+                    await delete_task
+                except asyncio.CancelledError:
+                    logger.debug("Lease release delete cancelled for %s", self.key)
+                except Exception:
+                    logger.debug(
+                        "Lease release delete failed for %s", self.key, exc_info=True
+                    )
+                logger.warning(
+                    "Could not release lease %s before the operation timeout",
+                    self.key,
+                )
             except asyncio.CancelledError:
                 delete_task.cancel()
             except Exception as exc:
@@ -199,18 +280,45 @@ class RedisLease:
         if cancelled is not None:
             raise cancelled
 
+    async def _watchdog_loop(self) -> None:
+        """Mark the lease lost once its TTL passes without a successful renewal.
+
+        This is independent of Redis I/O so a hung renewal call cannot keep
+        ownership alive past the key's expiry while the action keeps running.
+        """
+        while self._owned:
+            remaining = self._ttl_s - (time.monotonic() - self._last_renewed_at)
+            if remaining > 0:
+                await asyncio.sleep(remaining + 0.001)
+                continue
+            if self._ownership_expired():
+                self._lease_lost("lease TTL elapsed without a successful renewal")
+                break
+            await asyncio.sleep(self._renew_interval_s)
+
     async def _renew_loop(self) -> None:
         while self._owned:
             await asyncio.sleep(self._renew_interval_s)
             if not self._owned:
                 break
             try:
-                renewed = await self._client.eval(
-                    RENEW_SCRIPT, 1, self.key, self.token, self.ttl_ms
+                renewed = await asyncio.wait_for(
+                    self._client.eval(
+                        RENEW_SCRIPT, 1, self.key, self.token, self.ttl_ms
+                    ),
+                    timeout=self._operation_timeout_s(),
                 )
             except asyncio.CancelledError:
                 raise
             except Exception:
+                if self._ownership_expired():
+                    logger.warning(
+                        "Could not renew lease %s past its TTL; marking lost",
+                        self.key,
+                        exc_info=True,
+                    )
+                    self._lease_lost("renewal failed for longer than the TTL")
+                    break
                 logger.warning(
                     "Could not renew lease %s; retrying on the next beat",
                     self.key,
@@ -220,8 +328,11 @@ class RedisLease:
             if not renewed:
                 self._lease_lost("expired or taken over before renewal")
                 break
+            self._last_renewed_at = time.monotonic()
 
     def _lease_lost(self, reason: str) -> None:
+        if not self._owned and self._lost_event.is_set():
+            return
         self._owned = False
         self._lost_event.set()
         logger.warning("Lease %s lost: %s", self.key, reason)

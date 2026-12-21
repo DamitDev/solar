@@ -251,6 +251,11 @@ async def reserve_resources(
             reservation_id,
             request.vram_gb,
         )
+        # A host can start draining while this request is in flight. Refresh
+        # the host snapshot before using drain_state to choose sources and
+        # targets so the reservation path applies the same exclusion as the
+        # reconciler.
+        hosts = await host_db.get_all_hosts()
 
         migration_evaluated = 0
         for host in hosts:
@@ -261,6 +266,7 @@ async def reserve_resources(
             displaceable = await find_displaceable_instances(
                 host.id,
                 request.priority,
+                host=host,
                 preserve_alias=request.preserve_alias,
             )
 
@@ -277,6 +283,8 @@ async def reserve_resources(
                 # Find a target host for migration
                 for other_host in hosts:
                     if other_host.id == host.id:
+                        continue
+                    if getattr(other_host, "drain_state", None) is not None:
                         continue
                     other_snap = snapshots.get(other_host.id)
                     if other_snap is None or not other_snap.reachable:
