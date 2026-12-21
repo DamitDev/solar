@@ -258,6 +258,18 @@ async def validate_target_fitness(
             ),
         )
 
+    # Drain check: a draining or drained host must not receive new work.
+    drain_state = getattr(target_host, "drain_state", None)
+    if drain_state is not None:
+        state_label = getattr(drain_state, "value", drain_state)
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"Target host '{target_host.name}' is {state_label} "
+                "and cannot accept new workloads"
+            ),
+        )
+
     # Production safeguard
     config = instance_config.get("config", instance_config)
     priority = config.get("priority") or instance_config.get("priority")

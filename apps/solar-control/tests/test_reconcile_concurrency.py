@@ -433,6 +433,56 @@ class _HangingLeaseClient:
         await asyncio.Event().wait()
 
 
+class _UncancellableDeleteClient:
+    """Redis double whose compare-delete ignores the first cancellation."""
+
+    def __init__(self) -> None:
+        self.delete_started = asyncio.Event()
+        self.allow_delete_cancel = asyncio.Event()
+        self.delete_task: asyncio.Task | None = None
+
+    async def set(self, key, value, nx=False, px=None):
+        return True
+
+    async def get(self, key):
+        return None
+
+    async def eval(self, script, numkeys, key, *args):
+        if script == RELEASE_SCRIPT:
+            self.delete_started.set()
+            self.delete_task = asyncio.current_task()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                await self.allow_delete_cancel.wait()
+                raise
+        return 0
+
+
+class _ApplyThenHangSetClient:
+    """Redis double that applies SET, then parks before returning."""
+
+    def __init__(self) -> None:
+        self.entries: dict[str, str] = {}
+        self.set_started = asyncio.Event()
+        self.eval_calls = 0
+
+    async def set(self, key, value, nx=False, px=None):
+        self.entries[key] = value
+        self.set_started.set()
+        await asyncio.Event().wait()
+
+    async def get(self, key):
+        return self.entries.get(key)
+
+    async def eval(self, script, numkeys, key, *args):
+        self.eval_calls += 1
+        if script == RELEASE_SCRIPT and self.entries.get(key) == args[0]:
+            del self.entries[key]
+            return 1
+        return 0
+
+
 @pytest.mark.anyio
 async def test_watchdog_marks_lease_lost_when_redis_hangs_past_ttl(monkeypatch):
     client = _HangingLeaseClient()
@@ -461,6 +511,92 @@ async def test_release_bounds_a_hung_redis_delete(monkeypatch):
     assert client.eval_calls >= 1
 
 
+@pytest.mark.anyio
+async def test_release_bounds_a_renewal_task_that_ignores_cancellation(fake_redis):
+    key = "solar:reconcile:lock:hang-renew"
+    lease = await RedisLease.acquire(key, 0.15, renew_interval_s=60)
+    assert lease is not None
+    if lease._renew_task is not None:
+        lease._renew_task.cancel()
+        await asyncio.gather(lease._renew_task, return_exceptions=True)
+    started = asyncio.Event()
+    allow_cancel = asyncio.Event()
+
+    async def hung_renewal():
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            await allow_cancel.wait()
+            raise
+
+    renew_task = asyncio.create_task(hung_renewal())
+    lease._renew_task = renew_task
+    await asyncio.wait_for(started.wait(), timeout=1.0)
+    started_at = time.monotonic()
+    try:
+        await asyncio.wait_for(lease.release(), timeout=0.5)
+        assert time.monotonic() - started_at < 0.4
+        assert not lease.is_owned
+        assert await fake_redis.current_value(key) is None
+    finally:
+        allow_cancel.set()
+        try:
+            await asyncio.wait_for(renew_task, timeout=1.0)
+        except (asyncio.CancelledError, asyncio.TimeoutError):
+            pass
+    assert renew_task.done()
+
+
+@pytest.mark.anyio
+async def test_release_bounds_a_delete_that_ignores_cancellation(monkeypatch):
+    client = _UncancellableDeleteClient()
+    monkeypatch.setattr("app.services.reconcile_lease.redis_client", lambda: client)
+    lease = await RedisLease.acquire(
+        "solar:reconcile:lock:hang-delete", 0.15, renew_interval_s=60
+    )
+    assert lease is not None
+    started = time.monotonic()
+    try:
+        await asyncio.wait_for(lease.release(), timeout=0.5)
+        assert time.monotonic() - started < 0.4
+        assert not lease.is_owned
+        assert client.delete_started.is_set()
+    finally:
+        client.allow_delete_cancel.set()
+        if client.delete_task is not None:
+            try:
+                await asyncio.wait_for(client.delete_task, timeout=1.0)
+            except (asyncio.CancelledError, asyncio.TimeoutError):
+                pass
+    assert client.delete_task is not None and client.delete_task.done()
+
+
+@pytest.mark.anyio
+async def test_acquire_cancellation_cleans_up_an_applied_key(monkeypatch):
+    client = _ApplyThenHangSetClient()
+    monkeypatch.setattr("app.services.reconcile_lease.redis_client", lambda: client)
+    key = "solar:reconcile:lock:cancelled-acquire"
+    task = asyncio.create_task(RedisLease.acquire(key, 30))
+    await asyncio.wait_for(client.set_started.wait(), timeout=1.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert client.entries == {}
+    assert client.eval_calls == 1
+
+
+@pytest.mark.anyio
+async def test_acquire_timeout_cleans_up_an_applied_key(monkeypatch):
+    client = _ApplyThenHangSetClient()
+    monkeypatch.setattr("app.services.reconcile_lease.redis_client", lambda: client)
+    key = "solar:reconcile:lock:timed-out-acquire"
+    with pytest.raises(asyncio.TimeoutError):
+        await RedisLease.acquire(key, 0.15)
+    assert client.entries == {}
+    assert client.eval_calls == 1
+
+
 def _intent_patches(intent):
     mock_db = AsyncMock()
     mock_db.list_active_for_reconciliation = AsyncMock(return_value=[intent])
@@ -478,8 +614,10 @@ async def test_reconcile_all_holds_the_lease_across_a_long_action(
     intent = _make_intent()
     started = asyncio.Event()
     finish = asyncio.Event()
+    seen_leases: list[RedisLease | None] = []
 
     async def slow_reconcile(fresh, *, lease=None):
+        seen_leases.append(lease)
         started.set()
         await finish.wait()
 
@@ -499,6 +637,53 @@ async def test_reconcile_all_holds_the_lease_across_a_long_action(
         assert await RedisLease.acquire(_LOCK_KEY, 30) is None
         finish.set()
         await asyncio.wait_for(child, timeout=1.0)
+
+    assert len(seen_leases) == 1
+    assert isinstance(seen_leases[0], RedisLease)
+    assert seen_leases[0].key == _LOCK_KEY
+
+    probe = await RedisLease.acquire(_LOCK_KEY, 30)
+    assert probe is not None
+    await probe.release()
+
+
+@pytest.mark.anyio
+async def test_second_reconciler_cannot_reenter_a_renewed_intent_lease(
+    fake_redis, monkeypatch
+):
+    monkeypatch.setattr("app.services.reconciliation._LOCK_TTL", 0.4)
+    first = Reconciler()
+    first._running = True
+    second = Reconciler()
+    second._running = True
+    intent = _make_intent()
+    started = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def slow_reconcile(fresh, *, lease=None):
+        started.set()
+        await finish.wait()
+
+    mock_db = _intent_patches(intent)
+    try:
+        with (
+            patch("app.database.intents.intent_db", mock_db),
+            patch("app.services.drain.sweep_drained_hosts", new=AsyncMock()),
+            patch.object(first, "_reconcile_one", new=slow_reconcile),
+        ):
+            await _run_pass(first)
+            child = _inflight_task(first, intent.id)
+            await asyncio.wait_for(started.wait(), timeout=1.0)
+            await asyncio.sleep(0.5)  # > the TTL; renewal keeps the key alive
+            second_reconcile = AsyncMock()
+            with patch.object(second, "_reconcile_one", new=second_reconcile):
+                await _run_pass(second)
+                await _finish_inflight(second)
+            second_reconcile.assert_not_awaited()
+            finish.set()
+            await asyncio.wait_for(child, timeout=1.0)
+    finally:
+        finish.set()
 
     probe = await RedisLease.acquire(_LOCK_KEY, 30)
     assert probe is not None
@@ -1327,13 +1512,19 @@ async def test_execute_action_does_not_claim_when_no_instance_id(fake_redis):
         host_id="h1",
         reason="shortfall",
     )
-    act = AsyncMock(return_value=None)
+    calls: list[int] = []
+
+    async def act(_intent, _action):
+        calls.append(1)
+        assert not any(
+            key.startswith("solar:reconcile:instance:") for key in fake_redis._entries
+        )
 
     with patch.object(reconciler, "_act", new=act):
         result = await reconciler._execute_action(intent, action)
 
     assert result is None
-    act.assert_awaited_once()
+    assert len(calls) == 1
     assert not any(
         k.startswith("solar:reconcile:instance:") for k in fake_redis._entries
     )
@@ -2022,6 +2213,39 @@ async def test_execute_action_defers_when_instance_claim_is_lost_mid_action(
 
 
 @pytest.mark.anyio
+async def test_stale_action_target_in_delete_branch_preserves_prior_error(fake_redis):
+    reconciler = Reconciler()
+    intent, prior = _intent_with_prior_error(replicas=0)
+    action = Action(
+        type=ActionType.STOP,
+        intent_id=intent.id,
+        alias=intent.alias,
+        host_id="h1",
+        instance_id="inst-1",
+        reason="replicas=0",
+    )
+    observed = _make_observed(managed=[_make_managed_instance("inst-1", host_id="h1")])
+    act = AsyncMock()
+    with (
+        patch.object(reconciler, "_release_finished_reservations", new=AsyncMock()),
+        patch.object(reconciler, "_observe", new=AsyncMock(return_value=observed)),
+        patch.object(reconciler, "_diff", return_value=[action]),
+        patch.object(reconciler, "_act", new=act),
+        patch(
+            "app.redis_state.host_store.get_host_instances",
+            new=AsyncMock(return_value=[]),
+        ),
+        patch.object(reconciler, "_update_status", new=AsyncMock()) as status,
+    ):
+        await reconciler._reconcile_one(intent)
+    assert status.await_count == 1
+    assert status.await_args is not None
+    assert status.await_args.kwargs["last_error"] == prior.model_dump()
+    assert reconciler._backoff_active(intent.id) is False
+    act.assert_not_awaited()
+
+
+@pytest.mark.anyio
 async def test_deferred_action_preserves_previous_error_without_backoff(fake_redis):
     reconciler = Reconciler()
     intent, prior = _intent_with_prior_error(replicas=1)
@@ -2089,6 +2313,51 @@ async def test_deferred_delete_preserves_previous_error(fake_redis):
         act.assert_not_awaited()
     finally:
         await holder.release()
+
+
+@pytest.mark.anyio
+async def test_rolling_strategy_stale_target_preserves_progress_and_prior_error():
+    reconciler = Reconciler()
+    intent, prior = _intent_with_prior_error(
+        replicas=2, strategy="rolling", model_source="repo://test:v2"
+    )
+    old = _make_managed_instance("i1", host_id="h1", model_source="repo://test:v1")
+    replacement = _make_managed_instance(
+        "inst-new-1", host_id="h1", model_source="repo://test:v2"
+    )
+    observed = _make_observed(
+        managed=[old, replacement], gateway_aliases={"test-model"}
+    )
+    progress = {
+        "strategy": "rolling",
+        "target_model_source": "repo://test:v2",
+        "drifted_instance_ids": ["i1"],
+        "phase": "waiting_healthy",
+        "step": "1/2",
+        "updated": 0,
+        "in_progress": 1,
+        "failed": 0,
+        "current_host_id": "h1",
+        "current_instance_id": "inst-new-1",
+        "pending_hosts": ["h2"],
+        "failed_hosts": [],
+        "started_at": "2026-01-01T00:00:00+00:00",
+        "message": "Waiting for replacement",
+    }
+    act = AsyncMock(return_value=None)
+    with (
+        patch.object(reconciler, "_act", new=act),
+        patch.object(
+            reconciler, "_action_target_is_live", new=AsyncMock(return_value=False)
+        ),
+        patch.object(reconciler, "_update_status", new=AsyncMock()) as status,
+    ):
+        await reconciler._continue_strategy(intent, observed, progress)
+    assert status.await_args is not None
+    assert status.await_args.kwargs["strategy_progress"] == progress
+    assert status.await_args.kwargs["last_error"] == prior.model_dump()
+    act.assert_not_awaited()
+    assert reconciler._backoff_active(intent.id) is False
 
 
 @pytest.mark.anyio

@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from fastapi import HTTPException
 
-from app.models import Host, HostStatus
+from app.models import DrainState, Host, HostStatus
 from app.models.migration import MigrationResult
 from app.services.migration import (
     _settle_owning_intent,
@@ -304,6 +304,23 @@ async def test_validate_target_no_inference_role():
         await validate_target_fitness(host, {"priority": "staging"})
     assert exc.value.status_code == 422
     assert "inference" in exc.value.detail
+
+
+@pytest.mark.anyio
+async def test_validate_target_draining_refused():
+    host = Host(
+        id="h-draining",
+        name="Draining Host",
+        url="http://h:8000",
+        api_key="k",
+        roles=["inference"],
+        status=HostStatus.ONLINE,
+        drain_state=DrainState.DRAINING,
+    )
+    with pytest.raises(HTTPException) as exc:
+        await validate_target_fitness(host, {"priority": "staging"})
+    assert exc.value.status_code == 422
+    assert "draining" in exc.value.detail
 
 
 @pytest.mark.anyio
