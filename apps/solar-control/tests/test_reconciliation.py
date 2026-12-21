@@ -914,6 +914,33 @@ class TestDiff:
         assert len(creates) == 1  # 1 candidate used
         assert len(migrates) == 1  # 1 displacement needed for remaining shortfall
 
+    def test_displacement_skips_draining_and_drained_hosts(self):
+        """Draining/drained hosts are evacuation sources, never displacement ones."""
+        reconciler = Reconciler()
+        intent = _make_intent(replicas=2)
+        draining = _HostStub(id="h1", drain_state="draining")
+        drained = _HostStub(id="h2", drain_state="drained")
+        healthy = _HostStub(id="h3")
+        displaced = lambda iid: [
+            {
+                "instance_id": iid,
+                "config": {"alias": "other"},
+                "_priority": "ephemeral",
+            }
+        ]
+        observed = _make_observed(
+            managed=[],
+            hosts=[draining, drained, healthy],
+            displaceable_map={
+                "h1": displaced("inst-a"),
+                "h2": displaced("inst-b"),
+                "h3": displaced("inst-c"),
+            },
+        )
+        actions = reconciler._diff(intent, observed)
+        migrates = [a for a in actions if a.type == ActionType.MIGRATE]
+        assert [a.host_id for a in migrates] == ["h3"]
+
 
 # ── Drain diff tests (S-043) ───────────────────────────────────
 
@@ -1437,6 +1464,36 @@ class TestActMigrate:
             assert result is None
             mock_stop.assert_not_called()
             mock_delete.assert_not_called()
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("drain_state", ["draining", "drained"])
+    async def test_migrate_draining_source_host_is_skipped(self, drain_state):
+        """A draining/drained source host is never a displacement source."""
+        reconciler = Reconciler()
+        host = _HostStub(id="h1", drain_state=drain_state)
+        action = Action(
+            type=ActionType.MIGRATE,
+            intent_id="intent-001",
+            alias="other-alias",
+            host_id="h1",
+            instance_id="inst-1",
+            reason="Displacing other-alias to free capacity",
+        )
+        with (
+            patch(
+                "app.database.hosts.host_db.get_host",
+                new=AsyncMock(return_value=host),
+            ),
+            patch(
+                "app.services.migration.execute_migration", new=AsyncMock()
+            ) as mock_exec,
+        ):
+            result = await reconciler._act(_make_intent(), action)
+
+        assert result is None
+        mock_exec.assert_not_awaited()
+        assert reconciler._displace_cooldown == {}
+        assert reconciler._backoff_active("intent-001") is False
 
 
 class TestSpecEditRollout:
