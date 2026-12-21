@@ -131,8 +131,8 @@ class TestAwaitActionWithProgress:
         """A pull that reported and went silent is wedged.
 
         Giving up early is the one case where progress may shorten the wait:
-        the reconcile loop is sequential, so holding it for the full ~46 min
-        ceiling would starve every other intent.
+        a reconcile task held for the full ~46 min ceiling would keep its
+        worker slot occupied, starving other intents behind the semaphore.
         """
         monkeypatch.setattr("app.config.settings.action_progress_slice_s", 0.02)
         monkeypatch.setattr(

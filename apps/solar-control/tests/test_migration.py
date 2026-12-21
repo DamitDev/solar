@@ -617,13 +617,15 @@ async def test_settle_owning_intent_sets_window():
     intent = SimpleNamespace(id="intent-1")
     with (
         patch("app.database.intents.intent_db") as mock_db,
-        patch.object(reconciler, "settle_intent") as mock_settle,
+        patch.object(
+            reconciler, "settle_intent", new_callable=AsyncMock
+        ) as mock_settle,
     ):
         mock_db.get_intent_by_alias = AsyncMock(return_value=intent)
         await _settle_owning_intent("test-model:v1")
 
     mock_db.get_intent_by_alias.assert_awaited_once_with("test-model:v1")
-    mock_settle.assert_called_once_with("intent-1", _MIGRATE_SETTLE_S)
+    mock_settle.assert_awaited_once_with("intent-1", _MIGRATE_SETTLE_S)
 
 
 @pytest.mark.anyio
@@ -633,7 +635,9 @@ async def test_settle_owning_intent_no_intent_is_noop():
 
     with (
         patch("app.database.intents.intent_db") as mock_db,
-        patch.object(reconciler, "settle_intent") as mock_settle,
+        patch.object(
+            reconciler, "settle_intent", new_callable=AsyncMock
+        ) as mock_settle,
     ):
         mock_db.get_intent_by_alias = AsyncMock(return_value=None)
         await _settle_owning_intent("manual-alias")
@@ -648,7 +652,9 @@ async def test_settle_owning_intent_lookup_failure_is_best_effort():
 
     with (
         patch("app.database.intents.intent_db") as mock_db,
-        patch.object(reconciler, "settle_intent") as mock_settle,
+        patch.object(
+            reconciler, "settle_intent", new_callable=AsyncMock
+        ) as mock_settle,
     ):
         mock_db.get_intent_by_alias = AsyncMock(
             side_effect=RuntimeError("db unavailable")
@@ -676,7 +682,9 @@ async def test_migrate_happy_path(source_host, target_host, instance_config):
         patch("aiohttp.ClientSession.get") as mock_get,
         patch("aiohttp.ClientSession.put") as mock_put,
         patch("app.database.intents.intent_db") as mock_intent_db,
-        patch.object(reconciler, "settle_intent") as mock_settle,
+        patch.object(
+            reconciler, "settle_intent", new_callable=AsyncMock
+        ) as mock_settle,
     ):
         # DB: both hosts exist
         mock_db.get_host = AsyncMock(
@@ -748,7 +756,7 @@ async def test_migrate_happy_path(source_host, target_host, instance_config):
         # refreshed after the target is created (D-017 duplicate-CREATE
         # protection — a tick between disown and the target's WS push
         # would otherwise see a shortfall and race a duplicate CREATE).
-        assert mock_settle.call_count == 2
+        assert mock_settle.await_count == 2
         assert all(call.args[0] == "intent-1" for call in mock_settle.call_args_list)
 
 
@@ -772,7 +780,7 @@ async def test_execute_migration_carries_supplied_gpu_ids(
         patch("aiohttp.ClientSession.get") as mock_get,
         patch("aiohttp.ClientSession.put") as mock_put,
         patch("app.database.intents.intent_db") as mock_intent_db,
-        patch.object(reconciler, "settle_intent"),
+        patch.object(reconciler, "settle_intent", new_callable=AsyncMock),
         # The API path must NOT re-derive when the caller supplied devices.
         patch(
             "app.services.migration._derive_target_gpu_assignment",
@@ -843,7 +851,7 @@ async def test_execute_migration_re_derives_gpu_ids_for_the_api_path(
         patch("aiohttp.ClientSession.get") as mock_get,
         patch("aiohttp.ClientSession.put") as mock_put,
         patch("app.database.intents.intent_db") as mock_intent_db,
-        patch.object(reconciler, "settle_intent"),
+        patch.object(reconciler, "settle_intent", new_callable=AsyncMock),
     ):
         mock_db.get_host = AsyncMock(
             side_effect=lambda hid: (
@@ -916,7 +924,7 @@ async def test_execute_migration_fails_when_per_gpu_target_cannot_fit(
         ),
         patch("aiohttp.ClientSession.get") as mock_get,
         patch("app.database.intents.intent_db") as mock_intent_db,
-        patch.object(reconciler, "settle_intent"),
+        patch.object(reconciler, "settle_intent", new_callable=AsyncMock),
     ):
         mock_db.get_host = AsyncMock(
             side_effect=lambda hid: (

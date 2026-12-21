@@ -937,6 +937,8 @@ async def _flush_volatile_redis(redis_url: str) -> None:
             "solar:weight:",
             "solar:rr:",
             "solar:reconcile:lock:",
+            "solar:reconcile:settle:",
+            "solar:reconcile:displace-cooldown:",
             "solar:endpoint_cache:",
         )
         for prefix in prefixes:
