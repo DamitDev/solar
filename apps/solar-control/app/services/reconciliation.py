@@ -22,6 +22,7 @@ import json
 import logging
 import os
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
@@ -33,7 +34,12 @@ from app.config import settings
 from app.redis_state.connection import redis_client
 from app.redis_state.freshness import entry_age_s
 from app.redis_state.hosts import PULLS_MAP
-from app.services.reconcile_lease import LeaseLostError, RedisLease
+from app.services.reconcile_lease import (
+    INSTANCE_CLAIM_PREFIX,
+    INSTANCE_CLAIM_TTL_S,
+    LeaseLostError,
+    RedisLease,
+)
 from app.validation import normalize_gpu_type
 
 logger = logging.getLogger(__name__)
@@ -45,12 +51,29 @@ _LOCK_TTL = 30
 # Per-instance action claim: actions that touch an existing instance hold this
 # non-blocking lease so EVACUATE and displacement MIGRATE cannot race on the
 # same replica across intents or replicas.
-_INSTANCE_CLAIM_PREFIX = "solar:reconcile:instance:"
+_INSTANCE_CLAIM_PREFIX = INSTANCE_CLAIM_PREFIX
+# The claim held by the current reconcile action is shared with the shared
+# migration primitives so a nested execute_migration/execute_evacuation call
+# reuses the outer claim instead of trying to acquire the same key twice.
+_ACTIVE_INSTANCE_CLAIM: ContextVar[RedisLease | None] = ContextVar(
+    "solar_reconcile_active_instance_claim", default=None
+)
 # Shared settle / displacement cooldown windows across replicas. Local dicts
 # still hold the same deadlines for the replica that wrote them; the Redis
 # keys carry the window to a replica that picks the intent up after handoff.
 _SETTLE_PREFIX = "solar:reconcile:settle:"
 _DISPLACE_COOLDOWN_PREFIX = "solar:reconcile:displace-cooldown:"
+# Extend a shared settle window without ever shortening an already-longer one:
+# migration settle (10 s) and a concurrent 3 s pass settle share the key.
+_SETTLE_EXTEND_SCRIPT = """
+local current = redis.call('pttl', KEYS[1])
+local ttl = tonumber(ARGV[2])
+if current < 0 or current < ttl then
+    redis.call('set', KEYS[1], ARGV[1], 'px', ttl)
+    return ttl
+end
+return current
+"""
 
 
 # ── Action model ───────────────────────────────────────────────
@@ -624,12 +647,20 @@ class Reconciler:
         push has not landed in the instance cache yet — the duplicate
         then surplus-stops (and deletes) the placed instance.
         """
-        deadline = time.monotonic() + seconds
+        deadline = max(
+            self._settle_until.get(intent_id, 0.0), time.monotonic() + seconds
+        )
         self._settle_until[intent_id] = deadline
         remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
         try:
             r = redis_client()
-            await r.set(f"{_SETTLE_PREFIX}{intent_id}", "1", px=remaining_ms)
+            await r.eval(
+                _SETTLE_EXTEND_SCRIPT,
+                1,
+                f"{_SETTLE_PREFIX}{intent_id}",
+                "1",
+                remaining_ms,
+            )
         except Exception:
             logger.warning(
                 "Could not write shared settle key for intent %s",
@@ -947,6 +978,36 @@ class Reconciler:
         if lease is not None and not await lease.ensure_owned():
             raise LeaseLostError(f"Lease {lease.key} is no longer owned")
 
+    async def _action_target_is_live(self, intent: Any, action: Action) -> bool:
+        """Whether the instance an action was planned for still matches.
+
+        The diff and the action run asynchronously, and another intent can
+        stop, delete, disown, or displace the same replica while this task
+        waits for the per-instance claim. Re-read the target after claiming it
+        so a stale plan becomes a no-op instead of a spurious failure or drain
+        stall.
+        """
+        if not action.instance_id or not action.host_id:
+            return True
+        from app.redis_state import host_store
+
+        instances = await host_store.get_host_instances(action.host_id)
+        target: dict[str, Any] | None = None
+        for inst in instances:
+            iid = inst.get("instance_id") or inst.get("id")
+            if iid == action.instance_id:
+                target = inst
+                break
+        if target is None:
+            return False
+        cfg = target.get("config", target)
+        alias = cfg.get("alias") or target.get("alias")
+        if action.type == ActionType.MIGRATE:
+            return not action.alias or alias == action.alias
+        managed_by = cfg.get("managed_by") or target.get("managed_by")
+        bound_intent = cfg.get("intent_id") or target.get("intent_id")
+        return managed_by == "intent" and bound_intent == getattr(intent, "id", None)
+
     async def _execute_action(
         self,
         intent: Any,
@@ -965,7 +1026,7 @@ class Reconciler:
         if action.instance_id:
             claim_key = f"{_INSTANCE_CLAIM_PREFIX}{action.instance_id}"
             try:
-                claim = await RedisLease.acquire(claim_key, _LOCK_TTL)
+                claim = await RedisLease.acquire(claim_key, INSTANCE_CLAIM_TTL_S)
             except Exception:
                 logger.warning(
                     "Could not acquire instance claim for %s; deferring %s",
@@ -982,14 +1043,35 @@ class Reconciler:
                     getattr(intent, "id", "?"),
                 )
                 raise ActionDeferred(action)
+        claim_token = _ACTIVE_INSTANCE_CLAIM.set(claim) if claim is not None else None
         try:
             await self._ensure_lease_owned(lease)
+            try:
+                target_is_live = await self._action_target_is_live(intent, action)
+            except Exception:
+                logger.warning(
+                    "Could not revalidate target for %s (%s); deferring",
+                    action.type,
+                    action.instance_id,
+                    exc_info=True,
+                )
+                raise ActionDeferred(action) from None
+            if not target_is_live:
+                logger.info(
+                    "Skipping %s for instance %s: target no longer matches the "
+                    "planned intent or state",
+                    action.type,
+                    action.instance_id,
+                )
+                return None
             result = await _await_action_with_progress(
                 self._act(intent, action), action, intent, lease=lease, claim=claim
             )
             await self._ensure_lease_owned(lease)
             return result
         finally:
+            if claim_token is not None:
+                _ACTIVE_INSTANCE_CLAIM.reset(claim_token)
             if claim is not None:
                 await claim.release()
 
@@ -1725,7 +1807,7 @@ class Reconciler:
             if req_gpu and host.gpu_type != req_gpu:
                 continue
             displaced = await find_displaceable_instances(
-                host.id, intent_priority, preserve_alias=alias
+                host.id, intent_priority, host=host, preserve_alias=alias
             )
             if displaced:
                 filtered: list[dict[str, Any]] = []
@@ -2489,6 +2571,7 @@ class Reconciler:
                     source_host_id=action.host_id,
                     target_host_id=action.target_host_id,
                     gpu_ids=target_gpu_ids,
+                    claim=_ACTIVE_INSTANCE_CLAIM.get(),
                 )
             except Exception:
                 logger.exception(
@@ -2691,6 +2774,7 @@ class Reconciler:
                     target_host_id=target_host.id,
                     allow_production=False,
                     gpu_ids=target_gpu_ids,
+                    claim=_ACTIVE_INSTANCE_CLAIM.get(),
                 )
                 # The source stays visible in the cache until the host's WS
                 # push lands; without a cooldown the next tick re-migrates

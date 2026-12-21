@@ -628,6 +628,7 @@ on their own terms.
 - Each intent is reconciled under a renewable Redis lease (`solar:reconcile:lock:<intent_id>`, 30 s TTL, renewed while held, released with a token-checked compare-and-delete). The lease is held for the whole pass including any in-flight action, so a cold-start pull cannot outlive its guard, and a lease that is lost aborts the action without writing status. A pass or replica that cannot acquire the lease skips the intent.
 - Independent intents are reconciled concurrently: each scheduling pass spawns a per-intent task bounded by `RECONCILE_MAX_CONCURRENCY` (default 8). The drain sweep runs on every scheduling pass and does not wait behind an in-flight intent action.
 - Actions that touch an existing instance (`STOP`, `REPLACE`, `RECREATE`, `EVACUATE`, `MIGRATE`, `DISOWN`) take a per-instance Redis lease (`solar:reconcile:instance:<instance_id>`) for the lifetime of the action. If the claim is busy or lost, the action is deferred without recording `last_error`, backoff, displacement cooldown or drain stall, and the next tick retries. This serializes actions on the same replica across intents and replicas, including an evacuation racing a displacement migration.
+- Shared settle windows use `solar:reconcile:settle:<intent_id>` and displacement cooldowns use `solar:reconcile:displace-cooldown:<instance_id>`, with a TTL matching the window (3 s default settle, 10 s migration settle, 60 s displacement cooldown). Settle writes only extend an existing longer window. These mirror keys are best effort: Redis errors fall back to the replica's local process state and never fail a reconciliation pass.
 - Create is guarded by an existence check (re-observe) so a crash between "create" and "status write" does not produce duplicates on the next tick.
 - Failed create/start attempts use bounded exponential backoff recorded in `last_error` and a per-replica `retry` count; the intent does not thrash.
 
@@ -985,10 +986,10 @@ bound above. At each slice boundary the cached `pull_progress` entry for
   slice. Treating an absent entry as a reason to give up would cap every
   cached-model CREATE at one slice — the common case once a model has been
   pulled once, and the one that made scaling an existing intent look broken.
-- **stale** — a pull was reporting and went silent. That is a real stall, so
-  the action is abandoned early rather than holding the reconcile loop,
-  which is sequential across intents. Not `recoverable`: nothing is known to
-  be working.
+- **stale**: a pull was reporting and went silent. That is a real stall, so
+  the action is abandoned early rather than holding this intent's reconcile
+  task and its bounded worker slot for the full ceiling. Not `recoverable`:
+  nothing is known to be working.
 
 This is what separates "the host said no" from "the host did not answer". Only the former is evidence about the replica.
 
