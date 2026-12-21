@@ -31,6 +31,8 @@ import json
 import logging
 import re
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -74,6 +76,38 @@ def sha256_digest(data: bytes) -> str:
     return "sha256:" + hashlib.sha256(data).hexdigest()
 
 
+class BlobPullGate:
+    """Handle for a repository whose blob GETs are blocked in the stub.
+
+    ``entered`` is set when the first authenticated blob GET for the repo
+    reaches the gate; ``waiters`` counts requests currently parked there;
+    ``release`` is set when the gating context exits.
+    """
+
+    def __init__(self, repo: str) -> None:
+        self.repo = repo
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self._waiters = 0
+        self._waiters_lock = threading.Lock()
+
+    @property
+    def waiters(self) -> int:
+        with self._waiters_lock:
+            return self._waiters
+
+    def park_until_released(self) -> None:
+        """Register a parked blob GET and block until the gate opens."""
+        with self._waiters_lock:
+            self._waiters += 1
+        self.entered.set()
+        try:
+            self.release.wait()
+        finally:
+            with self._waiters_lock:
+                self._waiters -= 1
+
+
 class _StubHarborState:
     """Mutable state shared with the request handler."""
 
@@ -88,6 +122,8 @@ class _StubHarborState:
         # (method, path, headers-dict) log
         self.requests: list[tuple[str, str, dict[str, str]]] = []
         self.base_url = ""
+        # repo -> gate for tests that hold a host pull open on a blob GET
+        self._blob_gates: dict[str, BlobPullGate] = {}
         # When True, artifact deletes return 500 (simulates Harbor failure).
         self.reject_artifact_delete = False
         # Optional on-disk mirror of the request log (for debugging hangs).
@@ -112,6 +148,10 @@ class _StubHarborState:
         with self._lock:
             self.requests = []
             self.reject_artifact_delete = False
+            gates = list(self._blob_gates.values())
+            self._blob_gates.clear()
+        for gate in gates:
+            gate.release.set()
 
     def register_model(
         self, harbor_ref: str, files: dict[str, bytes]
@@ -161,6 +201,31 @@ class _StubHarborState:
         """Number of manifests still registered under *repo*."""
         with self._lock:
             return len(self.manifests.get(repo, {}))
+
+    def open_blob_gate(self, repo: str) -> BlobPullGate:
+        gate = BlobPullGate(repo)
+        with self._lock:
+            if repo in self._blob_gates:
+                raise RuntimeError(f"blob pull gate already open for {repo}")
+            self._blob_gates[repo] = gate
+        return gate
+
+    def close_blob_gate(self, repo: str, gate: BlobPullGate) -> None:
+        with self._lock:
+            if self._blob_gates.get(repo) is gate:
+                self._blob_gates.pop(repo, None)
+        gate.release.set()
+
+    def get_blob_gate(self, repo: str) -> BlobPullGate | None:
+        with self._lock:
+            return self._blob_gates.get(repo)
+
+    def release_all_blob_gates(self) -> None:
+        with self._lock:
+            gates = list(self._blob_gates.values())
+            self._blob_gates.clear()
+        for gate in gates:
+            gate.release.set()
 
 
 def split_ref(harbor_ref: str) -> tuple[str, str]:
@@ -350,6 +415,10 @@ class StubHarborHandler(BaseHTTPRequestHandler):
             return
 
         if kind == "blobs":
+            if method == "GET":
+                gate = self.state.get_blob_gate(repo)
+                if gate is not None:
+                    gate.park_until_released()
             blob = self.state.get_blob(ref)
             if blob is None:
                 self._send(
@@ -615,6 +684,7 @@ class StubHarbor:
         return self.state.base_url
 
     def stop(self) -> None:
+        self.state.release_all_blob_gates()
         if self._httpd:
             self._httpd.shutdown()
             self._httpd.server_close()
@@ -625,6 +695,21 @@ class StubHarbor:
     @property
     def base_url(self) -> str:
         return self.state.base_url
+
+    @contextmanager
+    def gate_blob_pulls(self, repo: str) -> Iterator[BlobPullGate]:
+        """Block authenticated GET blob requests for *repo* until exit.
+
+        Manifests and other repositories are served normally. The first
+        blocked GET sets ``gate.entered``; exiting the context releases every
+        waiter, including on assertion failure so a failed test cannot wedge
+        the stub.
+        """
+        gate = self.state.open_blob_gate(repo)
+        try:
+            yield gate
+        finally:
+            self.state.close_blob_gate(repo, gate)
 
     def register_model(
         self, harbor_ref: str, files: dict[str, bytes]
