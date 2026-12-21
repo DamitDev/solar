@@ -9,9 +9,11 @@ import secrets
 import uuid
 from datetime import datetime, timezone
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import delete, func, select, update
+from sqlalchemy.exc import IntegrityError
 
+from .concurrency import normalize_override_map
 from .connection import get_session_factory, isolated_db_op
 from .tables import ApiKeyRow
 
@@ -25,12 +27,47 @@ class ApiKey(BaseModel):
     key: str = Field(default_factory=lambda: f"sk-{secrets.token_urlsafe(32)}")
     description: str | None = None
     enabled: bool = True
+    concurrency_group_id: str | None = None
+    concurrency_overrides: dict[str, int | None] = Field(default_factory=dict)
     last_used_at: datetime | None = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
+    @field_validator("concurrency_overrides", mode="before")
+    @classmethod
+    def _concurrency_overrides(cls, value):
+        try:
+            return normalize_override_map(value)
+        except TypeError as exc:
+            raise ValueError(str(exc)) from exc
+
 
 _UNSET = object()
+
+
+def _is_concurrency_group_fk_error(exc: IntegrityError) -> bool:
+    """Whether an IntegrityError is the concurrency group foreign key."""
+    text = str(exc).lower()
+    return "foreign key" in text and "concurrency_group_id" in text
+
+
+def api_key_from_row(row: ApiKeyRow) -> ApiKey:
+    """Map an ApiKeyRow to the ApiKey model (single field-mapping source)."""
+    return ApiKey(
+        id=str(row.id),
+        endpoint_id=str(row.endpoint_id),
+        name=row.name,
+        key=row.key,
+        description=row.description,
+        enabled=row.enabled,
+        concurrency_group_id=(
+            str(row.concurrency_group_id) if row.concurrency_group_id else None
+        ),
+        concurrency_overrides=dict(row.concurrency_overrides or {}),
+        last_used_at=row.last_used_at,
+        created_at=row.created_at,
+        updated_at=row.updated_at,
+    )
 
 
 class ApiKeyDB:
@@ -40,17 +77,7 @@ class ApiKeyDB:
         return get_session_factory()()
 
     def _row_to_key(self, row: ApiKeyRow) -> ApiKey:
-        return ApiKey(
-            id=str(row.id),
-            endpoint_id=str(row.endpoint_id),
-            name=row.name,
-            key=row.key,
-            description=row.description,
-            enabled=row.enabled,
-            last_used_at=row.last_used_at,
-            created_at=row.created_at,
-            updated_at=row.updated_at,
-        )
+        return api_key_from_row(row)
 
     @isolated_db_op
     async def create(
@@ -60,8 +87,18 @@ class ApiKeyDB:
         *,
         description: str | None = None,
         key: str | None = None,
+        concurrency_group_id: str | None = None,
+        concurrency_overrides: dict[str, int | None] | None = None,
     ) -> ApiKey:
-        ak = ApiKey(endpoint_id=endpoint_id, name=name, description=description)
+        ak = ApiKey(
+            endpoint_id=endpoint_id,
+            name=name,
+            description=description,
+            concurrency_group_id=concurrency_group_id,
+            concurrency_overrides=(
+                {} if concurrency_overrides is None else concurrency_overrides
+            ),
+        )
         if key:
             ak.key = key
         async with self._session() as session:
@@ -73,11 +110,19 @@ class ApiKeyDB:
                     key=ak.key,
                     description=ak.description,
                     enabled=ak.enabled,
+                    concurrency_group_id=ak.concurrency_group_id,
+                    concurrency_overrides=ak.concurrency_overrides,
                     created_at=ak.created_at,
                     updated_at=ak.updated_at,
                 )
             )
-            await session.commit()
+            try:
+                await session.commit()
+            except IntegrityError as exc:
+                await session.rollback()
+                if _is_concurrency_group_fk_error(exc):
+                    raise ValueError("Concurrency group not found") from exc
+                raise
         return ak
 
     @isolated_db_op
@@ -122,6 +167,10 @@ class ApiKeyDB:
         description: str | None = _UNSET,  # type: ignore[assignment]
         enabled: bool | None = None,
         endpoint_id: str | None = None,
+        concurrency_group_id: str | None = _UNSET,  # type: ignore[assignment]
+        concurrency_overrides: (
+            dict[str, int | None] | None
+        ) = _UNSET,  # type: ignore[assignment]
     ) -> ApiKey | None:
         values: dict = {}
         if name is not None:
@@ -132,6 +181,15 @@ class ApiKeyDB:
             values["enabled"] = enabled
         if endpoint_id is not None:
             values["endpoint_id"] = endpoint_id
+        if concurrency_group_id is not _UNSET:
+            values["concurrency_group_id"] = concurrency_group_id
+        if concurrency_overrides is not _UNSET:
+            try:
+                values["concurrency_overrides"] = normalize_override_map(
+                    concurrency_overrides
+                )
+            except TypeError as exc:
+                raise ValueError(str(exc)) from exc
 
         if not values:
             return await self.get(key_id)
@@ -139,14 +197,20 @@ class ApiKeyDB:
         values["updated_at"] = datetime.now(timezone.utc)
 
         async with self._session() as session:
-            result = await session.execute(
-                update(ApiKeyRow)
-                .where(ApiKeyRow.id == key_id)
-                .values(**values)
-                .returning(ApiKeyRow)
-            )
-            row = result.scalar_one_or_none()
-            await session.commit()
+            try:
+                result = await session.execute(
+                    update(ApiKeyRow)
+                    .where(ApiKeyRow.id == key_id)
+                    .values(**values)
+                    .returning(ApiKeyRow)
+                )
+                row = result.scalar_one_or_none()
+                await session.commit()
+            except IntegrityError as exc:
+                await session.rollback()
+                if _is_concurrency_group_fk_error(exc):
+                    raise ValueError("Concurrency group not found") from exc
+                raise
             return self._row_to_key(row) if row else None
 
     @isolated_db_op
