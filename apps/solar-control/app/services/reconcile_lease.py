@@ -57,6 +57,23 @@ return 0
 """
 
 
+async def _best_effort_delete_token(
+    client: Any, key: str, token: str, timeout_s: float
+) -> None:
+    """Compare-delete *token* after a cancelled or timed-out acquisition."""
+    delete_task = asyncio.ensure_future(client.eval(RELEASE_SCRIPT, 1, key, token))
+    try:
+        await asyncio.wait_for(asyncio.shield(delete_task), timeout=timeout_s)
+    except asyncio.TimeoutError:
+        delete_task.cancel()
+        logger.debug("Cleanup delete for %s did not finish before timeout", key)
+    except asyncio.CancelledError:
+        delete_task.cancel()
+        raise
+    except Exception:
+        logger.debug("Cleanup delete failed for %s", key, exc_info=True)
+
+
 class RedisLease:
     """A renewable, token-owned Redis key lease."""
 
@@ -107,10 +124,23 @@ class RedisLease:
         token = uuid.uuid4().hex
         ttl_ms = max(1, round(ttl_s * 1000))
         client = redis_client()
-        acquired = await asyncio.wait_for(
-            client.set(key, token, nx=True, px=ttl_ms),
-            timeout=_operation_timeout_s(ttl_s),
-        )
+        timeout_s = _operation_timeout_s(ttl_s)
+        try:
+            acquired = await asyncio.wait_for(
+                client.set(key, token, nx=True, px=ttl_ms),
+                timeout=timeout_s,
+            )
+        except asyncio.CancelledError:
+            # Redis may have applied the SET before cancellation arrived.
+            # Compare-delete our token so the key does not outlive the caller.
+            try:
+                await _best_effort_delete_token(client, key, token, timeout_s)
+            except asyncio.CancelledError:
+                pass
+            raise
+        except asyncio.TimeoutError:
+            await _best_effort_delete_token(client, key, token, timeout_s)
+            raise
         if not acquired:
             return None
 
@@ -179,7 +209,9 @@ class RedisLease:
         An outer cancellation while waiting for the renewal task or the delete
         is re-raised after cleanup: the child task's CancelledError is never
         swallowed as if it were the caller's, and the compare-and-delete is
-        still attempted before the caller unwinds.
+        still attempted before the caller unwinds. Background-task joins and
+        post-timeout cleanup are bounded so a hung Redis call cannot hold
+        shutdown indefinitely.
         """
         tasks = [
             task
@@ -190,6 +222,7 @@ class RedisLease:
         self._watchdog_task = None
         self._owned = False
         cancelled: asyncio.CancelledError | None = None
+        timeout_s = self._operation_timeout_s()
 
         for task in tasks:
             if not task.done():
@@ -198,9 +231,16 @@ class RedisLease:
             if task.done():
                 continue
             try:
-                await asyncio.wait({task})
+                _, pending = await asyncio.wait({task}, timeout=timeout_s)
             except asyncio.CancelledError as exc:
                 cancelled = exc
+                continue
+            if pending:
+                logger.warning(
+                    "Lease background task for %s did not stop before the "
+                    "operation timeout",
+                    self.key,
+                )
         for task in tasks:
             if task.done() and not task.cancelled():
                 exc = task.exception()
@@ -210,24 +250,33 @@ class RedisLease:
                         exc_info=(type(exc), exc, exc.__traceback__),
                     )
 
-        timeout_s = self._operation_timeout_s()
         delete_task = asyncio.ensure_future(
             self._client.eval(RELEASE_SCRIPT, 1, self.key, self.token)
         )
         delete_logged = False
-        try:
-            await asyncio.wait_for(asyncio.shield(delete_task), timeout=timeout_s)
-        except asyncio.TimeoutError:
-            delete_logged = True
+
+        async def _stop_delete_task() -> None:
             delete_task.cancel()
             try:
-                await delete_task
+                await asyncio.wait_for(asyncio.shield(delete_task), timeout=timeout_s)
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "Lease release delete for %s did not stop before the "
+                    "operation timeout",
+                    self.key,
+                )
             except asyncio.CancelledError:
                 logger.debug("Lease release delete cancelled for %s", self.key)
             except Exception:
                 logger.debug(
                     "Lease release delete failed for %s", self.key, exc_info=True
                 )
+
+        try:
+            await asyncio.wait_for(asyncio.shield(delete_task), timeout=timeout_s)
+        except asyncio.TimeoutError:
+            delete_logged = True
+            await _stop_delete_task()
             logger.warning(
                 "Could not release lease %s before the operation timeout",
                 self.key,
@@ -240,15 +289,7 @@ class RedisLease:
                 await asyncio.wait_for(asyncio.shield(delete_task), timeout=timeout_s)
             except asyncio.TimeoutError:
                 delete_logged = True
-                delete_task.cancel()
-                try:
-                    await delete_task
-                except asyncio.CancelledError:
-                    logger.debug("Lease release delete cancelled for %s", self.key)
-                except Exception:
-                    logger.debug(
-                        "Lease release delete failed for %s", self.key, exc_info=True
-                    )
+                await _stop_delete_task()
                 logger.warning(
                     "Could not release lease %s before the operation timeout",
                     self.key,

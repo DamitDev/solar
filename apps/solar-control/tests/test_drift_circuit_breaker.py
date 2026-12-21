@@ -348,6 +348,31 @@ class TestDriftReplaceCounting:
         assert status_json["drift_replace_attempts"] == 2
 
     @pytest.mark.anyio
+    async def test_a_skipped_drift_replace_does_not_count(self):
+        """A REPLACE whose target vanished before execution never ran."""
+        reconciler = Reconciler()
+        intent = _drifted_intent(attempts=1)
+        intent.replicas = 1
+        observed = _drifted_observed()
+
+        with (
+            patch("app.database.intents.intent_db") as mock_db,
+            patch("app.services.strategies.initiate_strategy", return_value=None),
+            patch.object(reconciler, "_observe", new=AsyncMock(return_value=observed)),
+            patch.object(
+                reconciler, "_action_target_is_live", new=AsyncMock(return_value=False)
+            ),
+            patch.object(reconciler, "_act", new=AsyncMock(return_value=True)) as act,
+        ):
+            mock_db.update_status = AsyncMock()
+            mock_db.get_intent = AsyncMock(return_value=intent)
+            await reconciler._reconcile_one(intent)
+
+        act.assert_not_awaited()
+        status_json = mock_db.update_status.call_args.kwargs["status_json"]
+        assert status_json["drift_replace_attempts"] == 1
+
+    @pytest.mark.anyio
     async def test_a_failed_drift_replace_does_not_count(self):
         """A REPLACE the host refused says nothing about the drift.
 

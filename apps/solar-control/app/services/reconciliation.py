@@ -74,6 +74,9 @@ if current < 0 or current < ttl then
 end
 return current
 """
+# Distinct result for an action skipped after its target stopped matching the
+# planned intent: callers must not treat the skip as a completed action.
+_ACTION_SKIPPED = object()
 
 
 # ── Action model ───────────────────────────────────────────────
@@ -1063,7 +1066,7 @@ class Reconciler:
                     action.type,
                     action.instance_id,
                 )
-                return None
+                return _ACTION_SKIPPED
             result = await _await_action_with_progress(
                 self._act(intent, action), action, intent, lease=lease, claim=claim
             )
@@ -1146,6 +1149,7 @@ class Reconciler:
             last_error = None
             action_succeeded = False
             deferred = False
+            skipped = False
             try:
                 t_act = time.monotonic()
                 result = await self._execute_action(intent, action, lease=lease)
@@ -1155,12 +1159,19 @@ class Reconciler:
                     intent.id[:8],
                     time.monotonic() - t_act,
                 )
-                action_succeeded = True
-                if action.type in (ActionType.CREATE, ActionType.MIGRATE) and result:
-                    await asyncio.sleep(0.5)
-                    observed = await self._observe(intent)
-                    await self._ensure_lease_owned(lease)
-                    await self.settle_intent(intent.id, _SETTLE_S)
+                if result is _ACTION_SKIPPED:
+                    skipped = True
+                    last_error = _previous_last_error(intent)
+                else:
+                    action_succeeded = True
+                    if (
+                        action.type in (ActionType.CREATE, ActionType.MIGRATE)
+                        and result
+                    ):
+                        await asyncio.sleep(0.5)
+                        observed = await self._observe(intent)
+                        await self._ensure_lease_owned(lease)
+                        await self.settle_intent(intent.id, _SETTLE_S)
             except ActionDeferred as e:
                 logger.debug(
                     "Action %s for intent %s deferred: %s",
@@ -1198,7 +1209,7 @@ class Reconciler:
                 }
             if action_succeeded and last_error is None:
                 self._backoff_clear(intent.id)
-            elif last_error is not None and not deferred:
+            elif last_error is not None and not deferred and not skipped:
                 self._backoff_record_failure(
                     intent.id, spec_version=_spec_version(intent)
                 )
@@ -1272,21 +1283,26 @@ class Reconciler:
         last_error = None
         action_succeeded = False
         deferred = False
+        skipped = False
         try:
             # C4: cold-start actions use the progress-aware bound instead of
             # the raw 60 s — a shortfall CREATE pulls the model and blocks on
             # the host's start, which legitimately takes minutes.
             result = await self._execute_action(intent, action, lease=lease)
-            action_succeeded = True
+            if result is _ACTION_SKIPPED:
+                skipped = True
+                last_error = _previous_last_error(intent)
+            else:
+                action_succeeded = True
 
-            # If we created/migrated, re-observe for fresh state
-            if action.type in (ActionType.CREATE, ActionType.MIGRATE) and result:
-                await asyncio.sleep(0.5)
-                observed = await self._observe(intent)
-                await self._ensure_lease_owned(lease)
-                # Let the host's WS instances_update land before the next
-                # diff (see _settle_until above).
-                await self.settle_intent(intent.id, _SETTLE_S)
+                # If we created/migrated, re-observe for fresh state
+                if action.type in (ActionType.CREATE, ActionType.MIGRATE) and result:
+                    await asyncio.sleep(0.5)
+                    observed = await self._observe(intent)
+                    await self._ensure_lease_owned(lease)
+                    # Let the host's WS instances_update land before the next
+                    # diff (see _settle_until above).
+                    await self.settle_intent(intent.id, _SETTLE_S)
         except ActionDeferred as e:
             logger.debug(
                 "Action %s for intent %s deferred: %s", action.type, intent.id, e
@@ -1322,7 +1338,7 @@ class Reconciler:
         # Update backoff state
         if action_succeeded and last_error is None:
             self._backoff_clear(intent.id)
-        elif last_error is not None and not deferred:
+        elif last_error is not None and not deferred and not skipped:
             self._backoff_record_failure(intent.id, spec_version=_spec_version(intent))
 
         # 4. Update status
@@ -1469,8 +1485,13 @@ class Reconciler:
                 )
                 result = await self._execute_action(intent, action, lease=lease)
 
+                if result is _ACTION_SKIPPED:
+                    # Target vanished before the action ran: keep the incoming
+                    # progress so the next tick recomputes the same step.
+                    new_progress = strategy_progress
+                    last_error = _previous_last_error(intent)
                 # If create succeeded, capture instance_id for progress
-                if action_type == "create" and result and new_progress:
+                elif action_type == "create" and result and new_progress:
                     created = result.get("instance", result)
                     new_progress["current_instance_id"] = created.get(
                         "id"
@@ -2525,6 +2546,17 @@ class Reconciler:
                     )
                     target_host = None
                 if target_host is not None:
+                    target_drain_state = getattr(target_host, "drain_state", None)
+                    if target_drain_state is not None:
+                        state_label = getattr(
+                            target_drain_state, "value", target_drain_state
+                        )
+                        await drain_service.record_stall(
+                            action.host_id,
+                            action.instance_id,
+                            f"target host {target_host.name} is {state_label}",
+                        )
+                        return None
                     try:
                         from app.routes.management.resources import (
                             _fetch_host_resource_snapshot,

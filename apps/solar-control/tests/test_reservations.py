@@ -10,6 +10,7 @@ from app.models.reservation import (
     ReservationRequest,
     ReservationResponse,
 )
+from app.services.reconcile_lease import RedisLease
 from app.services.reservation import release_reservation, reserve_resources
 
 # ── Fixtures ────────────────────────────────────────────────────
@@ -390,6 +391,86 @@ async def test_reserve_rechecks_source_drain_after_initial_fetch(
     assert exc.value.status_code == 409
     assert exc.value.detail["reason"] == "insufficient_capacity"
     mock_migrate.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_reserve_rechecks_candidate_target_drain_after_snapshot_fetch(
+    host_gpu, reservation_request
+):
+    """A drain that starts during snapshot gathering blocks the candidate path."""
+    draining = host_gpu.model_copy(update={"drain_state": DrainState.DRAINING})
+    with (
+        patch("app.services.reservation.host_db") as mock_db,
+        patch(
+            "app.routes.management.resources._fetch_host_resource_snapshot"
+        ) as mock_fetch,
+        patch("app.services.reservation._call_host_reserve") as mock_reserve,
+        patch("app.services.reservation._store_reservation") as mock_store,
+        patch("app.services.placement.host_store") as mock_host_store,
+    ):
+        mock_db.get_all_hosts = AsyncMock(side_effect=[[host_gpu], [draining]])
+        mock_fetch.return_value = _snap(host_gpu)
+        mock_host_store.get_host_instances = AsyncMock(return_value=[])
+
+        with pytest.raises(HTTPException) as exc:
+            await reserve_resources(reservation_request)
+
+    assert exc.value.status_code == 409
+    assert exc.value.detail["reason"] == "insufficient_capacity"
+    mock_reserve.assert_not_awaited()
+    mock_store.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_reserve_reports_busy_migration_claim_as_in_progress(
+    host_gpu, host_gpu2, reservation_request
+):
+    """A held instance claim is reported as in progress, not evaluated."""
+    holder = await RedisLease.acquire("solar:reconcile:instance:inst-ephem", 30)
+    assert holder is not None
+    try:
+        with (
+            patch("app.services.reservation.host_db") as mock_db,
+            patch(
+                "app.routes.management.resources._fetch_host_resource_snapshot"
+            ) as mock_fetch,
+            patch("app.services.reservation._call_host_reserve") as mock_reserve,
+            patch("app.services.reservation._store_reservation") as mock_store,
+            patch("app.services.placement.host_store") as mock_host_store,
+        ):
+            mock_db.get_all_hosts = AsyncMock(return_value=[host_gpu, host_gpu2])
+            mock_fetch.side_effect = [
+                _snap(host_gpu, vram_avail=5.0, ram_avail=10.0),
+                _snap(host_gpu2, vram_avail=10.0, ram_avail=10.0),
+            ]
+            mock_host_store.get_host_instances = AsyncMock(
+                side_effect=lambda hid: (
+                    [
+                        {
+                            "instance_id": "inst-ephem",
+                            "config": {
+                                "alias": "old-model",
+                                "priority": "ephemeral",
+                            },
+                            "vram_gb": 6,
+                        }
+                    ]
+                    if hid == host_gpu.id
+                    else []
+                )
+            )
+
+            with pytest.raises(HTTPException) as exc:
+                await reserve_resources(reservation_request)
+
+        assert exc.value.status_code == 409
+        assert exc.value.detail["reason"] == "migration_in_progress"
+        assert exc.value.detail["migration_candidates"] == 0
+        assert "in progress" in exc.value.detail["detail"]
+        mock_reserve.assert_not_awaited()
+        mock_store.assert_not_awaited()
+    finally:
+        await holder.release()
 
 
 # ── release_reservation ─────────────────────────────────────────

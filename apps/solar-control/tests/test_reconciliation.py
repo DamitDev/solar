@@ -2006,6 +2006,26 @@ class TestActEvacuate:
         assert mock_evacuate.await_args.kwargs["claim"] is holder
 
     @pytest.mark.anyio
+    async def test_draining_target_records_stall_without_evacuating(self):
+        reconciler = Reconciler()
+        target = _HostStub(id="h2", name="h2", drain_state="draining")
+
+        with (
+            patch("app.database.hosts.host_db") as mock_db,
+            patch(
+                "app.services.migration.execute_evacuation", new=AsyncMock()
+            ) as mock_evacuate,
+            patch("app.services.drain.record_stall", new=AsyncMock()) as mock_stall,
+        ):
+            mock_db.get_host = AsyncMock(return_value=target)
+            result = await reconciler._act(_make_intent(), self._action())
+
+        assert result is None
+        mock_evacuate.assert_not_awaited()
+        mock_stall.assert_awaited_once()
+        assert "draining" in mock_stall.await_args.args[2]
+
+    @pytest.mark.anyio
     async def test_no_target_records_stall_without_touching_the_replica(self):
         """A stall is not a failure: the replica keeps serving (§4.3)."""
         reconciler = Reconciler()
