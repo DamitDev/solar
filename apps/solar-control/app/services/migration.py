@@ -738,7 +738,7 @@ async def _settle_owning_intent(alias: str) -> None:
         )
         return
     if intent is not None:
-        reconciler.settle_intent(intent.id, _MIGRATE_SETTLE_S)
+        await reconciler.settle_intent(intent.id, _MIGRATE_SETTLE_S)
 
 
 def _build_target_create(

@@ -107,6 +107,10 @@ class Settings(BaseSettings):
 
     # Reconciliation (S-041)
     reconcile_interval_s: float = 10.0
+    # Maximum number of intent reconcile tasks that may run concurrently on
+    # one control replica. Each task holds its own renewable per-intent lease;
+    # the bound caps host/DB work while letting independent intents progress.
+    reconcile_max_concurrency: int = Field(default=8, ge=1)
 
     # Strategy health gate timeout (S-042)
     # Maximum seconds to wait for a replacement instance to become healthy

@@ -3,7 +3,7 @@
 import copy
 from contextlib import ExitStack
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi import HTTPException
@@ -92,8 +92,9 @@ def _evacuation_contexts(source_host, target_host, instance_config):
     mock_intent_db.get_intent_by_alias = AsyncMock(
         return_value=SimpleNamespace(id="intent-1")
     )
-    # settle_intent is a synchronous deadline write (Reconciler method).
-    mock_settle = Mock()
+    # settle_intent is now async (it mirrors the window to Redis), so the
+    # migration path awaits it and tests patch it with an AsyncMock.
+    mock_settle = AsyncMock()
 
     mocks = {
         "mock_db": mock_db,
@@ -180,7 +181,7 @@ async def test_evacuate_happy_path_create_start_then_stop(
     assert result.target_host_id == "host-tgt"
     assert result.target_instance_id == "new-inst"
     assert calls == ["create", "start", "stop", "delete"]
-    assert mocks["mock_settle"].call_count == 4
+    assert mocks["mock_settle"].await_count == 4
     assert all(
         call.args[0] == "intent-1" for call in mocks["mock_settle"].call_args_list
     )
