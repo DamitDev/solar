@@ -90,19 +90,21 @@ The reconciler already enumerates the managed instances of each intent and the h
 
 A replica that is already being replaced for drift (`replace`, or an in-flight strategy step) is left to that path: the rollout stops the old replica and places its replacement through placement, which excludes the draining host, so the drain progresses without a second mechanism acting on the same instance. It also means **an in-flight rollout finishes before evacuation starts** for that intent, which is intentional — two concurrent replacement mechanisms on one alias is how you get a capacity dip.
 
+Displacement never takes a replica off a draining or drained host: those hosts are excluded from the displaceable set and from displacement `MIGRATE` generation (deployment-intent.md §8.5). If a displacement migration was already in flight when the host started draining, it and the evacuation cannot act on the same instance concurrently: both actions take the same per-instance Redis claim, so the later action is deferred and the next tick re-evaluates observed state.
+
 `evacuate` targets the intent's existing placement candidates, so the target satisfies the intent's own roles, GPU type, allow/deny lists, resource hints, and the one-replica-per-host rule. Evacuation passes `allow_production = true` to the migration: the S-037 production safeguard exists to stop *automated* flows from moving production replicas casually, and an operator's drain request is exactly the explicit policy decision the safeguard asks for.
 
 Evacuation **creates and starts the replacement before touching the source**, and **deletes the source instance** once the target is running — two departures from S-037. `execute_migration` is stop-before-create and leaves the source stopped and disowned so an operator can inspect or restart it after a one-off move (D-017); a drain can afford neither. Stopping first would cost serving capacity (the target is created in `STOPPED` state and only serves after its start completes), and a leftover source still carries the alias in the host's instance list. Placement would then exclude this host for that intent (§8.4 `exclude_alias`), so the replica could never come back, a later drain of its new host would stall with "no existing replica", and the intent would report a permanent manual-instance conflict. The host a drain empties has to be genuinely empty, and the source is deleted rather than disowned precisely so a failed delete stays visible to the reconciler and is retried by the next tick.
 
-Evacuation is a normal reconciler action: one per tick, subject to the per-intent Redis lock, and re-derived from observed state on every pass. Nothing about a drain is held in memory.
+Evacuation is a normal reconciler action: one per tick, subject to the renewable per-intent Redis lease and the per-instance action claim, and re-derived from observed state on every pass. Nothing about a drain is held in memory.
 
 ### 4.3 Stalling
 
-If no candidate host can accept a replica, the replica **stays running**. Solar Control records why, and the drain status reports the host as stalled. A stalled drain is not an error and does not retry with backoff — it re-evaluates every tick and proceeds by itself as soon as a target becomes eligible (another host comes online, capacity frees up, a constraint changes).
+If no candidate host can accept a replica, the replica **stays running**. Solar Control records why, and the drain status reports the host as stalled. A stalled drain is not an error and does not retry with backoff - it re-evaluates every tick and proceeds by itself as soon as a target becomes eligible (another host comes online, capacity frees up, a constraint changes). When another action owns the replica's instance claim (for example a displacement migration that started before the drain), evacuation is deferred without recording a stall; the next tick retries once the claim is free.
 
 A stall must be distinguishable from progress in any consumer: a host stuck at "1 replica remaining, no eligible target" needs an operator, while a host at "1 replica remaining" mid-migration does not. The reason accompanies the replica, and names the constraints a target would have to satisfy.
 
-Draining is not a licence to displace: evacuation never displaces a lower-priority instance on a candidate host to make room. Displacement is capacity-pressure policy (deployment-intent.md §8.5), driven by the intent that needs capacity, and a drain is not a new intent.
+Draining is not a licence to displace: evacuation never displaces a lower-priority instance on a candidate host to make room. Displacement is capacity-pressure policy (deployment-intent.md §8.5), driven by the intent that needs capacity, and a drain is not a new intent. A draining or drained host is never a displacement source; its replicas belong to the evacuation path.
 
 ### 4.4 Completion and resume
 
@@ -195,7 +197,7 @@ Drain state is also added to the per-host entries of `GET /api/resources` (S-035
 
 ## 8. Multi-replica behaviour
 
-No new coordination is introduced. Drain state is a Postgres column, so every Solar Control replica reads the same value; evacuation runs inside the existing per-intent Redis lock, so two replicas cannot act on the same intent concurrently; and the `draining → drained` promotion is idempotent and guarded so only one replica broadcasts it. A replica that dies mid-drain loses nothing: the next tick on any replica recomputes the same state from the database and the observed instances.
+Drain state is a Postgres column, so every Solar Control replica reads the same value. Evacuation runs under the renewable per-intent Redis lease (deployment-intent.md §8.3), which is held for the lifetime of the action so two replicas cannot re-enter the same intent during a long pull or migration, and actions touching the same replica instance are serialized by the per-instance action claim. A displacement migration already in flight therefore blocks evacuation through the instance claim, and no draining or drained host can be a displacement source. The `draining → drained` promotion is idempotent and guarded so only one replica broadcasts it. A replica that dies mid-drain loses nothing: the lease expires, and the next tick on any replica recomputes the same state from the database and the observed instances.
 
 ## 9. Out of scope
 
