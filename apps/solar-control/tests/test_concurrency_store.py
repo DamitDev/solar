@@ -1,0 +1,387 @@
+"""Tests for the Redis concurrency admission store.
+
+Pure ``evaluate_admission`` tests cover the policy walk-through and boundaries.
+Store tests run against a dict-based fake Redis that records the exact Lua
+script, keys and arguments and mirrors the script's counter semantics; the real
+Lua scripts are exercised against Redis in
+``tests_integration/infrastructure/test_concurrency_admission.py``.
+"""
+
+from collections import defaultdict
+from fnmatch import fnmatchcase
+from unittest.mock import patch
+
+import pytest
+
+from app.redis_state.concurrency import (
+    _ADMIT_SCRIPT,
+    _RELEASE_SCRIPT,
+    ANONYMOUS_ACTOR,
+    COUNTER_TTL_S,
+    MODEL_PREFIX,
+    USER_PREFIX,
+    AdmissionDecision,
+    AdmissionResult,
+    ConcurrencyStore,
+    evaluate_admission,
+)
+
+
+class _FakeRedis:
+    """Dict-backed Redis implementing the two concurrency Lua scripts."""
+
+    def __init__(self) -> None:
+        self.values: dict[str, str] = {}
+        self.ttls: dict[str, int] = {}
+        self.eval_calls: list[tuple[str, int, tuple[str, ...]]] = []
+        self.ghost_scan_keys: list[str] = []
+        self.mget_calls: list[tuple[str, ...]] = []
+
+    async def eval(self, script: str, numkeys: int, *args: str) -> list[object]:
+        self.eval_calls.append((script, numkeys, args))
+        if script == _ADMIT_SCRIPT:
+            return self._admit(numkeys, args)
+        if script == _RELEASE_SCRIPT:
+            return self._release(numkeys, args)
+        raise AssertionError("unexpected Lua script")
+
+    def _admit(self, numkeys: int, args: tuple[str, ...]) -> list[object]:
+        assert numkeys == 2
+        model_key, user_key, ideal_raw, user_limit_raw, ttl_raw = args
+        model_active = int(self.values.get(model_key, "0") or 0)
+        user_active = int(self.values.get(user_key, "0") or 0)
+        if user_limit_raw != "" and user_active >= int(user_limit_raw):
+            return [0, "user_limit", model_active, user_active]
+        if ideal_raw != "" and model_active >= int(ideal_raw) and user_active > 0:
+            return [0, "ideal", model_active, user_active]
+        self.values[model_key] = str(model_active + 1)
+        self.values[user_key] = str(user_active + 1)
+        self.ttls[model_key] = int(ttl_raw)
+        self.ttls[user_key] = int(ttl_raw)
+        return [1, "", model_active, user_active]
+
+    def _release(self, numkeys: int, args: tuple[str, ...]) -> list[object]:
+        assert numkeys == 2
+        remaining: list[object] = []
+        for key in args:
+            current = int(self.values.get(key, "0") or 0)
+            if current <= 0:
+                remaining.append(0)
+            elif current == 1:
+                self.values.pop(key, None)
+                self.ttls.pop(key, None)
+                remaining.append(0)
+            else:
+                self.values[key] = str(current - 1)
+                remaining.append(current - 1)
+        return remaining
+
+    async def get(self, key: str) -> str | None:
+        return self.values.get(key)
+
+    async def mget(self, keys: list[str]) -> list[str | None]:
+        self.mget_calls.append(tuple(keys))
+        return [self.values.get(key) for key in keys]
+
+    async def scan_iter(self, match: str):
+        for key in [*self.values, *self.ghost_scan_keys]:
+            if fnmatchcase(key, match):
+                yield key
+
+
+@pytest.fixture
+def fake_redis():
+    return _FakeRedis()
+
+
+def _patched(fake: _FakeRedis):
+    return patch("app.redis_state.concurrency.redis_client", return_value=fake)
+
+
+def test_issue_walkthrough_ideal_eight():
+    """Issue example: 4 users x 1, a 3-request key, then boundary traffic."""
+    model_active = 0
+    active: dict[str, int] = defaultdict(int)
+
+    def admit(actor: str) -> AdmissionDecision:
+        nonlocal model_active
+        decision = evaluate_admission(
+            model_active, active[actor], ideal=8, user_limit=None
+        )
+        if decision.allowed:
+            model_active += 1
+            active[actor] += 1
+        return decision
+
+    for actor in ("u1", "u2", "u3", "u4"):
+        assert admit(actor).allowed is True
+    assert model_active == 4
+
+    assert [admit("u5").allowed for _ in range(3)] == [True, True, True]
+    assert model_active == 7
+    assert active["u5"] == 3
+
+    first = admit("u6")
+    second = admit("u6")
+    assert first.allowed is True
+    assert second == AdmissionDecision(allowed=False, reason="ideal")
+    assert model_active == 8
+    assert active["u6"] == 1
+
+    assert admit("u7").allowed is True
+    assert model_active == 9
+
+    # At 9 active, a zero-active key still gets its first request admitted.
+    assert admit("u8").allowed is True
+    assert model_active == 10
+    # Keys with active calls are denied at or above the ideal.
+    assert admit("u7") == AdmissionDecision(allowed=False, reason="ideal")
+    assert admit("u8") == AdmissionDecision(allowed=False, reason="ideal")
+
+
+def test_evaluate_admission_user_limit_boundaries_and_precedence():
+    assert evaluate_admission(0, 0, None, 1).allowed is True
+    assert evaluate_admission(0, 1, None, 1) == AdmissionDecision(
+        allowed=False, reason="user_limit"
+    )
+    # User check runs first when both checks would deny.
+    assert evaluate_admission(8, 1, 8, 1) == AdmissionDecision(
+        allowed=False, reason="user_limit"
+    )
+    # At the ideal with no active calls, the first-request rule still admits.
+    assert evaluate_admission(8, 0, 8, 1).allowed is True
+    # Below the user limit, the model ideal check applies.
+    assert evaluate_admission(8, 1, 8, 5) == AdmissionDecision(
+        allowed=False, reason="ideal"
+    )
+    assert evaluate_admission(0, 2, 8, 2) == AdmissionDecision(
+        allowed=False, reason="user_limit"
+    )
+
+
+def test_evaluate_admission_unlimited_and_ideal_boundary():
+    assert evaluate_admission(100, 100, None, None).allowed is True
+    assert evaluate_admission(7, 0, 8, None).allowed is True
+    assert evaluate_admission(7, 3, 8, None).allowed is True
+    assert evaluate_admission(8, 1, 8, None) == AdmissionDecision(
+        allowed=False, reason="ideal"
+    )
+    assert evaluate_admission(8, 0, 8, None).allowed is True
+    assert evaluate_admission(8, 1, None, None).allowed is True
+    assert evaluate_admission(1, 1, 1, None) == AdmissionDecision(
+        allowed=False, reason="ideal"
+    )
+
+
+@pytest.mark.asyncio
+async def test_store_admit_passes_keys_arguments_and_ttl(fake_redis):
+    store = ConcurrencyStore()
+    with _patched(fake_redis):
+        result = await store.try_admit("qwen3.6:35b", "key-1", ideal=8, user_limit=2)
+
+    assert result == AdmissionResult(
+        allowed=True, reason=None, model_active=0, user_active=0
+    )
+    assert COUNTER_TTL_S == 3600
+    assert len(fake_redis.eval_calls) == 1
+    script, numkeys, args = fake_redis.eval_calls[0]
+    assert script == _ADMIT_SCRIPT
+    assert numkeys == 2
+    assert args == (
+        f"{MODEL_PREFIX}qwen3.6:35b",
+        f"{USER_PREFIX}qwen3.6:35b:key-1",
+        "8",
+        "2",
+        str(COUNTER_TTL_S),
+    )
+    assert args[-1] == "3600"
+    assert fake_redis.ttls == {
+        f"{MODEL_PREFIX}qwen3.6:35b": 3600,
+        f"{USER_PREFIX}qwen3.6:35b:key-1": 3600,
+    }
+
+
+@pytest.mark.asyncio
+async def test_store_admit_with_unlimited_policy_passes_empty_limits(fake_redis):
+    store = ConcurrencyStore()
+    with _patched(fake_redis):
+        result = await store.try_admit("core", ANONYMOUS_ACTOR)
+
+    assert result.allowed is True
+    assert ANONYMOUS_ACTOR == "anonymous"
+    assert fake_redis.eval_calls[0][2] == (
+        "solar:concurrency:model:core",
+        "solar:concurrency:user:core:anonymous",
+        "",
+        "",
+        "3600",
+    )
+
+
+@pytest.mark.asyncio
+async def test_store_reports_denied_results_and_pre_admission_counts(fake_redis):
+    store = ConcurrencyStore()
+    with _patched(fake_redis):
+        first = await store.try_admit("core", "key-1", ideal=1)
+        denied = await store.try_admit("core", "key-1", ideal=1)
+        other = await store.try_admit("core", "key-2", ideal=2)
+        limited = await store.try_admit("core", "key-2", user_limit=1)
+
+    assert first == AdmissionResult(
+        allowed=True, reason=None, model_active=0, user_active=0
+    )
+    assert denied == AdmissionResult(
+        allowed=False, reason="ideal", model_active=1, user_active=1
+    )
+    assert other == AdmissionResult(
+        allowed=True, reason=None, model_active=1, user_active=0
+    )
+    assert limited == AdmissionResult(
+        allowed=False, reason="user_limit", model_active=2, user_active=1
+    )
+    assert fake_redis.values == {
+        "solar:concurrency:model:core": "2",
+        "solar:concurrency:user:core:key-1": "1",
+        "solar:concurrency:user:core:key-2": "1",
+    }
+
+
+@pytest.mark.asyncio
+async def test_store_actors_are_isolated(fake_redis):
+    store = ConcurrencyStore()
+    with _patched(fake_redis):
+        a1 = await store.try_admit("core", "key-a", user_limit=1)
+        a2 = await store.try_admit("core", "key-a", user_limit=1)
+        b1 = await store.try_admit("core", "key-b", user_limit=1)
+
+    assert a1.allowed is True
+    assert a2 == AdmissionResult(
+        allowed=False, reason="user_limit", model_active=1, user_active=1
+    )
+    assert b1.allowed is True
+    assert fake_redis.values == {
+        "solar:concurrency:model:core": "2",
+        "solar:concurrency:user:core:key-a": "1",
+        "solar:concurrency:user:core:key-b": "1",
+    }
+
+
+@pytest.mark.asyncio
+async def test_store_ideal_admits_first_request_of_each_actor(fake_redis):
+    store = ConcurrencyStore()
+    with _patched(fake_redis):
+        a1 = await store.try_admit("core", "key-a", ideal=1)
+        a2 = await store.try_admit("core", "key-a", ideal=1)
+        b1 = await store.try_admit("core", "key-b", ideal=1)
+        b2 = await store.try_admit("core", "key-b", ideal=1)
+
+    assert a1.allowed is True
+    assert a2.allowed is False and a2.reason == "ideal"
+    assert b1.allowed is True
+    assert b2.allowed is False and b2.reason == "ideal"
+    assert fake_redis.values["solar:concurrency:model:core"] == "2"
+
+
+@pytest.mark.asyncio
+async def test_store_release_decrements_deletes_and_ignores_missing(fake_redis):
+    store = ConcurrencyStore()
+    with _patched(fake_redis):
+        await store.try_admit("core", "key-a")
+        await store.try_admit("core", "key-a")
+        await store.try_admit("core", "key-b")
+
+        await store.release("core", "key-a")
+        assert fake_redis.values == {
+            "solar:concurrency:model:core": "2",
+            "solar:concurrency:user:core:key-a": "1",
+            "solar:concurrency:user:core:key-b": "1",
+        }
+        await store.release("core", "key-a")
+        assert fake_redis.values == {
+            "solar:concurrency:model:core": "1",
+            "solar:concurrency:user:core:key-b": "1",
+        }
+        await store.release("core", "key-b")
+        assert fake_redis.values == {}
+        await store.release("core", "key-b")
+        assert fake_redis.values == {}
+
+    assert len(fake_redis.eval_calls) == 7
+    script, numkeys, args = fake_redis.eval_calls[-1]
+    assert script == _RELEASE_SCRIPT
+    assert numkeys == 2
+    assert args == (
+        "solar:concurrency:model:core",
+        "solar:concurrency:user:core:key-b",
+    )
+
+
+@pytest.mark.asyncio
+async def test_store_release_does_not_recreate_an_expired_actor_key(fake_redis):
+    fake_redis.values = {"solar:concurrency:model:core": "2"}
+    store = ConcurrencyStore()
+    with _patched(fake_redis):
+        await store.release("core", "key-a")
+
+    assert fake_redis.values == {"solar:concurrency:model:core": "1"}
+    assert fake_redis.values.get("solar:concurrency:user:core:key-a") is None
+
+
+@pytest.mark.asyncio
+async def test_store_get_active_counts(fake_redis):
+    store = ConcurrencyStore()
+    with _patched(fake_redis):
+        assert await store.get_model_active("core") == 0
+        assert await store.get_user_active("core", "key-1") == 0
+        await store.try_admit("core", "key-1")
+        await store.try_admit("core", "key-1")
+        await store.try_admit("wind", "key-2")
+        assert await store.get_model_active("core") == 2
+        assert await store.get_user_active("core", "key-1") == 2
+        assert await store.get_user_active("core", "key-2") == 0
+        assert await store.get_model_active("wind") == 1
+        assert await store.get_model_active("missing") == 0
+
+
+@pytest.mark.asyncio
+async def test_list_model_active_strips_prefix_and_is_colon_safe(fake_redis):
+    # Insertion order (wind, core, ...) differs from sorted order so the
+    # sorted-output assertion fails if sorting is dropped.
+    fake_redis.values = {
+        "solar:concurrency:model:wind": "3",
+        "solar:concurrency:model:core": "2",
+        "solar:concurrency:model:qwen3.6:35b": "1",
+        "solar:concurrency:model:zero": "0",
+        "solar:concurrency:user:core:key-1": "3",
+    }
+    fake_redis.ghost_scan_keys = ["solar:concurrency:model:ghost"]
+    store = ConcurrencyStore()
+    with _patched(fake_redis):
+        active = await store.list_model_active()
+
+    assert active == {"core": 2, "qwen3.6:35b": 1, "wind": 3}
+    assert list(active) == ["core", "qwen3.6:35b", "wind"]
+    assert len(fake_redis.mget_calls) == 1
+    assert set(fake_redis.mget_calls[0]) == {
+        "solar:concurrency:model:wind",
+        "solar:concurrency:model:core",
+        "solar:concurrency:model:qwen3.6:35b",
+        "solar:concurrency:model:zero",
+        "solar:concurrency:model:ghost",
+    }
+
+
+@pytest.mark.asyncio
+async def test_list_model_active_empty(fake_redis):
+    store = ConcurrencyStore()
+    with _patched(fake_redis):
+        assert await store.list_model_active() == {}
+    assert fake_redis.mget_calls == []
+
+
+def test_concurrency_store_is_exported_from_package():
+    from app import redis_state
+    from app.redis_state.concurrency import concurrency_store
+
+    assert redis_state.concurrency_store is concurrency_store
+    assert "concurrency_store" in redis_state.__all__
