@@ -42,6 +42,10 @@ logger = logging.getLogger(__name__)
 # long as the action runs; _LOCK_TTL is the crash-recovery expiry.
 _LOCK_PREFIX = "solar:reconcile:lock:"
 _LOCK_TTL = 30
+# Per-instance action claim: actions that touch an existing instance hold this
+# non-blocking lease so EVACUATE and displacement MIGRATE cannot race on the
+# same replica across intents or replicas.
+_INSTANCE_CLAIM_PREFIX = "solar:reconcile:instance:"
 # Shared settle / displacement cooldown windows across replicas. Local dicts
 # still hold the same deadlines for the replica that wrote them; the Redis
 # keys carry the window to a replica that picks the intent up after handoff.
@@ -120,6 +124,21 @@ class InstanceStartFailed(HTTPException):
         self.instance_id = instance_id
         self.exit_code = exit_code
         self.log_tail = log_tail
+
+
+class ActionDeferred(Exception):
+    """An instance claim is busy; retry the action on a later tick.
+
+    Not an action failure: callers must not record ``last_error``, backoff,
+    displacement cooldown, or a drain stall for it.
+    """
+
+    def __init__(self, action: Action) -> None:
+        self.action = action
+        self.instance_id = action.instance_id
+        super().__init__(
+            f"Action {action.type} for instance {action.instance_id} is deferred"
+        )
 
 
 def _parse_start_failure_body(
@@ -297,30 +316,47 @@ async def _await_action_with_progress(
     intent: Any,
     *,
     lease: RedisLease | None = None,
+    claim: RedisLease | None = None,
 ) -> Any:
-    """Await *coro* with a progress-aware bound, aborting if *lease* is lost.
+    """Await *coro* with a progress-aware bound, aborting if a lease is lost.
 
-    Without a lease this delegates to the plain progress-aware wait. With a
-    lease, a lost lease cancels the in-flight action and raises
+    Without a lease or claim this delegates to the plain progress-aware wait.
+    With a lease, a lost lease cancels the in-flight action and raises
     :class:`LeaseLostError` so no replica keeps acting after its single-writer
-    claim expired.
+    claim expired. With a claim, losing the instance claim cancels the action
+    and raises :class:`ActionDeferred` so it is retried on a later tick without
+    recording a failure.
     """
-    if lease is None:
+    if lease is None and claim is None:
         return await _await_action_with_progress_inner(coro, action, intent)
-    if not await lease.ensure_owned():
+    if lease is not None and not await lease.ensure_owned():
         if inspect.iscoroutine(coro):
             coro.close()
         raise LeaseLostError(f"Lease {lease.key} lost before action {action.type}")
+    if claim is not None and not await claim.ensure_owned():
+        if inspect.iscoroutine(coro):
+            coro.close()
+        raise ActionDeferred(action)
 
     action_task = asyncio.ensure_future(
         _await_action_with_progress_inner(coro, action, intent)
     )
-    lost_task = asyncio.ensure_future(lease.wait_lost())
+    lease_lost_task = (
+        asyncio.ensure_future(lease.wait_lost()) if lease is not None else None
+    )
+    claim_lost_task = (
+        asyncio.ensure_future(claim.wait_lost()) if claim is not None else None
+    )
+    watch_tasks = [
+        task for task in (lease_lost_task, claim_lost_task) if task is not None
+    ]
     try:
         done, _pending = await asyncio.wait(
-            {action_task, lost_task}, return_when=asyncio.FIRST_COMPLETED
+            {action_task, *watch_tasks}, return_when=asyncio.FIRST_COMPLETED
         )
-        if lost_task in done:
+        lease_lost = lease_lost_task is not None and lease_lost_task in done
+        claim_lost = claim_lost_task is not None and claim_lost_task in done
+        if lease_lost or claim_lost:
             if not action_task.done():
                 action_task.cancel()
             try:
@@ -334,17 +370,25 @@ async def _await_action_with_progress(
                     getattr(intent, "alias", "?"),
                     exc_info=True,
                 )
-            raise LeaseLostError(
-                f"Lease {lease.key} lost while action {action.type} was running"
+            if lease_lost and lease is not None:
+                raise LeaseLostError(
+                    f"Lease {lease.key} lost while action {action.type} was running"
+                )
+            logger.debug(
+                "Instance claim %s lost while action %s was running; deferring",
+                claim.key if claim is not None else "?",
+                action.type,
             )
+            raise ActionDeferred(action)
         return action_task.result()
     finally:
-        if not lost_task.done():
-            lost_task.cancel()
-            try:
-                await lost_task
-            except asyncio.CancelledError:
-                pass
+        for watcher in watch_tasks:
+            if not watcher.done():
+                watcher.cancel()
+                try:
+                    await watcher
+                except asyncio.CancelledError:
+                    pass
         if not action_task.done():
             action_task.cancel()
             try:
@@ -910,13 +954,44 @@ class Reconciler:
         *,
         lease: RedisLease | None = None,
     ) -> Any:
-        """Run one action under the lease, aborting if ownership is lost."""
+        """Run one action under the intent lease and its instance claim.
+
+        Actions that touch an existing instance take a non-blocking per-instance
+        lease for the full action. A busy claim raises :class:`ActionDeferred`
+        so the caller retries next tick without recording a failure.
+        """
         await self._ensure_lease_owned(lease)
-        result = await _await_action_with_progress(
-            self._act(intent, action), action, intent, lease=lease
-        )
-        await self._ensure_lease_owned(lease)
-        return result
+        claim: RedisLease | None = None
+        if action.instance_id:
+            claim_key = f"{_INSTANCE_CLAIM_PREFIX}{action.instance_id}"
+            try:
+                claim = await RedisLease.acquire(claim_key, _LOCK_TTL)
+            except Exception:
+                logger.warning(
+                    "Could not acquire instance claim for %s; deferring %s",
+                    action.instance_id,
+                    action.type,
+                    exc_info=True,
+                )
+                raise ActionDeferred(action) from None
+            if claim is None:
+                logger.debug(
+                    "Instance %s already claimed; deferring %s for intent %s",
+                    action.instance_id,
+                    action.type,
+                    getattr(intent, "id", "?"),
+                )
+                raise ActionDeferred(action)
+        try:
+            await self._ensure_lease_owned(lease)
+            result = await _await_action_with_progress(
+                self._act(intent, action), action, intent, lease=lease, claim=claim
+            )
+            await self._ensure_lease_owned(lease)
+            return result
+        finally:
+            if claim is not None:
+                await claim.release()
 
     async def _reconcile_one(
         self, intent: Any, *, lease: RedisLease | None = None
@@ -988,6 +1063,7 @@ class Reconciler:
             drift_replace = _is_drift_replace(action)
             last_error = None
             action_succeeded = False
+            deferred = False
             try:
                 t_act = time.monotonic()
                 result = await self._execute_action(intent, action, lease=lease)
@@ -1003,6 +1079,15 @@ class Reconciler:
                     observed = await self._observe(intent)
                     await self._ensure_lease_owned(lease)
                     await self.settle_intent(intent.id, _SETTLE_S)
+            except ActionDeferred as e:
+                logger.debug(
+                    "Action %s for intent %s deferred: %s",
+                    action.type,
+                    intent.id,
+                    e,
+                )
+                deferred = True
+                last_error = _previous_last_error(intent)
             except LeaseLostError:
                 raise
             except Exception as e:  # noqa: BLE001
@@ -1031,7 +1116,7 @@ class Reconciler:
                 }
             if action_succeeded and last_error is None:
                 self._backoff_clear(intent.id)
-            elif last_error is not None:
+            elif last_error is not None and not deferred:
                 self._backoff_record_failure(
                     intent.id, spec_version=_spec_version(intent)
                 )
@@ -1104,6 +1189,7 @@ class Reconciler:
 
         last_error = None
         action_succeeded = False
+        deferred = False
         try:
             # C4: cold-start actions use the progress-aware bound instead of
             # the raw 60 s — a shortfall CREATE pulls the model and blocks on
@@ -1119,6 +1205,12 @@ class Reconciler:
                 # Let the host's WS instances_update land before the next
                 # diff (see _settle_until above).
                 await self.settle_intent(intent.id, _SETTLE_S)
+        except ActionDeferred as e:
+            logger.debug(
+                "Action %s for intent %s deferred: %s", action.type, intent.id, e
+            )
+            deferred = True
+            last_error = _previous_last_error(intent)
         except LeaseLostError:
             raise
         except Exception as e:  # noqa: BLE001
@@ -1148,7 +1240,7 @@ class Reconciler:
         # Update backoff state
         if action_succeeded and last_error is None:
             self._backoff_clear(intent.id)
-        elif last_error is not None:
+        elif last_error is not None and not deferred:
             self._backoff_record_failure(intent.id, spec_version=_spec_version(intent))
 
         # 4. Update status
@@ -1301,6 +1393,18 @@ class Reconciler:
                     new_progress["current_instance_id"] = created.get(
                         "id"
                     ) or created.get("instance_id")
+            except ActionDeferred as e:
+                logger.debug(
+                    "Strategy action %s for intent %s deferred: %s",
+                    action_type,
+                    intent.id,
+                    e,
+                )
+                # Persist the incoming progress: the action did not run, so a
+                # state transition computed for it must not stick. Next tick
+                # recomputes the same action.
+                new_progress = strategy_progress
+                last_error = _previous_last_error(intent)
             except LeaseLostError:
                 raise
             except Exception as e:  # noqa: BLE001
@@ -1609,6 +1713,11 @@ class Reconciler:
             # Skip hosts with active training jobs (§8.5)
             if host.id in hosts_with_active_jobs:
                 continue
+            # A draining/drained host's replicas belong to the evacuation
+            # path, never to displacement (same is not None rule as
+            # find_candidates).
+            if getattr(host, "drain_state", None) is not None:
+                continue
             # Check if host has right roles/GPU (basic pre-filter)
             host_roles = host.roles or []
             if not all(r in host_roles for r in req_roles):
@@ -1790,6 +1899,14 @@ class Reconciler:
                     )
                 )
 
+        # Drained/draining hosts are never displacement sources: their
+        # replicas belong to the evacuation path. Computed before the
+        # shortfall block so caller-supplied displaceable_map entries cannot
+        # reintroduce a draining host either.
+        draining_host_ids = {
+            h.id for h in observed.get("hosts", []) if h.drain_state is not None
+        }
+
         # ── Observed < Desired → CREATE (placement policy) ───────
         shortfall = desired - observed_count
         if shortfall > 0:
@@ -1815,6 +1932,8 @@ class Reconciler:
                 for host_id, displaceable_list in displaceable_map.items():
                     if remaining <= 0:
                         break
+                    if host_id in draining_host_ids:
+                        continue
                     if not displaceable_list:
                         continue
                     inst = displaceable_list[0]
@@ -1841,10 +1960,6 @@ class Reconciler:
                         )
                     )
                     remaining -= 1
-
-        draining_host_ids = {
-            h.id for h in observed.get("hosts", []) if h.drain_state is not None
-        }
 
         # ── Observed > Desired → STOP surplus ────────────────────
         surplus = observed_count - desired
@@ -2413,6 +2528,22 @@ class Reconciler:
             # placement constraints for the migration target (§8.5: move to
             # "another eligible host" implies matching capabilities).
             source_host = await host_db.get_host(action.host_id)
+            if (
+                source_host is not None
+                and getattr(source_host, "drain_state", None) is not None
+            ):
+                # A draining/drained host's replica belongs to the evacuation
+                # path, never to displacement. No cooldown/backoff is needed:
+                # the next _observe/_diff no longer plans this MIGRATE.
+                logger.info(
+                    "Skipping displacement migration of instance %s (%s): "
+                    "source host %s is draining (%s)",
+                    action.instance_id,
+                    action.alias,
+                    action.host_id,
+                    source_host.drain_state,
+                )
+                return None
             host_roles = (
                 source_host.roles
                 if source_host and source_host.roles
@@ -3232,6 +3363,27 @@ class Reconciler:
 
 
 # ── Helpers ────────────────────────────────────────────────────
+
+
+def _previous_last_error(intent: Any) -> dict[str, Any] | None:
+    """Return the intent's stored ``last_error`` as a plain dict, if any.
+
+    Deferred actions did not run, so a busy instance claim must not erase a
+    failure recorded by an earlier tick. Callers carry this value into the
+    status rebuild without recording new backoff.
+    """
+    status = getattr(intent, "status", None)
+    if isinstance(status, dict):
+        error = status.get("last_error")
+    else:
+        error = getattr(status, "last_error", None)
+    if error is None:
+        return None
+    if hasattr(error, "model_dump"):
+        return error.model_dump()
+    if isinstance(error, dict):
+        return dict(error)
+    return None
 
 
 def _intent_phase(intent: Any) -> str:
