@@ -31,7 +31,7 @@ from app.services.concurrency_limit import (
     LeaseUnset,
     acquire_lease,
 )
-from app.services.host_resolver import resolve_host
+from app.services.host_resolver import HostnameResolver, resolve_host
 from app.services.model_access import filter_aliases_for_patterns
 from app.services.model_list_cache import model_list_cache
 from app.services.virtual_model_cache import virtual_model_cache
@@ -254,7 +254,14 @@ class OpenAIGateway:
             return
         async with self._session_lock:
             if self.session is None or self.session.closed:
-                self.session = aiohttp.ClientSession()
+                # use_dns_cache=False delegates positive/negative caching and
+                # TTL handling to the shared host probe resolver.
+                self.session = aiohttp.ClientSession(
+                    connector=aiohttp.TCPConnector(
+                        resolver=HostnameResolver(),
+                        use_dns_cache=False,
+                    )
+                )
 
     async def close(self) -> None:
         if self.session and not self.session.closed:
