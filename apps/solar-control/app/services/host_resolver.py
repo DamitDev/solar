@@ -23,6 +23,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
 
+from aiohttp.abc import AbstractResolver, ResolveResult
+
 # Large enough for a fleet's distinct probe hostnames, small enough that a DNS
 # outage cannot create unbounded threads.
 _EXECUTOR_WORKERS = 8
@@ -274,3 +276,46 @@ async def resolve_host(
     except Exception:  # noqa: BLE001 - keep probe path failure-safe
         return []
     return _with_port(addresses, port)
+
+
+def _result_host(address: ResolvedAddress) -> str:
+    """Preserve IPv6 scope ids in aiohttp host strings."""
+    if (
+        address.family == socket.AF_INET6
+        and len(address.sockaddr) >= 4
+        and address.sockaddr[3]
+    ):
+        return f"{address.host}%{address.sockaddr[3]}"
+    return address.host
+
+
+class HostnameResolver(AbstractResolver):
+    """aiohttp resolver backed by the shared host probe resolver and cache."""
+
+    async def resolve(
+        self,
+        host: str,
+        port: int = 0,
+        family: int = socket.AF_INET,
+    ) -> list[ResolveResult]:
+        addresses = await resolve_host(host, port, family=int(family))
+        if not addresses:
+            error = OSError(f"Name or service not known: {host}")
+            error.strerror = error.args[0]
+            raise error
+        return [
+            ResolveResult(
+                hostname=host,
+                host=_result_host(address),
+                port=address.port,
+                family=address.family,
+                proto=address.proto,
+                flags=0,
+            )
+            for address in addresses
+        ]
+
+    async def close(self) -> None:
+        # The executor and cache are module-level and shared with the health
+        # probe path, so this resolver owns nothing to release.
+        pass
