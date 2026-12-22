@@ -18,6 +18,11 @@ import {
   VirtualModelUpdateRequest,
   ApiKeyCreateRequest,
   ApiKeyUpdateRequest,
+  ConcurrencyGroup,
+  ConcurrencyGroupCreateRequest,
+  ConcurrencyGroupUpdateRequest,
+  ConcurrencyIdeal,
+  ConcurrencyLoadResponse,
   EndpointModelsResponse,
   ModelPreviewRequest,
   ModelPreviewResponse,
@@ -547,6 +552,48 @@ class SolarClient {
 
   async deleteApiKey(id: string): Promise<{ message: string; id: string }> {
     const response = await this.client.delete(`/api/api-keys/${id}`);
+    return response.data;
+  }
+
+  // Concurrency limits
+
+  async getConcurrencyGroups(): Promise<ConcurrencyGroup[]> {
+    const response = await this.client.get('/api/concurrency/groups');
+    return response.data;
+  }
+
+  async createConcurrencyGroup(data: ConcurrencyGroupCreateRequest): Promise<ConcurrencyGroup> {
+    const response = await this.client.post('/api/concurrency/groups', data);
+    return response.data;
+  }
+
+  async updateConcurrencyGroup(id: string, data: ConcurrencyGroupUpdateRequest): Promise<ConcurrencyGroup> {
+    const response = await this.client.put(`/api/concurrency/groups/${id}`, data);
+    return response.data;
+  }
+
+  async deleteConcurrencyGroup(id: string): Promise<{ message: string; id: string }> {
+    const response = await this.client.delete(`/api/concurrency/groups/${id}`);
+    return response.data;
+  }
+
+  async getConcurrencyIdeals(): Promise<ConcurrencyIdeal[]> {
+    const response = await this.client.get('/api/concurrency/ideals');
+    return response.data;
+  }
+
+  async putConcurrencyIdeal(alias: string, ideal: number): Promise<ConcurrencyIdeal> {
+    const response = await this.client.put(`/api/concurrency/ideals/${encodeURIComponent(alias)}`, { ideal });
+    return response.data;
+  }
+
+  async deleteConcurrencyIdeal(alias: string): Promise<{ message: string; alias: string }> {
+    const response = await this.client.delete(`/api/concurrency/ideals/${encodeURIComponent(alias)}`);
+    return response.data;
+  }
+
+  async getConcurrencyLoad(): Promise<ConcurrencyLoadResponse> {
+    const response = await this.client.get('/api/concurrency/load');
     return response.data;
   }
 

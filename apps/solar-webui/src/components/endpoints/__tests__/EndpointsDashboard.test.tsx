@@ -11,6 +11,7 @@ vi.mock('@/api/client', () => ({
     getEndpointUsage: vi.fn(),
     getEndpointModels: vi.fn(),
     previewEndpointModels: vi.fn(),
+    getConcurrencyGroups: vi.fn(),
     createEndpoint: vi.fn(),
     updateEndpoint: vi.fn(),
     deleteEndpoint: vi.fn(),
@@ -51,6 +52,8 @@ const apiKey = (overrides: Partial<ApiKey> = {}): ApiKey => ({
   description: null,
   enabled: true,
   last_used_at: null,
+  concurrency_group_id: null,
+  concurrency_overrides: {},
   created_at: '2026-08-01T00:00:00Z',
   updated_at: '2026-08-01T00:00:00Z',
   ...overrides,
@@ -86,6 +89,7 @@ beforeEach(() => {
   mockedClient.getEndpointUsage.mockResolvedValue(emptyUsage(endpoint('ep-1')));
   mockedClient.getEndpointModels.mockResolvedValue(emptyModels());
   mockedClient.previewEndpointModels.mockResolvedValue({ aliases: [], count: 0, available: [] });
+  mockedClient.getConcurrencyGroups.mockResolvedValue([]);
 });
 
 describe('EndpointsDashboard', () => {
