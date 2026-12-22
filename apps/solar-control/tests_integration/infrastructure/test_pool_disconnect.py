@@ -93,6 +93,30 @@ def _make_app(include_management: bool = False):
     from fastapi import FastAPI
     from fastapi.responses import StreamingResponse
 
+    class _ClosingStreamingResponse(StreamingResponse):
+        """StreamingResponse that closes its async generator on cancellation.
+
+        Starlette's task-group cancellation exits ``stream_response`` without
+        closing ``body_iterator`` when cancellation lands while the generator
+        is suspended at a ``yield``. The generator's ``finally`` then only
+        runs at GC time, which trips SQLAlchemy's non-checked-in connection
+        warning before the isolated session close can check the connection
+        back in. Close the iterator cancellation-isolated in ``finally`` so
+        this harness models the intended cleanup deterministically.
+        """
+
+        async def stream_response(self, send) -> None:
+            try:
+                await super().stream_response(send)
+            finally:
+                aclose = getattr(self.body_iterator, "aclose", None)
+                if aclose is not None:
+
+                    async def _close_body() -> None:
+                        await aclose()
+
+                    await run_isolated(_close_body())
+
     app = FastAPI()
     app.middleware("http")(auth_middleware)
 
@@ -127,7 +151,7 @@ def _make_app(include_management: bool = False):
                 # the checked-out connection record until GC (#99).
                 await run_isolated(session.close())
 
-        return StreamingResponse(generator(), media_type="text/event-stream")
+        return _ClosingStreamingResponse(generator(), media_type="text/event-stream")
 
     return app
 
