@@ -1,5 +1,6 @@
 """Tests for instance migration (S-037)."""
 
+import asyncio
 import copy
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -7,7 +8,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from fastapi import HTTPException
 
-from app.models import Host, HostStatus
+from app.models import DrainState, Host, HostStatus
 from app.models.migration import MigrationResult
 from app.services.migration import (
     _settle_owning_intent,
@@ -20,6 +21,7 @@ from app.services.migration import (
     stop_source_instance,
     validate_target_fitness,
 )
+from app.services.reconcile_lease import RedisLease
 
 # ── Helpers ──────────────────────────────────────────────────────
 
@@ -302,6 +304,23 @@ async def test_validate_target_no_inference_role():
         await validate_target_fitness(host, {"priority": "staging"})
     assert exc.value.status_code == 422
     assert "inference" in exc.value.detail
+
+
+@pytest.mark.anyio
+async def test_validate_target_draining_refused():
+    host = Host(
+        id="h-draining",
+        name="Draining Host",
+        url="http://h:8000",
+        api_key="k",
+        roles=["inference"],
+        status=HostStatus.ONLINE,
+        drain_state=DrainState.DRAINING,
+    )
+    with pytest.raises(HTTPException) as exc:
+        await validate_target_fitness(host, {"priority": "staging"})
+    assert exc.value.status_code == 422
+    assert "draining" in exc.value.detail
 
 
 @pytest.mark.anyio
@@ -617,13 +636,15 @@ async def test_settle_owning_intent_sets_window():
     intent = SimpleNamespace(id="intent-1")
     with (
         patch("app.database.intents.intent_db") as mock_db,
-        patch.object(reconciler, "settle_intent") as mock_settle,
+        patch.object(
+            reconciler, "settle_intent", new_callable=AsyncMock
+        ) as mock_settle,
     ):
         mock_db.get_intent_by_alias = AsyncMock(return_value=intent)
         await _settle_owning_intent("test-model:v1")
 
     mock_db.get_intent_by_alias.assert_awaited_once_with("test-model:v1")
-    mock_settle.assert_called_once_with("intent-1", _MIGRATE_SETTLE_S)
+    mock_settle.assert_awaited_once_with("intent-1", _MIGRATE_SETTLE_S)
 
 
 @pytest.mark.anyio
@@ -633,7 +654,9 @@ async def test_settle_owning_intent_no_intent_is_noop():
 
     with (
         patch("app.database.intents.intent_db") as mock_db,
-        patch.object(reconciler, "settle_intent") as mock_settle,
+        patch.object(
+            reconciler, "settle_intent", new_callable=AsyncMock
+        ) as mock_settle,
     ):
         mock_db.get_intent_by_alias = AsyncMock(return_value=None)
         await _settle_owning_intent("manual-alias")
@@ -648,7 +671,9 @@ async def test_settle_owning_intent_lookup_failure_is_best_effort():
 
     with (
         patch("app.database.intents.intent_db") as mock_db,
-        patch.object(reconciler, "settle_intent") as mock_settle,
+        patch.object(
+            reconciler, "settle_intent", new_callable=AsyncMock
+        ) as mock_settle,
     ):
         mock_db.get_intent_by_alias = AsyncMock(
             side_effect=RuntimeError("db unavailable")
@@ -659,6 +684,111 @@ async def test_settle_owning_intent_lookup_failure_is_best_effort():
 
 
 # ── execute_migration (integration) ───────────────────────────────
+
+
+@pytest.mark.anyio
+async def test_execute_migration_rejects_a_busy_instance_claim():
+    """A direct migration must not touch the source while its claim is held."""
+    holder = await RedisLease.acquire("solar:reconcile:instance:inst-1", 30)
+    assert holder is not None
+    try:
+        with pytest.raises(HTTPException) as exc:
+            await execute_migration(
+                instance_id="inst-1",
+                source_host_id="host-src",
+                target_host_id="host-tgt",
+            )
+        assert exc.value.status_code == 409
+        assert "already has an action in progress" in exc.value.detail
+    finally:
+        await holder.release()
+
+
+@pytest.mark.anyio
+async def test_execute_migration_keeps_a_caller_supplied_claim():
+    """The reconciler's outer claim must neither be reacquired nor released."""
+    holder = await RedisLease.acquire("solar:reconcile:instance:inst-1", 30)
+    assert holder is not None
+    try:
+        with patch(
+            "app.services.migration._execute_migration_impl",
+            new=AsyncMock(return_value="completed"),
+        ) as impl:
+            result = await execute_migration(
+                instance_id="inst-1",
+                source_host_id="host-src",
+                target_host_id="host-tgt",
+                claim=holder,
+            )
+
+        assert result == "completed"
+        assert impl.await_count == 1
+        assert holder.is_owned
+        assert await holder.ensure_owned() is True
+    finally:
+        await holder.release()
+
+
+@pytest.mark.anyio
+async def test_execute_migration_aborts_when_self_acquired_claim_is_lost():
+    """A direct migration stops as soon as its own claim is lost."""
+    lost = asyncio.Event()
+    started = asyncio.Event()
+    released = asyncio.Event()
+
+    class FakeLease:
+        async def wait_lost(self):
+            await lost.wait()
+
+        async def release(self):
+            released.set()
+
+    async def slow_impl(**_kwargs):
+        started.set()
+        await asyncio.Event().wait()
+
+    with (
+        patch(
+            "app.services.migration.acquire_instance_claim",
+            new=AsyncMock(return_value=FakeLease()),
+        ),
+        patch(
+            "app.services.migration._execute_migration_impl",
+            new=AsyncMock(side_effect=slow_impl),
+        ),
+    ):
+        task = asyncio.create_task(
+            execute_migration(
+                instance_id="inst-1",
+                source_host_id="host-src",
+                target_host_id="host-tgt",
+            )
+        )
+        await asyncio.wait_for(started.wait(), timeout=1.0)
+        lost.set()
+        with pytest.raises(HTTPException) as exc:
+            await asyncio.wait_for(task, timeout=1.0)
+
+    assert exc.value.status_code == 409
+    assert "Lost the instance claim" in exc.value.detail
+    assert released.is_set()
+
+
+@pytest.mark.anyio
+async def test_execute_migration_returns_503_when_claim_acquisition_errors():
+    with (
+        patch(
+            "app.services.migration.acquire_instance_claim",
+            new=AsyncMock(side_effect=ConnectionError("redis down")),
+        ),
+        pytest.raises(HTTPException) as exc,
+    ):
+        await execute_migration(
+            instance_id="inst-1",
+            source_host_id="host-src",
+            target_host_id="host-tgt",
+        )
+    assert exc.value.status_code == 503
 
 
 @pytest.mark.anyio
@@ -676,7 +806,9 @@ async def test_migrate_happy_path(source_host, target_host, instance_config):
         patch("aiohttp.ClientSession.get") as mock_get,
         patch("aiohttp.ClientSession.put") as mock_put,
         patch("app.database.intents.intent_db") as mock_intent_db,
-        patch.object(reconciler, "settle_intent") as mock_settle,
+        patch.object(
+            reconciler, "settle_intent", new_callable=AsyncMock
+        ) as mock_settle,
     ):
         # DB: both hosts exist
         mock_db.get_host = AsyncMock(
@@ -736,6 +868,11 @@ async def test_migrate_happy_path(source_host, target_host, instance_config):
         for step in result.steps:
             assert step.status == "ok", f"Step '{step.step}' failed"
 
+        # A direct migration releases its self-acquired instance claim.
+        probe = await RedisLease.acquire("solar:reconcile:instance:inst-1", 30)
+        assert probe is not None
+        await probe.release()
+
         step_names = [s.step for s in result.steps]
         assert "disown_source" in step_names
 
@@ -748,7 +885,7 @@ async def test_migrate_happy_path(source_host, target_host, instance_config):
         # refreshed after the target is created (D-017 duplicate-CREATE
         # protection — a tick between disown and the target's WS push
         # would otherwise see a shortfall and race a duplicate CREATE).
-        assert mock_settle.call_count == 2
+        assert mock_settle.await_count == 2
         assert all(call.args[0] == "intent-1" for call in mock_settle.call_args_list)
 
 
@@ -772,7 +909,7 @@ async def test_execute_migration_carries_supplied_gpu_ids(
         patch("aiohttp.ClientSession.get") as mock_get,
         patch("aiohttp.ClientSession.put") as mock_put,
         patch("app.database.intents.intent_db") as mock_intent_db,
-        patch.object(reconciler, "settle_intent"),
+        patch.object(reconciler, "settle_intent", new_callable=AsyncMock),
         # The API path must NOT re-derive when the caller supplied devices.
         patch(
             "app.services.migration._derive_target_gpu_assignment",
@@ -843,7 +980,7 @@ async def test_execute_migration_re_derives_gpu_ids_for_the_api_path(
         patch("aiohttp.ClientSession.get") as mock_get,
         patch("aiohttp.ClientSession.put") as mock_put,
         patch("app.database.intents.intent_db") as mock_intent_db,
-        patch.object(reconciler, "settle_intent"),
+        patch.object(reconciler, "settle_intent", new_callable=AsyncMock),
     ):
         mock_db.get_host = AsyncMock(
             side_effect=lambda hid: (
@@ -916,7 +1053,7 @@ async def test_execute_migration_fails_when_per_gpu_target_cannot_fit(
         ),
         patch("aiohttp.ClientSession.get") as mock_get,
         patch("app.database.intents.intent_db") as mock_intent_db,
-        patch.object(reconciler, "settle_intent"),
+        patch.object(reconciler, "settle_intent", new_callable=AsyncMock),
     ):
         mock_db.get_host = AsyncMock(
             side_effect=lambda hid: (

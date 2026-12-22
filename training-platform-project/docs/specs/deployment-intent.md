@@ -625,7 +625,10 @@ on their own terms.
 ### 8.3 Idempotency and safety
 
 - Actions are keyed by `(intent_id, host_id)`. The reconciler never creates two managed replicas of the same alias on one host.
-- A concurrency guard (per-intent lock/lease) prevents two Solar Control replicas from reconciling the same intent simultaneously (Solar Control runs 2+ replicas).
+- Each intent is reconciled under a renewable Redis lease (`solar:reconcile:lock:<intent_id>`, 30 s TTL, renewed while held, released with a token-checked compare-and-delete). The lease is held for the whole pass including any in-flight action, so a cold-start pull cannot outlive its guard, and a lease that is lost aborts the action without writing status. A pass or replica that cannot acquire the lease skips the intent.
+- Independent intents are reconciled concurrently: each scheduling pass spawns a per-intent task bounded by `RECONCILE_MAX_CONCURRENCY` (default 8). The drain sweep runs on every scheduling pass and does not wait behind an in-flight intent action.
+- Actions that touch an existing instance (`STOP`, `REPLACE`, `RECREATE`, `EVACUATE`, `MIGRATE`, `DISOWN`) take a per-instance Redis lease (`solar:reconcile:instance:<instance_id>`) for the lifetime of the action. If the claim is busy or lost, the action is deferred without recording `last_error`, backoff, displacement cooldown or drain stall, and the next tick retries. This serializes actions on the same replica across intents and replicas, including an evacuation racing a displacement migration.
+- Shared settle windows use `solar:reconcile:settle:<intent_id>` and displacement cooldowns use `solar:reconcile:displace-cooldown:<instance_id>`, with a TTL matching the window (3 s default settle, 10 s migration settle, 60 s displacement cooldown). Settle writes only extend an existing longer window. These mirror keys are best effort: Redis errors fall back to the replica's local process state and never fail a reconciliation pass.
 - Create is guarded by an existence check (re-observe) so a crash between "create" and "status write" does not produce duplicates on the next tick.
 - Failed create/start attempts use bounded exponential backoff recorded in `last_error` and a per-replica `retry` count; the intent does not thrash.
 
@@ -695,6 +698,7 @@ When capacity is insufficient, the reconciler may free a host by displacing a **
 - Prefer the lowest priority first (`ephemeral` before `staging`).
 - **Migrate, don't drop, when possible.** Use S-037 migration to move the displaced instance to another eligible host (which itself respects one-replica-per-host and roles). Only stop it if no migration target exists and policy allows (e.g. `ephemeral`).
 - Active training jobs (S-032/S-033) are **non-displaceable** — a host running a training step is not a displacement target (consistent with S-037).
+- Draining and drained hosts (`drain_state is not None`) are never displacement sources: their replicas belong to the drain evacuation path. The exclusion applies when building the displaceable set and when generating displacement `MIGRATE` actions. If a host starts draining while a displacement migration is already in flight, the per-instance action claim (Section 8.3) keeps evacuation from acting on the same replica until that action finishes.
 - Displacement decisions and their effects are recorded in the intent's status (`conditions`, `events`) and the displaced workload's own status.
 
 This is the same priority semantics the S-038 reservation coordinator uses to free capacity for training; intent reconciliation reuses it for inference placement.
@@ -982,10 +986,10 @@ bound above. At each slice boundary the cached `pull_progress` entry for
   slice. Treating an absent entry as a reason to give up would cap every
   cached-model CREATE at one slice — the common case once a model has been
   pulled once, and the one that made scaling an existing intent look broken.
-- **stale** — a pull was reporting and went silent. That is a real stall, so
-  the action is abandoned early rather than holding the reconcile loop,
-  which is sequential across intents. Not `recoverable`: nothing is known to
-  be working.
+- **stale**: a pull was reporting and went silent. That is a real stall, so
+  the action is abandoned early rather than holding this intent's reconcile
+  task and its bounded worker slot for the full ceiling. Not `recoverable`:
+  nothing is known to be working.
 
 This is what separates "the host said no" from "the host did not answer". Only the former is evidence about the replica.
 
@@ -1090,8 +1094,8 @@ Semantics:
 - An in-flight rollout is reset so it cannot keep converging toward a superseded target (Section 11.5.1).
 - Server-managed state (`status`, phases, timestamps) is not client-writable; the update touches the spec only.
 - The reconciler is woken on success, so the change is picked up immediately rather than on the next periodic tick.
-- Reconciliation of a spec that changes underneath a running pass is safe: the per-intent lock (Section 8.3) serialises passes across Solar Control replicas, each pass loads the intent inside that lock, and a recorded failure backoff is invalidated by a spec change so a corrective edit is retried at once instead of waiting out the previous spec's backoff.
-- An update does not take that lock — an operator's edit must not wait on a migration — so it can land in the middle of a pass, and the two write overlapping parts of the same status document. **A pass may only settle the spec version it actually reconciled.** A pass that read the intent before the edit landed knows nothing about it, and letting it write its status wholesale would erase both the pending marker and the rollout reset the edit just made, discarding the edit while returning 200 for it.
+- Reconciliation of a spec that changes underneath a running pass is safe: the renewable per-intent lease (Section 8.3) is held for the lifetime of the action and serialises passes across Solar Control replicas, each pass loads the intent inside that lease, and a recorded failure backoff is invalidated by a spec change so a corrective edit is retried at once instead of waiting out the previous spec's backoff.
+- An update does not take that lease: an operator's edit must not wait on a migration, so it can land in the middle of a pass, and the two write overlapping parts of the same status document. **A pass may only settle the spec version it actually reconciled.** A pass that read the intent before the edit landed knows nothing about it, and letting it write its status wholesale would erase both the pending marker and the rollout reset the edit just made, discarding the edit while returning 200 for it.
 
 ### 12.6 Error model
 

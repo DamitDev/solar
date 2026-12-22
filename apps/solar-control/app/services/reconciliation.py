@@ -6,8 +6,9 @@ converges the cluster by creating, stopping, and migrating instances.
 
 Design:
 - Periodic tick (configurable interval) + event-driven wake-ups.
-- Per-intent Redis lock prevents concurrent reconciliation from
-  multiple Solar Control replicas.
+- Per-intent renewable Redis lease prevents concurrent reconciliation from
+  multiple Solar Control replicas; independent intents reconcile in bounded
+  concurrent tasks (RECONCILE_MAX_CONCURRENCY).
 - Reuses shared placement policy (app.services.placement) and
   migration orchestrator (app.services.migration).
 - Stateless/restart-safe: recomputes managed(I) from observed state
@@ -16,10 +17,12 @@ Design:
 
 import asyncio
 import fnmatch
+import inspect
 import json
 import logging
 import os
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
@@ -31,14 +34,49 @@ from app.config import settings
 from app.redis_state.connection import redis_client
 from app.redis_state.freshness import entry_age_s
 from app.redis_state.hosts import PULLS_MAP
+from app.services.reconcile_lease import (
+    INSTANCE_CLAIM_PREFIX,
+    INSTANCE_CLAIM_TTL_S,
+    LeaseLostError,
+    RedisLease,
+)
 from app.validation import normalize_gpu_type
 
 logger = logging.getLogger(__name__)
 
-# Per-intent lock key prefix and TTL.
-# _LOCK_TTL auto-expires so a crashed reconciler doesn't block forever.
+# Per-intent lease key prefix and TTL. The lease renews its own TTL for as
+# long as the action runs; _LOCK_TTL is the crash-recovery expiry.
 _LOCK_PREFIX = "solar:reconcile:lock:"
 _LOCK_TTL = 30
+# Per-instance action claim: actions that touch an existing instance hold this
+# non-blocking lease so EVACUATE and displacement MIGRATE cannot race on the
+# same replica across intents or replicas.
+_INSTANCE_CLAIM_PREFIX = INSTANCE_CLAIM_PREFIX
+# The claim held by the current reconcile action is shared with the shared
+# migration primitives so a nested execute_migration/execute_evacuation call
+# reuses the outer claim instead of trying to acquire the same key twice.
+_ACTIVE_INSTANCE_CLAIM: ContextVar[RedisLease | None] = ContextVar(
+    "solar_reconcile_active_instance_claim", default=None
+)
+# Shared settle / displacement cooldown windows across replicas. Local dicts
+# still hold the same deadlines for the replica that wrote them; the Redis
+# keys carry the window to a replica that picks the intent up after handoff.
+_SETTLE_PREFIX = "solar:reconcile:settle:"
+_DISPLACE_COOLDOWN_PREFIX = "solar:reconcile:displace-cooldown:"
+# Extend a shared settle window without ever shortening an already-longer one:
+# migration settle (10 s) and a concurrent 3 s pass settle share the key.
+_SETTLE_EXTEND_SCRIPT = """
+local current = redis.call('pttl', KEYS[1])
+local ttl = tonumber(ARGV[2])
+if current < 0 or current < ttl then
+    redis.call('set', KEYS[1], ARGV[1], 'px', ttl)
+    return ttl
+end
+return current
+"""
+# Distinct result for an action skipped after its target stopped matching the
+# planned intent: callers must not treat the skip as a completed action.
+_ACTION_SKIPPED = object()
 
 
 # ── Action model ───────────────────────────────────────────────
@@ -114,6 +152,21 @@ class InstanceStartFailed(HTTPException):
         self.log_tail = log_tail
 
 
+class ActionDeferred(Exception):
+    """An instance claim is busy; retry the action on a later tick.
+
+    Not an action failure: callers must not record ``last_error``, backoff,
+    displacement cooldown, or a drain stall for it.
+    """
+
+    def __init__(self, action: Action) -> None:
+        self.action = action
+        self.instance_id = action.instance_id
+        super().__init__(
+            f"Action {action.type} for instance {action.instance_id} is deferred"
+        )
+
+
 def _parse_start_failure_body(
     text: str,
 ) -> tuple[str, str | None, int | None, list[str] | None]:
@@ -169,16 +222,16 @@ def _parse_start_failure_body(
 
 # Hard bound on a single reconciliation action. Host calls are individually
 # time-bounded, but a MIGRATE can chain several (pull with ORAS retries,
-# create, start, delete) and stall the whole loop for minutes; the bound
+# create, start, delete) and stall its intent task for minutes; the bound
 # turns such stalls into a recorded failure + paced backoff instead (§8.3).
 _ACTION_TIMEOUT_S = 60
 
 # Cold-start-capable actions (CREATE / EVACUATE / MIGRATE) may pull a
 # multi-GB model and block on the host's start until the backend reports
-# readiness — minutes, legitimately. Their bound covers the whole window
+# readiness - minutes, legitimately. Their bound covers the whole window
 # (pull + start + margin) so a cold start completes in one attempt instead
 # of recording a premature TimeoutError. Quick ops keep the short bound so
-# a stalled host never freezes the loop.
+# a stalled host never holds its intent task and worker slot indefinitely.
 _COLD_START_ACTIONS = frozenset(
     {ActionType.CREATE, ActionType.EVACUATE, ActionType.MIGRATE}
 )
@@ -283,7 +336,100 @@ async def _failure_is_recoverable(
     return await _pull_progress_state(host_id, source_uri) is _PullState.FRESH
 
 
-async def _await_action_with_progress(coro: Any, action: Action, intent: Any) -> Any:
+async def _await_action_with_progress(
+    coro: Any,
+    action: Action,
+    intent: Any,
+    *,
+    lease: RedisLease | None = None,
+    claim: RedisLease | None = None,
+) -> Any:
+    """Await *coro* with a progress-aware bound, aborting if a lease is lost.
+
+    Without a lease or claim this delegates to the plain progress-aware wait.
+    With a lease, a lost lease cancels the in-flight action and raises
+    :class:`LeaseLostError` so no replica keeps acting after its single-writer
+    claim expired. With a claim, losing the instance claim cancels the action
+    and raises :class:`ActionDeferred` so it is retried on a later tick without
+    recording a failure.
+    """
+    if lease is None and claim is None:
+        return await _await_action_with_progress_inner(coro, action, intent)
+    if lease is not None and not await lease.ensure_owned():
+        if inspect.iscoroutine(coro):
+            coro.close()
+        raise LeaseLostError(f"Lease {lease.key} lost before action {action.type}")
+    if claim is not None and not await claim.ensure_owned():
+        if inspect.iscoroutine(coro):
+            coro.close()
+        raise ActionDeferred(action)
+
+    action_task = asyncio.ensure_future(
+        _await_action_with_progress_inner(coro, action, intent)
+    )
+    lease_lost_task = (
+        asyncio.ensure_future(lease.wait_lost()) if lease is not None else None
+    )
+    claim_lost_task = (
+        asyncio.ensure_future(claim.wait_lost()) if claim is not None else None
+    )
+    watch_tasks = [
+        task for task in (lease_lost_task, claim_lost_task) if task is not None
+    ]
+    try:
+        done, _pending = await asyncio.wait(
+            {action_task, *watch_tasks}, return_when=asyncio.FIRST_COMPLETED
+        )
+        lease_lost = lease_lost_task is not None and lease_lost_task in done
+        claim_lost = claim_lost_task is not None and claim_lost_task in done
+        if lease_lost or claim_lost:
+            if not action_task.done():
+                action_task.cancel()
+            try:
+                await action_task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                logger.debug(
+                    "Discarded %s action error after lease loss for intent %s",
+                    action.type,
+                    getattr(intent, "alias", "?"),
+                    exc_info=True,
+                )
+            if lease_lost and lease is not None:
+                raise LeaseLostError(
+                    f"Lease {lease.key} lost while action {action.type} was running"
+                )
+            logger.debug(
+                "Instance claim %s lost while action %s was running; deferring",
+                claim.key if claim is not None else "?",
+                action.type,
+            )
+            raise ActionDeferred(action)
+        return action_task.result()
+    finally:
+        for watcher in watch_tasks:
+            if not watcher.done():
+                watcher.cancel()
+                try:
+                    await watcher
+                except asyncio.CancelledError:
+                    pass
+        if not action_task.done():
+            action_task.cancel()
+            try:
+                await action_task
+            except BaseException:  # noqa: BLE001 - CancelledError and task errors alike
+                logger.debug(
+                    "Cancelled in-flight %s action task for intent %s",
+                    action.type,
+                    getattr(intent, "alias", "?"),
+                )
+
+
+async def _await_action_with_progress_inner(
+    coro: Any, action: Action, intent: Any
+) -> Any:
     """Await *coro* with a progress-aware bound (C4, fixes the 60 s trap).
 
     Cold-start actions (CREATE/EVACUATE/MIGRATE) are bounded by
@@ -303,8 +449,8 @@ async def _await_action_with_progress(coro: Any, action: Action, intent: Any) ->
       "no pull entry" as a reason to give up is what capped every
       cached-model CREATE at one slice.
     * ``STALE`` — a pull was reporting and went silent. That is a genuine
-      stall, so give up early rather than hold the (sequential) reconcile
-      loop for the full ceiling.
+      stall, so give up early rather than hold this intent's reconcile task
+      for the full ceiling.
 
     When the wait ends while the host is *still* downloading, the raised
     ``TimeoutError`` carries ``recoverable=True`` so the recorded
@@ -417,6 +563,10 @@ class Reconciler:
         self._task: asyncio.Task[None] | None = None
         self._wake_event = asyncio.Event()
         self._running = False
+        # Intent id -> running reconcile task on this replica. The scheduler
+        # skips ids still present here; the Redis lease guards across replicas.
+        self._inflight: dict[str, asyncio.Task[None]] = {}
+        self._semaphore = asyncio.Semaphore(settings.reconcile_max_concurrency)
         # Per-intent exponential backoff: {intent_id: {"failures": N, "next_retry_at": iso}}
         self._backoff: dict[str, dict[str, Any]] = {}
         # Per-intent settle window (monotonic deadline) after CREATE/MIGRATE
@@ -454,24 +604,45 @@ class Reconciler:
         )
 
     async def stop(self) -> None:
-        """Stop the background reconciliation loop."""
+        """Stop the loop and cancel every in-flight intent task.
+
+        Each task's finally releases its lease and claim, so shutdown leaves
+        no lock behind. ``_inflight`` is cleared after the tasks finish.
+        """
         self._running = False
         self._wake_event.set()  # unblock any sleep
-        if self._task:
-            self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
-            self._task = None
-        logger.info("Reconciler stopped")
+        inflight = list(self._inflight.values())
+        loop_task = self._task
+        self._task = None
+        if loop_task:
+            loop_task.cancel()
+        for task in inflight:
+            task.cancel()
+        tasks: list[asyncio.Task] = []
+        if loop_task:
+            tasks.append(loop_task)
+        tasks.extend(inflight)
+        try:
+            if tasks:
+                # return_exceptions covers both cancellation and an unexpected
+                # loop-task exception, so one failure cannot skip the child
+                # cleanup below.
+                await asyncio.gather(*tasks, return_exceptions=True)
+        finally:
+            self._inflight.clear()
+            logger.info("Reconciler stopped")
 
     def wake(self) -> None:
         """Trigger an immediate reconciliation pass (event-driven)."""
         self._wake_event.set()
 
-    def settle_intent(self, intent_id: str, seconds: float) -> None:
-        """Skip diffing *intent_id* for *seconds*.
+    async def settle_intent(self, intent_id: str, seconds: float) -> None:
+        """Skip diffing *intent_id* for *seconds* on every replica.
+
+        Records the local monotonic deadline and mirrors it to
+        ``solar:reconcile:settle:<intent_id>`` with a PX expiry so a replica
+        that picks the intent up after a lease handoff sees the same window.
+        Redis failures are best-effort and keep the local deadline.
 
         Used by flows that mutate an intent's instances outside the
         reconciler (e.g. the API migration path) so a tick cannot race
@@ -479,7 +650,75 @@ class Reconciler:
         push has not landed in the instance cache yet — the duplicate
         then surplus-stops (and deletes) the placed instance.
         """
-        self._settle_until[intent_id] = time.monotonic() + seconds
+        deadline = max(
+            self._settle_until.get(intent_id, 0.0), time.monotonic() + seconds
+        )
+        self._settle_until[intent_id] = deadline
+        remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
+        try:
+            r = redis_client()
+            await r.eval(
+                _SETTLE_EXTEND_SCRIPT,
+                1,
+                f"{_SETTLE_PREFIX}{intent_id}",
+                "1",
+                remaining_ms,
+            )
+        except Exception:
+            logger.warning(
+                "Could not write shared settle key for intent %s",
+                intent_id,
+                exc_info=True,
+            )
+
+    async def _is_settled(self, intent_id: str) -> bool:
+        """Whether *intent_id* is inside a local or shared settle window."""
+        if time.monotonic() < self._settle_until.get(intent_id, 0.0):
+            return True
+        try:
+            r = redis_client()
+            return bool(await r.exists(f"{_SETTLE_PREFIX}{intent_id}"))
+        except Exception:
+            logger.debug(
+                "Could not read shared settle key for intent %s",
+                intent_id,
+                exc_info=True,
+            )
+            return False
+
+    async def _record_displace_cooldown(self, instance_id: str) -> None:
+        """Record a local and shared displacement cooldown for *instance_id*."""
+        deadline = time.monotonic() + _DISPLACE_COOLDOWN_S
+        self._displace_cooldown[instance_id] = deadline
+        remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
+        try:
+            r = redis_client()
+            await r.set(
+                f"{_DISPLACE_COOLDOWN_PREFIX}{instance_id}",
+                "1",
+                px=remaining_ms,
+            )
+        except Exception:
+            logger.warning(
+                "Could not write shared displacement cooldown for %s",
+                instance_id,
+                exc_info=True,
+            )
+
+    async def _is_displace_cooled(self, instance_id: str) -> bool:
+        """Whether *instance_id* has a local or shared displacement cooldown."""
+        if time.monotonic() < self._displace_cooldown.get(instance_id, 0.0):
+            return True
+        try:
+            r = redis_client()
+            return bool(await r.exists(f"{_DISPLACE_COOLDOWN_PREFIX}{instance_id}"))
+        except Exception:
+            logger.debug(
+                "Could not read shared displacement cooldown for %s",
+                instance_id,
+                exc_info=True,
+            )
+            return False
 
     # ── Backoff ────────────────────────────────────────────────
 
@@ -578,8 +817,12 @@ class Reconciler:
     # ── Main loop ──────────────────────────────────────────────
 
     async def _loop(self) -> None:
-        """Main loop: sleep → reconcile → repeat."""
+        """Main loop: reconcile scheduling pass -> wait -> repeat."""
         while self._running:
+            # Clear before the pass so a wake that lands while the pass or a
+            # task is running is not lost: the wait below returns immediately
+            # and the next iteration schedules another pass.
+            self._wake_event.clear()
             try:
                 await self._reconcile_all()
             except Exception:
@@ -587,7 +830,6 @@ class Reconciler:
 
             # Wait for the next interval or an event-driven wake-up
             try:
-                self._wake_event.clear()
                 await asyncio.wait_for(
                     self._wake_event.wait(),
                     timeout=settings.reconcile_interval_s,
@@ -595,42 +837,105 @@ class Reconciler:
             except asyncio.TimeoutError:
                 pass  # interval elapsed — normal
 
+    def _on_reconcile_task_done(self, intent_id: str, task: asyncio.Task[None]) -> None:
+        """Remove a finished intent task and log any unexpected exception."""
+        if self._inflight.get(intent_id) is task:
+            self._inflight.pop(intent_id, None)
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.error(
+                "Unexpected failure in reconcile task for intent %s: %s",
+                intent_id,
+                exc,
+                exc_info=(type(exc), exc, exc.__traceback__),
+            )
+
+    async def _reconcile_intent_task(self, intent_id: str) -> None:
+        """Reconcile one intent under a bounded worker slot and Redis lease."""
+        from app.database.intents import intent_db
+
+        if not self._running:
+            return
+        async with self._semaphore:
+            if not self._running:
+                return
+            # Acquire a renewable per-intent lease to avoid concurrent
+            # reconciliation from another replica. The lease is held for the
+            # whole reconcile pass, including a long cold-start action.
+            lock_key = f"{_LOCK_PREFIX}{intent_id}"
+            try:
+                lease = await RedisLease.acquire(lock_key, _LOCK_TTL)
+            except Exception:
+                logger.exception(
+                    "Could not acquire lease for intent %s; skipping", intent_id
+                )
+                return
+            if lease is None:
+                logger.debug("Intent %s locked by another replica, skipping", intent_id)
+                return
+            try:
+                # Reload under the lease: the listing above was read before
+                # acquiring it, so the spec may have been edited (S-044) or the
+                # intent deleted since. Acting on the listed copy would
+                # converge toward a spec that no longer exists.
+                fresh = await intent_db.get_intent(intent_id)
+                if fresh is None:
+                    return
+                if not await lease.ensure_owned():
+                    logger.warning(
+                        "Intent %s lease was lost before reconciling; skipping",
+                        intent_id,
+                    )
+                    return
+                await self._reconcile_one(fresh, lease=lease)
+            except LeaseLostError as exc:
+                logger.warning(
+                    "Reconciliation for intent %s aborted: %s", intent_id, exc
+                )
+            except Exception:
+                logger.exception("Reconciliation failed for intent %s", intent_id)
+            finally:
+                await lease.release()
+
     async def _reconcile_all(self) -> None:
-        """Fetch all active intents and reconcile each one."""
+        """Schedule one bounded task per active intent and run the drain sweep.
+
+        The pass never awaits an intent's action: a slow cold-start pull only
+        occupies its own task and worker slot, so other intents and the sweep
+        proceed. Ids already in-flight on this replica are skipped; the Redis
+        lease enforces the same single-writer rule across replicas.
+        """
         from app.database.intents import intent_db
         from app.services.drain import sweep_drained_hosts
 
         intents = await intent_db.list_active_for_reconciliation()
-        self._prune_intent_state({intent.id for intent in intents})
+        # Keep state for an in-flight intent even if its listing vanished
+        # (delete while a task is still running).
+        self._prune_intent_state(
+            {intent.id for intent in intents} | set(self._inflight)
+        )
 
-        logger.debug("Reconciling %d active intent(s)", len(intents))
+        logger.debug("Scheduling %d active intent(s)", len(intents))
         for intent in intents:
             if not self._running:
                 break
-
-            # Acquire per-intent lock to avoid concurrent reconciliation
-            lock_key = f"{_LOCK_PREFIX}{intent.id}"
-            r = redis_client()
-            acquired = await r.set(lock_key, "1", nx=True, ex=_LOCK_TTL)
-            if not acquired:
-                logger.debug("Intent %s locked by another replica, skipping", intent.id)
+            if intent.id in self._inflight:
                 continue
-            try:
-                # Reload under the lock: the list above was read before the
-                # lock, so the spec may have been edited (S-044) or the intent
-                # deleted since. Acting on the copy we listed would converge
-                # toward a spec that no longer exists.
-                fresh = await intent_db.get_intent(intent.id)
-                if fresh is None:
-                    continue
-                await self._reconcile_one(fresh)
-            except Exception:
-                logger.exception("Reconciliation failed for intent %s", intent.id)
-            finally:
-                await r.delete(lock_key)
+            task = asyncio.create_task(
+                self._reconcile_intent_task(intent.id),
+                name=f"reconcile:{intent.id}",
+            )
+            self._inflight[intent.id] = task
+            task.add_done_callback(
+                lambda done, intent_id=intent.id: self._on_reconcile_task_done(
+                    intent_id, done
+                )
+            )
 
-        # A drain finishes once its host is empty. Checked after the intents
-        # so this tick's evacuations are already reflected (S-043 §4.4), and
+        # A drain finishes once its host is empty. Runs after spawning the
+        # tasks so a slow pull cannot delay the sweep (S-043 §4.4), and
         # unconditionally so a host with no intents at all can still drain.
         try:
             await sweep_drained_hosts()
@@ -672,15 +977,120 @@ class Reconciler:
 
     # ── Per-intent reconciliation ──────────────────────────────
 
-    async def _reconcile_one(self, intent: Any) -> None:
+    async def _ensure_lease_owned(self, lease: RedisLease | None) -> None:
+        if lease is not None and not await lease.ensure_owned():
+            raise LeaseLostError(f"Lease {lease.key} is no longer owned")
+
+    async def _action_target_is_live(self, intent: Any, action: Action) -> bool:
+        """Whether the instance an action was planned for still matches.
+
+        The diff and the action run asynchronously, and another intent can
+        stop, delete, disown, or displace the same replica while this task
+        waits for the per-instance claim. Re-read the target after claiming it
+        so a stale plan becomes a no-op instead of a spurious failure or drain
+        stall.
+        """
+        if not action.instance_id or not action.host_id:
+            return True
+        from app.redis_state import host_store
+
+        instances = await host_store.get_host_instances(action.host_id)
+        target: dict[str, Any] | None = None
+        for inst in instances:
+            iid = inst.get("instance_id") or inst.get("id")
+            if iid == action.instance_id:
+                target = inst
+                break
+        if target is None:
+            return False
+        cfg = target.get("config", target)
+        alias = cfg.get("alias") or target.get("alias")
+        if action.type == ActionType.MIGRATE:
+            return not action.alias or alias == action.alias
+        managed_by = cfg.get("managed_by") or target.get("managed_by")
+        bound_intent = cfg.get("intent_id") or target.get("intent_id")
+        return managed_by == "intent" and bound_intent == getattr(intent, "id", None)
+
+    async def _execute_action(
+        self,
+        intent: Any,
+        action: Action,
+        *,
+        lease: RedisLease | None = None,
+    ) -> Any:
+        """Run one action under the intent lease and its instance claim.
+
+        Actions that touch an existing instance take a non-blocking per-instance
+        lease for the full action. A busy claim raises :class:`ActionDeferred`
+        so the caller retries next tick without recording a failure.
+        """
+        await self._ensure_lease_owned(lease)
+        claim: RedisLease | None = None
+        if action.instance_id:
+            claim_key = f"{_INSTANCE_CLAIM_PREFIX}{action.instance_id}"
+            try:
+                claim = await RedisLease.acquire(claim_key, INSTANCE_CLAIM_TTL_S)
+            except Exception:
+                logger.warning(
+                    "Could not acquire instance claim for %s; deferring %s",
+                    action.instance_id,
+                    action.type,
+                    exc_info=True,
+                )
+                raise ActionDeferred(action) from None
+            if claim is None:
+                logger.debug(
+                    "Instance %s already claimed; deferring %s for intent %s",
+                    action.instance_id,
+                    action.type,
+                    getattr(intent, "id", "?"),
+                )
+                raise ActionDeferred(action)
+        claim_token = _ACTIVE_INSTANCE_CLAIM.set(claim) if claim is not None else None
+        try:
+            await self._ensure_lease_owned(lease)
+            try:
+                target_is_live = await self._action_target_is_live(intent, action)
+            except Exception:
+                logger.warning(
+                    "Could not revalidate target for %s (%s); deferring",
+                    action.type,
+                    action.instance_id,
+                    exc_info=True,
+                )
+                raise ActionDeferred(action) from None
+            if not target_is_live:
+                logger.info(
+                    "Skipping %s for instance %s: target no longer matches the "
+                    "planned intent or state",
+                    action.type,
+                    action.instance_id,
+                )
+                return _ACTION_SKIPPED
+            result = await _await_action_with_progress(
+                self._act(intent, action), action, intent, lease=lease, claim=claim
+            )
+            await self._ensure_lease_owned(lease)
+            return result
+        finally:
+            if claim_token is not None:
+                _ACTIVE_INSTANCE_CLAIM.reset(claim_token)
+            if claim is not None:
+                await claim.release()
+
+    async def _reconcile_one(
+        self, intent: Any, *, lease: RedisLease | None = None
+    ) -> None:
         """Reconcile a single intent: observe → diff → act → update status.
 
         Implements deployment-intent.md §8.1 reconciliation loop.
 
         When a deployment strategy is in-flight (strategy_progress is set),
         delegates to the strategy state machine instead of the normal
-        diff/act path (S-042 §11).
+        diff/act path (S-042 §11). With a *lease*, lost ownership aborts the
+        pass before any action or status write.
         """
+        await self._ensure_lease_owned(lease)
         # An edit voids the failure backoff earned by the previous spec.
         # The reservation sweep runs first so releases happen even while
         # the intent is in backoff or settle.
@@ -692,14 +1102,17 @@ class Reconciler:
 
         # Settle window: skip diffing right after a CREATE/MIGRATE so the
         # host's WS push lands before we re-observe (closes the
-        # duplicate-create window; still refresh status).
-        if time.monotonic() < self._settle_until.get(intent.id, 0.0):
+        # duplicate-create window; still refresh status). The window may come
+        # from this replica or from the shared Redis key after a handoff.
+        if await self._is_settled(intent.id):
             logger.debug("Intent %s in settle window, skipping diff", intent.id)
             # A delete that raced the settle window falls through to the
             # normal (delete) flow; anything else only refreshes status. The
             # phase is trustworthy here because the intent was just reloaded.
             if _intent_phase(intent) != "deleting":
-                await self._update_status(intent, await self._observe(intent))
+                await self._update_status(
+                    intent, await self._observe(intent), lease=lease
+                )
                 return
 
         # 1. Observe
@@ -715,7 +1128,9 @@ class Reconciler:
         # ── S-042: Check if a strategy is already in-flight ──────
         strategy_progress = self._get_strategy_progress(intent)
         if strategy_progress is not None:
-            await self._continue_strategy(intent, observed, strategy_progress)
+            await self._continue_strategy(
+                intent, observed, strategy_progress, lease=lease
+            )
             return
 
         # ── Delete / scale-to-zero takes priority over strategies ─
@@ -726,29 +1141,48 @@ class Reconciler:
             # Normal delete/scale-to-zero flow via _diff
             actions = self._diff(intent, observed)
             if not actions:
-                await self._update_status(intent, observed)
+                await self._update_status(intent, observed, lease=lease)
                 return
             actions.sort(key=lambda a: a.priority)
             action = actions[0]
             drift_replace = _is_drift_replace(action)
             last_error = None
             action_succeeded = False
+            deferred = False
+            skipped = False
             try:
                 t_act = time.monotonic()
-                result = await asyncio.wait_for(
-                    self._act(intent, action), timeout=_action_timeout_s(action)
-                )
+                result = await self._execute_action(intent, action, lease=lease)
                 logger.debug(
                     "act %s for %s took %.1fs",
                     action.type,
                     intent.id[:8],
                     time.monotonic() - t_act,
                 )
-                action_succeeded = True
-                if action.type in (ActionType.CREATE, ActionType.MIGRATE) and result:
-                    await asyncio.sleep(0.5)
-                    observed = await self._observe(intent)
-                    self._settle_until[intent.id] = time.monotonic() + _SETTLE_S
+                if result is _ACTION_SKIPPED:
+                    skipped = True
+                    last_error = _previous_last_error(intent)
+                else:
+                    action_succeeded = True
+                    if (
+                        action.type in (ActionType.CREATE, ActionType.MIGRATE)
+                        and result
+                    ):
+                        await asyncio.sleep(0.5)
+                        observed = await self._observe(intent)
+                        await self._ensure_lease_owned(lease)
+                        await self.settle_intent(intent.id, _SETTLE_S)
+            except ActionDeferred as e:
+                logger.debug(
+                    "Action %s for intent %s deferred: %s",
+                    action.type,
+                    intent.id,
+                    e,
+                )
+                deferred = True
+                last_error = _previous_last_error(intent)
+            except LeaseLostError:
+                raise
             except Exception as e:  # noqa: BLE001
                 logger.error(
                     "Action %s failed for intent %s: %s",
@@ -775,7 +1209,7 @@ class Reconciler:
                 }
             if action_succeeded and last_error is None:
                 self._backoff_clear(intent.id)
-            elif last_error is not None:
+            elif last_error is not None and not deferred and not skipped:
                 self._backoff_record_failure(
                     intent.id, spec_version=_spec_version(intent)
                 )
@@ -785,6 +1219,7 @@ class Reconciler:
                 observed,
                 last_error=last_error,
                 drift_replace=drift_replace and action_succeeded,
+                lease=lease,
             )
             logger.debug(
                 "update_status for %s took %.1fs",
@@ -807,6 +1242,7 @@ class Reconciler:
                 intent,
                 observed,
                 strategy_progress=strategy_progress_data,
+                lease=lease,
             )
             return
 
@@ -819,6 +1255,7 @@ class Reconciler:
                 intent,
                 observed,
                 spec_settled=_spec_settled(observed, actions),
+                lease=lease,
             )
             return
 
@@ -845,22 +1282,35 @@ class Reconciler:
 
         last_error = None
         action_succeeded = False
+        deferred = False
+        skipped = False
         try:
             # C4: cold-start actions use the progress-aware bound instead of
             # the raw 60 s — a shortfall CREATE pulls the model and blocks on
             # the host's start, which legitimately takes minutes.
-            result = await _await_action_with_progress(
-                self._act(intent, action), action, intent
-            )
-            action_succeeded = True
+            result = await self._execute_action(intent, action, lease=lease)
+            if result is _ACTION_SKIPPED:
+                skipped = True
+                last_error = _previous_last_error(intent)
+            else:
+                action_succeeded = True
 
-            # If we created/migrated, re-observe for fresh state
-            if action.type in (ActionType.CREATE, ActionType.MIGRATE) and result:
-                await asyncio.sleep(0.5)
-                observed = await self._observe(intent)
-                # Let the host's WS instances_update land before the next
-                # diff (see _settle_until above).
-                self._settle_until[intent.id] = time.monotonic() + _SETTLE_S
+                # If we created/migrated, re-observe for fresh state
+                if action.type in (ActionType.CREATE, ActionType.MIGRATE) and result:
+                    await asyncio.sleep(0.5)
+                    observed = await self._observe(intent)
+                    await self._ensure_lease_owned(lease)
+                    # Let the host's WS instances_update land before the next
+                    # diff (see _settle_until above).
+                    await self.settle_intent(intent.id, _SETTLE_S)
+        except ActionDeferred as e:
+            logger.debug(
+                "Action %s for intent %s deferred: %s", action.type, intent.id, e
+            )
+            deferred = True
+            last_error = _previous_last_error(intent)
+        except LeaseLostError:
+            raise
         except Exception as e:  # noqa: BLE001
             logger.error(
                 "Action %s failed for intent %s: %s",
@@ -888,7 +1338,7 @@ class Reconciler:
         # Update backoff state
         if action_succeeded and last_error is None:
             self._backoff_clear(intent.id)
-        elif last_error is not None:
+        elif last_error is not None and not deferred and not skipped:
             self._backoff_record_failure(intent.id, spec_version=_spec_version(intent))
 
         # 4. Update status
@@ -900,6 +1350,7 @@ class Reconciler:
             # a pending spec change (S-044).
             spec_settled=_spec_settled(observed, actions),
             drift_replace=drift_replace and action_succeeded,
+            lease=lease,
         )
 
     # ── S-042: Strategy helpers ──────────────────────────────────
@@ -957,6 +1408,8 @@ class Reconciler:
         intent: Any,
         observed: dict[str, Any],
         strategy_progress: dict[str, Any],
+        *,
+        lease: RedisLease | None = None,
     ) -> None:
         """Continue an in-flight deployment strategy.
 
@@ -1030,14 +1483,33 @@ class Reconciler:
                     reason=action_dict.get("reason", ""),
                     priority=20 if action_type == "create" else 0,
                 )
-                result = await self._act(intent, action)
+                result = await self._execute_action(intent, action, lease=lease)
 
+                if result is _ACTION_SKIPPED:
+                    # Target vanished before the action ran: keep the incoming
+                    # progress so the next tick recomputes the same step.
+                    new_progress = strategy_progress
+                    last_error = _previous_last_error(intent)
                 # If create succeeded, capture instance_id for progress
-                if action_type == "create" and result and new_progress:
+                elif action_type == "create" and result and new_progress:
                     created = result.get("instance", result)
                     new_progress["current_instance_id"] = created.get(
                         "id"
                     ) or created.get("instance_id")
+            except ActionDeferred as e:
+                logger.debug(
+                    "Strategy action %s for intent %s deferred: %s",
+                    action_type,
+                    intent.id,
+                    e,
+                )
+                # Persist the incoming progress: the action did not run, so a
+                # state transition computed for it must not stick. Next tick
+                # recomputes the same action.
+                new_progress = strategy_progress
+                last_error = _previous_last_error(intent)
+            except LeaseLostError:
+                raise
             except Exception as e:  # noqa: BLE001
                 logger.error(
                     "Strategy action %s failed for intent %s: %s",
@@ -1088,6 +1560,7 @@ class Reconciler:
             observed,
             last_error=last_error,
             strategy_progress=new_progress,
+            lease=lease,
         )
 
     # ── Observe ────────────────────────────────────────────────
@@ -1343,6 +1816,11 @@ class Reconciler:
             # Skip hosts with active training jobs (§8.5)
             if host.id in hosts_with_active_jobs:
                 continue
+            # A draining/drained host's replicas belong to the evacuation
+            # path, never to displacement (same is not None rule as
+            # find_candidates).
+            if getattr(host, "drain_state", None) is not None:
+                continue
             # Check if host has right roles/GPU (basic pre-filter)
             host_roles = host.roles or []
             if not all(r in host_roles for r in req_roles):
@@ -1350,14 +1828,13 @@ class Reconciler:
             if req_gpu and host.gpu_type != req_gpu:
                 continue
             displaced = await find_displaceable_instances(
-                host.id, intent_priority, preserve_alias=alias
+                host.id, intent_priority, host=host, preserve_alias=alias
             )
             if displaced:
-                now = time.monotonic()
                 filtered: list[dict[str, Any]] = []
                 for d in displaced:
                     iid = d.get("instance_id") or d.get("id")
-                    if iid is None or now >= self._displace_cooldown.get(iid, 0.0):
+                    if iid is None or not await self._is_displace_cooled(iid):
                         filtered.append(d)
                 displaced = filtered
             if displaced:
@@ -1525,6 +2002,14 @@ class Reconciler:
                     )
                 )
 
+        # Drained/draining hosts are never displacement sources: their
+        # replicas belong to the evacuation path. Computed before the
+        # shortfall block so caller-supplied displaceable_map entries cannot
+        # reintroduce a draining host either.
+        draining_host_ids = {
+            h.id for h in observed.get("hosts", []) if h.drain_state is not None
+        }
+
         # ── Observed < Desired → CREATE (placement policy) ───────
         shortfall = desired - observed_count
         if shortfall > 0:
@@ -1550,6 +2035,8 @@ class Reconciler:
                 for host_id, displaceable_list in displaceable_map.items():
                     if remaining <= 0:
                         break
+                    if host_id in draining_host_ids:
+                        continue
                     if not displaceable_list:
                         continue
                     inst = displaceable_list[0]
@@ -1576,10 +2063,6 @@ class Reconciler:
                         )
                     )
                     remaining -= 1
-
-        draining_host_ids = {
-            h.id for h in observed.get("hosts", []) if h.drain_state is not None
-        }
 
         # ── Observed > Desired → STOP surplus ────────────────────
         surplus = observed_count - desired
@@ -2063,6 +2546,17 @@ class Reconciler:
                     )
                     target_host = None
                 if target_host is not None:
+                    target_drain_state = getattr(target_host, "drain_state", None)
+                    if target_drain_state is not None:
+                        state_label = getattr(
+                            target_drain_state, "value", target_drain_state
+                        )
+                        await drain_service.record_stall(
+                            action.host_id,
+                            action.instance_id,
+                            f"target host {target_host.name} is {state_label}",
+                        )
+                        return None
                     try:
                         from app.routes.management.resources import (
                             _fetch_host_resource_snapshot,
@@ -2102,13 +2596,14 @@ class Reconciler:
             # Leave this intent alone while the evacuation brings the
             # target up and retires the source — otherwise the next diff
             # sees the two-replica overlap and acts on it (D-017 pattern).
-            self._settle_until[intent.id] = time.monotonic() + _MIGRATE_SETTLE_S
+            await self.settle_intent(intent.id, _MIGRATE_SETTLE_S)
             try:
                 result = await execute_evacuation(
                     instance_id=action.instance_id,
                     source_host_id=action.host_id,
                     target_host_id=action.target_host_id,
                     gpu_ids=target_gpu_ids,
+                    claim=_ACTIVE_INSTANCE_CLAIM.get(),
                 )
             except Exception:
                 logger.exception(
@@ -2148,6 +2643,22 @@ class Reconciler:
             # placement constraints for the migration target (§8.5: move to
             # "another eligible host" implies matching capabilities).
             source_host = await host_db.get_host(action.host_id)
+            if (
+                source_host is not None
+                and getattr(source_host, "drain_state", None) is not None
+            ):
+                # A draining/drained host's replica belongs to the evacuation
+                # path, never to displacement. No cooldown/backoff is needed:
+                # the next _observe/_diff no longer plans this MIGRATE.
+                logger.info(
+                    "Skipping displacement migration of instance %s (%s): "
+                    "source host %s is draining (%s)",
+                    action.instance_id,
+                    action.alias,
+                    action.host_id,
+                    source_host.drain_state,
+                )
+                return None
             host_roles = (
                 source_host.roles
                 if source_host and source_host.roles
@@ -2198,15 +2709,11 @@ class Reconciler:
                     action.host_id, action.instance_id
                 )
                 if displaced_intent_id:
-                    self._settle_until[displaced_intent_id] = (
-                        time.monotonic() + _MIGRATE_SETTLE_S
-                    )
+                    await self.settle_intent(displaced_intent_id, _MIGRATE_SETTLE_S)
                 # No target: don't re-attempt this displacement every tick
                 # (it cannot succeed while the cluster lacks an eligible
                 # host — re-trying only starves the CREATE actions).
-                self._displace_cooldown[action.instance_id] = (
-                    time.monotonic() + _DISPLACE_COOLDOWN_S
-                )
+                await self._record_displace_cooldown(action.instance_id)
                 if inst_priority == "ephemeral":
                     if source_host is None:
                         logger.warning(
@@ -2256,9 +2763,7 @@ class Reconciler:
                 action.host_id, action.instance_id
             )
             if displaced_intent_id:
-                self._settle_until[displaced_intent_id] = (
-                    time.monotonic() + _MIGRATE_SETTLE_S
-                )
+                await self.settle_intent(displaced_intent_id, _MIGRATE_SETTLE_S)
             target_gpu_ids: list[int] | None = None
             if displaced_intent_id:
                 # Hold capacity on the target while the migration's pull +
@@ -2301,14 +2806,13 @@ class Reconciler:
                     target_host_id=target_host.id,
                     allow_production=False,
                     gpu_ids=target_gpu_ids,
+                    claim=_ACTIVE_INSTANCE_CLAIM.get(),
                 )
                 # The source stays visible in the cache until the host's WS
                 # push lands; without a cooldown the next tick re-migrates
                 # the same instance (disown already cleared its markers, so
                 # the settle lookup finds no intent to protect).
-                self._displace_cooldown[action.instance_id] = (
-                    time.monotonic() + _DISPLACE_COOLDOWN_S
-                )
+                await self._record_displace_cooldown(action.instance_id)
                 return {"migration_id": result.migration_id, "status": result.status}
             except Exception:
                 logger.exception(
@@ -2662,6 +3166,7 @@ class Reconciler:
         strategy_progress: dict[str, Any] | None = None,
         spec_settled: bool = False,
         drift_replace: bool = False,
+        lease: RedisLease | None = None,
     ) -> None:
         """Compute and persist the intent status after reconciliation.
 
@@ -2690,6 +3195,7 @@ class Reconciler:
             ReplicaEntry,
         )
 
+        await self._ensure_lease_owned(lease)
         managed = observed["managed_instances"]
         gateway_aliases = observed["gateway_aliases"]
 
@@ -2973,6 +3479,27 @@ class Reconciler:
 
 
 # ── Helpers ────────────────────────────────────────────────────
+
+
+def _previous_last_error(intent: Any) -> dict[str, Any] | None:
+    """Return the intent's stored ``last_error`` as a plain dict, if any.
+
+    Deferred actions did not run, so a busy instance claim must not erase a
+    failure recorded by an earlier tick. Callers carry this value into the
+    status rebuild without recording new backoff.
+    """
+    status = getattr(intent, "status", None)
+    if isinstance(status, dict):
+        error = status.get("last_error")
+    else:
+        error = getattr(status, "last_error", None)
+    if error is None:
+        return None
+    if hasattr(error, "model_dump"):
+        return error.model_dump()
+    if isinstance(error, dict):
+        return dict(error)
+    return None
 
 
 def _intent_phase(intent: Any) -> str:

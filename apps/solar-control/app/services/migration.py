@@ -28,6 +28,8 @@ serving throughout a drain.
 import asyncio
 import logging
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
 
 import aiohttp
@@ -38,6 +40,7 @@ from app.model_resolvers import resolve
 from app.models import Host
 from app.models.migration import MigrationResult, MigrationStep
 from app.redis_state import host_store
+from app.services.reconcile_lease import RedisLease, acquire_instance_claim
 from app.validation import validate_priority
 
 logger = logging.getLogger(__name__)
@@ -252,6 +255,18 @@ async def validate_target_fitness(
             detail=(
                 f"Target host '{target_host.name}' does not have the "
                 f"'inference' role. Roles: {roles}"
+            ),
+        )
+
+    # Drain check: a draining or drained host must not receive new work.
+    drain_state = getattr(target_host, "drain_state", None)
+    if drain_state is not None:
+        state_label = getattr(drain_state, "value", drain_state)
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"Target host '{target_host.name}' is {state_label} "
+                "and cannot accept new workloads"
             ),
         )
 
@@ -738,7 +753,7 @@ async def _settle_owning_intent(alias: str) -> None:
         )
         return
     if intent is not None:
-        reconciler.settle_intent(intent.id, _MIGRATE_SETTLE_S)
+        await reconciler.settle_intent(intent.id, _MIGRATE_SETTLE_S)
 
 
 def _build_target_create(
@@ -899,6 +914,107 @@ async def _resolve_target_gpu_ids(
     return derived
 
 
+@asynccontextmanager
+async def _instance_claim_guard(
+    instance_id: str, claim: RedisLease | None
+) -> AsyncIterator[RedisLease | None]:
+    """Hold the per-instance action claim for the duration of a migration.
+
+    The reconciler already acquired the claim in ``Reconciler._execute_action``
+    and passes it through; direct callers (the API route and the S-038
+    reservation coordinator) acquire it here. A busy claim returns 409 before
+    any source instance is stopped.
+    """
+    owned: RedisLease | None = None
+    if claim is None:
+        try:
+            owned = await acquire_instance_claim(instance_id)
+        except Exception as exc:
+            logger.warning(
+                "Could not acquire instance claim for %s",
+                instance_id,
+                exc_info=True,
+            )
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    f"Could not acquire instance claim for '{instance_id}'; "
+                    "refusing to migrate without serialization"
+                ),
+            ) from exc
+        if owned is None:
+            raise HTTPException(
+                status_code=409,
+                detail=(f"Instance '{instance_id}' already has an action in progress"),
+            )
+    try:
+        yield claim or owned
+    finally:
+        if owned is not None:
+            await owned.release()
+
+
+async def _run_under_claim_watch(
+    claim: RedisLease,
+    coro: Any,
+    *,
+    instance_id: str,
+    operation: str,
+) -> Any:
+    """Run *coro* while watching a self-acquired instance claim for loss.
+
+    Direct API and reservation callers do not have the reconciler's outer
+    action watcher. If the claim expires or is taken over during a slow
+    stop/disown/create/start sequence, cancel the implementation before it
+    keeps mutating an instance another replica can now claim.
+    """
+    action_task = asyncio.ensure_future(coro)
+    lost_task = asyncio.ensure_future(claim.wait_lost())
+    try:
+        done, _pending = await asyncio.wait(
+            {action_task, lost_task}, return_when=asyncio.FIRST_COMPLETED
+        )
+        if action_task in done:
+            return action_task.result()
+        if not action_task.done():
+            action_task.cancel()
+        try:
+            await action_task
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            logger.debug(
+                "Discarded %s error after claim loss for instance %s",
+                operation,
+                instance_id,
+                exc_info=True,
+            )
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Lost the instance claim during {operation} of '{instance_id}'; "
+                "the operation was aborted"
+            ),
+        )
+    finally:
+        if not lost_task.done():
+            lost_task.cancel()
+            try:
+                await lost_task
+            except asyncio.CancelledError:
+                pass
+        if not action_task.done():
+            action_task.cancel()
+            try:
+                await action_task
+            except BaseException:  # noqa: BLE001 - cancellation and task errors alike
+                logger.debug(
+                    "Cancelled in-flight %s for instance %s after claim loss",
+                    operation,
+                    instance_id,
+                )
+
+
 async def execute_migration(
     *,
     instance_id: str,
@@ -906,6 +1022,7 @@ async def execute_migration(
     target_host_id: str,
     allow_production: bool = False,
     gpu_ids: list[int] | None = None,
+    claim: RedisLease | None = None,
 ) -> MigrationResult:
     """Execute a full migration of *instance_id* from source to target host.
 
@@ -921,7 +1038,36 @@ async def execute_migration(
     the other target-fitness 507s: a device-set shortfall must fail the
     migration *before* the source is stopped and disowned, or the instance
     would end up stopped and unmanaged on neither host.
+
+    The per-instance Redis claim serializes this operation with reconcile
+    actions on the same instance. The reconciler passes its already-held
+    *claim*; direct callers leave it ``None`` so this function acquires and
+    watches the claim around the whole migration.
     """
+    async with _instance_claim_guard(instance_id, claim) as held_claim:
+        coro = _execute_migration_impl(
+            instance_id=instance_id,
+            source_host_id=source_host_id,
+            target_host_id=target_host_id,
+            allow_production=allow_production,
+            gpu_ids=gpu_ids,
+        )
+        if claim is None and held_claim is not None:
+            return await _run_under_claim_watch(
+                held_claim, coro, instance_id=instance_id, operation="migration"
+            )
+        return await coro
+
+
+async def _execute_migration_impl(
+    *,
+    instance_id: str,
+    source_host_id: str,
+    target_host_id: str,
+    allow_production: bool = False,
+    gpu_ids: list[int] | None = None,
+) -> MigrationResult:
+    """Implementation of :func:`execute_migration` under a held instance claim."""
     migration_id = str(uuid.uuid4())
     steps: list[MigrationStep] = []
 
@@ -1199,6 +1345,7 @@ async def execute_evacuation(
     source_host_id: str,
     target_host_id: str,
     gpu_ids: list[int] | None = None,
+    claim: RedisLease | None = None,
 ) -> MigrationResult:
     """Evacuate *instance_id* off a draining *source_host* (S-043 §4.2).
 
@@ -1206,8 +1353,8 @@ async def execute_evacuation(
     replacement is created and started on the target (blocking on
     log-gated readiness) BEFORE the source is stopped, so the alias keeps
     serving throughout — a drain never reduces serving capacity on its
-    own (host-draining.md §1). The source is then stopped and deleted.
-    There is no disown step: the source is removed entirely, and staying
+    own (host-draining.md §1). The source is then stopped and deleted. There
+    is no disown step: the source is removed entirely, and staying
     owned until the delete succeeds keeps a failed delete retryable — the
     next drain tick's STOP action (stop + delete) picks up the stopped
     managed replica and finishes the job. A disowned leftover would be
@@ -1218,11 +1365,38 @@ async def execute_evacuation(
     on the target; when absent (direct API use) it is re-derived on the
     target before the create.
 
+    The per-instance Redis claim serializes this operation with reconcile
+    actions on the same instance. The reconciler passes its already-held
+    *claim*; direct callers leave it ``None`` so this function acquires and
+    watches the claim around the whole evacuation.
+
     Returns a ``MigrationResult`` with per-step status. On any step
     failure the result is ``status="failed"`` with the failing step
     marked; the source is only touched after the target is confirmed
     running.
     """
+    async with _instance_claim_guard(instance_id, claim) as held_claim:
+        coro = _execute_evacuation_impl(
+            instance_id=instance_id,
+            source_host_id=source_host_id,
+            target_host_id=target_host_id,
+            gpu_ids=gpu_ids,
+        )
+        if claim is None and held_claim is not None:
+            return await _run_under_claim_watch(
+                held_claim, coro, instance_id=instance_id, operation="evacuation"
+            )
+        return await coro
+
+
+async def _execute_evacuation_impl(
+    *,
+    instance_id: str,
+    source_host_id: str,
+    target_host_id: str,
+    gpu_ids: list[int] | None = None,
+) -> MigrationResult:
+    """Implementation of :func:`execute_evacuation` under a held instance claim."""
     migration_id = str(uuid.uuid4())
     steps: list[MigrationStep] = []
 

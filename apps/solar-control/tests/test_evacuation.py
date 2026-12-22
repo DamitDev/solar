@@ -1,9 +1,10 @@
 """Tests for create-then-stop evacuation (S-043 §4.2, S-057)."""
 
+import asyncio
 import copy
 from contextlib import ExitStack
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi import HTTPException
@@ -15,6 +16,7 @@ from app.services.migration import (
     execute_evacuation,
     start_instance_on_host,
 )
+from app.services.reconcile_lease import RedisLease
 
 
 @pytest.fixture
@@ -92,8 +94,9 @@ def _evacuation_contexts(source_host, target_host, instance_config):
     mock_intent_db.get_intent_by_alias = AsyncMock(
         return_value=SimpleNamespace(id="intent-1")
     )
-    # settle_intent is a synchronous deadline write (Reconciler method).
-    mock_settle = Mock()
+    # settle_intent is now async (it mirrors the window to Redis), so the
+    # migration path awaits it and tests patch it with an AsyncMock.
+    mock_settle = AsyncMock()
 
     mocks = {
         "mock_db": mock_db,
@@ -139,6 +142,86 @@ async def _run(contexts, coro):
 
 
 @pytest.mark.anyio
+async def test_execute_evacuation_rejects_a_busy_instance_claim():
+    """A direct evacuation must not touch the source while its claim is held."""
+    holder = await RedisLease.acquire("solar:reconcile:instance:inst-1", 30)
+    assert holder is not None
+    try:
+        with pytest.raises(HTTPException) as exc:
+            await execute_evacuation(
+                instance_id="inst-1",
+                source_host_id="host-src",
+                target_host_id="host-tgt",
+            )
+        assert exc.value.status_code == 409
+        assert "already has an action in progress" in exc.value.detail
+    finally:
+        await holder.release()
+
+
+@pytest.mark.anyio
+async def test_execute_evacuation_aborts_when_self_acquired_claim_is_lost():
+    """A direct evacuation stops as soon as its own claim is lost."""
+    lost = asyncio.Event()
+    started = asyncio.Event()
+    released = asyncio.Event()
+
+    class FakeLease:
+        async def wait_lost(self):
+            await lost.wait()
+
+        async def release(self):
+            released.set()
+
+    async def slow_impl(**_kwargs):
+        started.set()
+        await asyncio.Event().wait()
+
+    with (
+        patch(
+            "app.services.migration.acquire_instance_claim",
+            new=AsyncMock(return_value=FakeLease()),
+        ),
+        patch(
+            "app.services.migration._execute_evacuation_impl",
+            new=AsyncMock(side_effect=slow_impl),
+        ),
+    ):
+        task = asyncio.create_task(
+            execute_evacuation(
+                instance_id="inst-1",
+                source_host_id="host-src",
+                target_host_id="host-tgt",
+            )
+        )
+        await asyncio.wait_for(started.wait(), timeout=1.0)
+        lost.set()
+        with pytest.raises(HTTPException) as exc:
+            await asyncio.wait_for(task, timeout=1.0)
+
+    assert exc.value.status_code == 409
+    assert "Lost the instance claim" in exc.value.detail
+    assert released.is_set()
+
+
+@pytest.mark.anyio
+async def test_execute_evacuation_returns_503_when_claim_acquisition_errors():
+    with (
+        patch(
+            "app.services.migration.acquire_instance_claim",
+            new=AsyncMock(side_effect=ConnectionError("redis down")),
+        ),
+        pytest.raises(HTTPException) as exc,
+    ):
+        await execute_evacuation(
+            instance_id="inst-1",
+            source_host_id="host-src",
+            target_host_id="host-tgt",
+        )
+    assert exc.value.status_code == 503
+
+
+@pytest.mark.anyio
 async def test_evacuate_happy_path_create_start_then_stop(
     source_host, target_host, instance_config
 ):
@@ -180,7 +263,7 @@ async def test_evacuate_happy_path_create_start_then_stop(
     assert result.target_host_id == "host-tgt"
     assert result.target_instance_id == "new-inst"
     assert calls == ["create", "start", "stop", "delete"]
-    assert mocks["mock_settle"].call_count == 4
+    assert mocks["mock_settle"].await_count == 4
     assert all(
         call.args[0] == "intent-1" for call in mocks["mock_settle"].call_args_list
     )

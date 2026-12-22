@@ -943,6 +943,33 @@ class TestDiff:
         assert len(creates) == 1  # 1 candidate used
         assert len(migrates) == 1  # 1 displacement needed for remaining shortfall
 
+    def test_displacement_skips_draining_and_drained_hosts(self):
+        """Draining/drained hosts are evacuation sources, never displacement ones."""
+        reconciler = Reconciler()
+        intent = _make_intent(replicas=2)
+        draining = _HostStub(id="h1", drain_state="draining")
+        drained = _HostStub(id="h2", drain_state="drained")
+        healthy = _HostStub(id="h3")
+        displaced = lambda iid: [
+            {
+                "instance_id": iid,
+                "config": {"alias": "other"},
+                "_priority": "ephemeral",
+            }
+        ]
+        observed = _make_observed(
+            managed=[],
+            hosts=[draining, drained, healthy],
+            displaceable_map={
+                "h1": displaced("inst-a"),
+                "h2": displaced("inst-b"),
+                "h3": displaced("inst-c"),
+            },
+        )
+        actions = reconciler._diff(intent, observed)
+        migrates = [a for a in actions if a.type == ActionType.MIGRATE]
+        assert [a.host_id for a in migrates] == ["h3"]
+
 
 # ── Drain diff tests (S-043) ───────────────────────────────────
 
@@ -1385,6 +1412,9 @@ class TestActRecreate:
         with (
             patch.object(reconciler, "_observe", new=AsyncMock(return_value=observed)),
             patch.object(reconciler, "_act", new=AsyncMock(side_effect=boom)),
+            patch.object(
+                reconciler, "_action_target_is_live", new=AsyncMock(return_value=True)
+            ),
             patch.object(reconciler, "_update_status", new=AsyncMock()),
         ):
             await reconciler._reconcile_one(intent)
@@ -1466,6 +1496,128 @@ class TestActMigrate:
             assert result is None
             mock_stop.assert_not_called()
             mock_delete.assert_not_called()
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("drain_state", ["draining", "drained"])
+    async def test_migrate_draining_source_host_is_skipped(self, drain_state):
+        """A draining/drained source host is never a displacement source."""
+        reconciler = Reconciler()
+        host = _HostStub(id="h1", drain_state=drain_state)
+        action = Action(
+            type=ActionType.MIGRATE,
+            intent_id="intent-001",
+            alias="other-alias",
+            host_id="h1",
+            instance_id="inst-1",
+            reason="Displacing other-alias to free capacity",
+        )
+        with (
+            patch(
+                "app.database.hosts.host_db.get_host",
+                new=AsyncMock(return_value=host),
+            ),
+            patch(
+                "app.services.migration.execute_migration", new=AsyncMock()
+            ) as mock_exec,
+        ):
+            result = await reconciler._act(_make_intent(), action)
+
+        assert result is None
+        mock_exec.assert_not_awaited()
+        assert reconciler._displace_cooldown == {}
+        assert reconciler._backoff_active("intent-001") is False
+
+    @pytest.mark.anyio
+    async def test_migrate_reuses_its_claim_and_restores_context(self):
+        """The real MIGRATE branch forwards the held claim and resets the ContextVar."""
+        from app.services.reconcile_lease import RedisLease
+        from app.services.reconciliation import _ACTIVE_INSTANCE_CLAIM
+
+        reconciler = Reconciler()
+        intent = _make_intent(replicas=1)
+        source = _HostStub(id="h1")
+        target = _HostStub(id="h2")
+        action = Action(
+            type=ActionType.MIGRATE,
+            intent_id=intent.id,
+            alias="other-alias",
+            host_id="h1",
+            instance_id="inst-1",
+            reason="displace",
+        )
+        instance = {
+            "instance_id": "inst-1",
+            "config": {
+                "alias": "other-alias",
+                "managed_by": "intent",
+                "intent_id": "other-intent",
+                "priority": "ephemeral",
+                "backend_type": "hf",
+            },
+        }
+        seen: list[tuple[RedisLease | None, RedisLease | None]] = []
+        prior = RedisLease(
+            key="prior",
+            token="prior-token",
+            ttl_ms=30000,
+            client=SimpleNamespace(),
+            renew_interval_s=60,
+        )
+
+        async def fake_migration(**kwargs):
+            seen.append((kwargs["claim"], _ACTIVE_INSTANCE_CLAIM.get()))
+            return SimpleNamespace(migration_id="mig-1", status="completed")
+
+        token = _ACTIVE_INSTANCE_CLAIM.set(prior)
+        try:
+            with (
+                patch(
+                    "app.database.hosts.host_db.get_host",
+                    new=AsyncMock(
+                        side_effect=lambda hid: source if hid == "h1" else target
+                    ),
+                ),
+                patch(
+                    "app.database.hosts.host_db.get_all_hosts",
+                    new=AsyncMock(return_value=[source, target]),
+                ),
+                patch(
+                    "app.redis_state.host_store.get_host_instances",
+                    new=AsyncMock(return_value=[instance]),
+                ),
+                patch(
+                    "app.routes.management.resources._fetch_host_resource_snapshot",
+                    new=AsyncMock(
+                        return_value=SimpleNamespace(gpus=None, host_id="h2")
+                    ),
+                ),
+                patch(
+                    "app.services.placement.find_candidates",
+                    new=AsyncMock(return_value=[(target, SimpleNamespace(gpus=None))]),
+                ),
+                patch(
+                    "app.services.migration.execute_migration",
+                    new=AsyncMock(side_effect=fake_migration),
+                ),
+                patch.object(
+                    reconciler,
+                    "_displaced_instance_info",
+                    new=AsyncMock(return_value=("ephemeral", None)),
+                ),
+                patch.object(reconciler, "_record_displace_cooldown", new=AsyncMock()),
+            ):
+                result = await reconciler._execute_action(intent, action)
+                restored_context = _ACTIVE_INSTANCE_CLAIM.get()
+        finally:
+            _ACTIVE_INSTANCE_CLAIM.reset(token)
+
+        assert result == {"migration_id": "mig-1", "status": "completed"}
+        assert len(seen) == 1
+        claim, active = seen[0]
+        assert isinstance(claim, RedisLease)
+        assert active is claim
+        assert not claim.is_owned
+        assert restored_context is prior
 
 
 class TestSpecEditRollout:
@@ -1851,6 +2003,56 @@ class TestActEvacuate:
         mock_delete.assert_not_called()
         mock_clear.assert_awaited_once_with("h1", "inst-1")
         mock_stall.assert_not_called()
+
+    @pytest.mark.anyio
+    async def test_reuses_the_active_instance_claim(self):
+        """The evacuation wrapper receives the claim held by _execute_action."""
+        from app.services.reconcile_lease import RedisLease
+        from app.services.reconciliation import _ACTIVE_INSTANCE_CLAIM
+
+        reconciler = Reconciler()
+        migration = SimpleNamespace(
+            migration_id="mig-1", status="completed", error=None
+        )
+        holder = await RedisLease.acquire("solar:reconcile:instance:inst-1", 30)
+        assert holder is not None
+        token = _ACTIVE_INSTANCE_CLAIM.set(holder)
+        try:
+            with (
+                patch(
+                    "app.services.migration.execute_evacuation",
+                    new=AsyncMock(return_value=migration),
+                ) as mock_evacuate,
+                patch("app.services.drain.clear_stall", new=AsyncMock()),
+            ):
+                result = await reconciler._act(_make_intent(), self._action())
+        finally:
+            _ACTIVE_INSTANCE_CLAIM.reset(token)
+            await holder.release()
+
+        assert result == {"migration_id": "mig-1", "status": "completed"}
+        assert mock_evacuate.await_args is not None
+        assert mock_evacuate.await_args.kwargs["claim"] is holder
+
+    @pytest.mark.anyio
+    async def test_draining_target_records_stall_without_evacuating(self):
+        reconciler = Reconciler()
+        target = _HostStub(id="h2", name="h2", drain_state="draining")
+
+        with (
+            patch("app.database.hosts.host_db") as mock_db,
+            patch(
+                "app.services.migration.execute_evacuation", new=AsyncMock()
+            ) as mock_evacuate,
+            patch("app.services.drain.record_stall", new=AsyncMock()) as mock_stall,
+        ):
+            mock_db.get_host = AsyncMock(return_value=target)
+            result = await reconciler._act(_make_intent(), self._action())
+
+        assert result is None
+        mock_evacuate.assert_not_awaited()
+        mock_stall.assert_awaited_once()
+        assert "draining" in mock_stall.await_args.args[2]
 
     @pytest.mark.anyio
     async def test_no_target_records_stall_without_touching_the_replica(self):

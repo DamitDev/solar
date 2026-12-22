@@ -354,10 +354,10 @@ async def test_delete_orphan_keeps_instances(http_control, stack, clean_state):
     assert resp.status_code == 202, resp.text
 
     # The reconciler disowns the managed instance (markers cleared in the
-    # Redis cache — the reconciler's view) and then transitions the intent
-    # to 'deleted' (deleted_at set) — the API 404s. The disown chain spans
-    # several passes, and the sequential loop may be held by a strategy
-    # health gate, so this wait gets headroom beyond the fast-path 15s.
+    # Redis cache - the reconciler's view) and then transitions the intent
+    # to 'deleted' (deleted_at set) - the API 404s. The disown chain spans
+    # several passes, and a strategy health gate can hold that intent's
+    # reconcile task, so this wait gets headroom beyond the fast-path 15s.
     await wait_for(
         lambda: _soft_deleted(http_control, intent["id"]),
         timeout=45.0,

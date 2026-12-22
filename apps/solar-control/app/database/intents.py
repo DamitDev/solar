@@ -305,8 +305,10 @@ class IntentDB:
     async def list_active_for_reconciliation(self) -> list[IntentResponse]:
         """List all non-deleted intents, ordered by priority for reconciliation.
 
-        Higher-priority intents (production) are reconciled first so they
-        can claim capacity before lower-priority intents.
+        Ordering gives higher-priority intents a head start when per-intent
+        tasks are spawned, but it is best effort under the concurrent
+        scheduler: independent tasks interleave, so production is not
+        guaranteed to claim capacity before a lower-priority intent.
         """
         async with self._session() as session:
             stmt = (
