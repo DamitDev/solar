@@ -1,13 +1,18 @@
 import asyncio
 import socket
+from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock
 
+import aiohttp
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 
 from app import gateway
 from app.config import settings
-from app.models import RegistryEntry
-from app.services.host_resolver import ResolvedAddress
+from app.models import Host, HostStatus, RegistryEntry
+from app.services import host_resolver
+from app.services.host_resolver import HostnameResolver, ResolvedAddress
 
 
 def _address(ip: str, port: int = 0) -> ResolvedAddress:
@@ -17,6 +22,61 @@ def _address(ip: str, port: int = 0) -> ResolvedAddress:
         proto=socket.IPPROTO_TCP,
         sockaddr=(ip, port),
     )
+
+
+@pytest.fixture(autouse=True)
+def _reset_host_resolver_cache():
+    host_resolver.reset_host_resolver_cache()
+    yield
+    host_resolver.reset_host_resolver_cache()
+
+
+@asynccontextmanager
+async def _instances_server(instances):
+    async def handle_instances(request):
+        return web.json_response(instances)
+
+    app = web.Application()
+    app.router.add_get("/instances", handle_instances)
+    server = TestServer(app, host="127.0.0.1")
+    await server.start_server()
+    try:
+        yield server.port
+    finally:
+        await server.close()
+
+
+def _patch_refresh(monkeypatch, host, *, cached_instances=None, previous_registry=None):
+    from app.socketio_app import host_handlers
+
+    get_host_instances = AsyncMock(return_value=cached_instances or [])
+    set_host_instances = AsyncMock()
+    update_host_status = AsyncMock()
+    set_registry = AsyncMock()
+    monkeypatch.setattr(
+        gateway.host_db, "get_all_hosts", AsyncMock(return_value=[host])
+    )
+    monkeypatch.setattr(gateway.host_db, "update_host_status", update_host_status)
+    monkeypatch.setattr(
+        gateway.host_store, "get_disconnect_time", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(gateway.host_store, "set_host_instances", set_host_instances)
+    monkeypatch.setattr(
+        gateway.registry_store,
+        "get_registry",
+        AsyncMock(return_value=previous_registry),
+    )
+    monkeypatch.setattr(gateway.registry_store, "set_registry", set_registry)
+    monkeypatch.setattr(
+        host_handlers, "is_host_connected", AsyncMock(return_value=False)
+    )
+    monkeypatch.setattr(host_handlers, "get_host_instances", get_host_instances)
+    return {
+        "get_host_instances": get_host_instances,
+        "set_host_instances": set_host_instances,
+        "update_host_status": update_host_status,
+        "set_registry": set_registry,
+    }
 
 
 class _Writer:
@@ -409,3 +469,219 @@ async def test_probe_all_instances_marks_healthy_while_slow_probe_in_flight(
     ]
     assert writer.closed is True
     assert writer.waited is True
+
+
+@pytest.mark.anyio
+async def test_ensure_session_uses_isolated_hostname_resolver():
+    gw = gateway.OpenAIGateway()
+    try:
+        await gw._ensure_session()
+        session = gw.session
+        assert isinstance(session, aiohttp.ClientSession)
+        connector = session.connector
+        assert isinstance(connector, aiohttp.TCPConnector)
+        assert isinstance(getattr(connector, "_resolver", None), HostnameResolver)
+        assert connector.use_dns_cache is False
+
+        await gw._ensure_session()
+        assert gw.session is session
+    finally:
+        await gw.close()
+
+
+@pytest.mark.anyio
+async def test_refresh_model_registry_polls_through_isolated_resolver(monkeypatch):
+    instances = [
+        {
+            "id": "inst-resolved",
+            "status": "running",
+            "port": 3500,
+            "supported_endpoints": ["/v1/chat/completions", "/v1/models"],
+            "config": {
+                "alias": "model-resolved",
+                "api_key": "instance-key",
+                "backend_type": "llamacpp",
+            },
+        }
+    ]
+    async with _instances_server(instances) as port:
+        host = Host(
+            id="host-resolved",
+            name="Resolved Host",
+            url=f"http://probe-host.dc1.local:{port}",
+            api_key="host-key",
+            status=HostStatus.ONLINE,
+        )
+        lookup_calls = []
+
+        def fake_lookup(hostname, family):
+            lookup_calls.append((hostname, family))
+            return (_address("127.0.0.1"),)
+
+        monkeypatch.setattr(host_resolver, "_lookup_sync", fake_lookup)
+        mocks = _patch_refresh(monkeypatch, host, cached_instances=[])
+        gw = gateway.OpenAIGateway()
+        try:
+            await gw.refresh_model_registry()
+        finally:
+            await gw.close()
+
+        assert [call[0] for call in lookup_calls] == ["probe-host.dc1.local"]
+        mocks["set_host_instances"].assert_awaited_once()
+        mocks["update_host_status"].assert_awaited_once_with(
+            "host-resolved", HostStatus.ONLINE
+        )
+        mocks["set_registry"].assert_awaited_once()
+        registry = mocks["set_registry"].await_args.args[0]
+        assert list(registry) == ["model-resolved"]
+        assert registry["model-resolved"][0].instance_id == "inst-resolved"
+
+
+@pytest.mark.anyio
+async def test_refresh_negative_resolution_marks_offline_and_carries_forward(
+    monkeypatch,
+):
+    host = Host(
+        id="host-missing",
+        name="Missing Host",
+        url="http://missing.dc1.local:8001",
+        api_key="host-key",
+        status=HostStatus.ONLINE,
+    )
+    previous = {
+        "model-old": [
+            RegistryEntry(
+                host_id="host-missing",
+                instance_id="inst-old",
+                url="http://missing.dc1.local:3500",
+                api_key="key",
+                model_alias="model-old",
+            )
+        ]
+    }
+    lookup_calls = []
+
+    def fake_lookup(hostname, family):
+        lookup_calls.append(hostname)
+
+    monkeypatch.setattr(host_resolver, "_lookup_sync", fake_lookup)
+    mocks = _patch_refresh(
+        monkeypatch,
+        host,
+        cached_instances=[],
+        previous_registry=previous,
+    )
+    gw = gateway.OpenAIGateway()
+    try:
+        await gw.refresh_model_registry()
+    finally:
+        await gw.close()
+
+    assert lookup_calls == ["missing.dc1.local"]
+    mocks["set_host_instances"].assert_not_awaited()
+    mocks["update_host_status"].assert_awaited_once_with(
+        "host-missing", HostStatus.OFFLINE
+    )
+    mocks["set_registry"].assert_awaited_once()
+    registry = mocks["set_registry"].await_args.args[0]
+    assert [entry.instance_id for entry in registry["model-old"]] == ["inst-old"]
+
+
+@pytest.mark.anyio
+async def test_refresh_negative_resolution_uses_cached_instances_fallback(
+    monkeypatch,
+):
+    host = Host(
+        id="host-cached",
+        name="Cached Host",
+        url="http://missing.dc1.local:8001",
+        api_key="host-key",
+        status=HostStatus.ONLINE,
+    )
+    cached_instances = [
+        {
+            "id": "inst-cached",
+            "alias": "model-cached",
+            "status": "running",
+            "port": 3500,
+            "backend_type": "llamacpp",
+        }
+    ]
+    lookup_calls = []
+
+    def fake_lookup(hostname, family):
+        lookup_calls.append(hostname)
+
+    monkeypatch.setattr(host_resolver, "_lookup_sync", fake_lookup)
+    mocks = _patch_refresh(
+        monkeypatch,
+        host,
+        cached_instances=cached_instances,
+        previous_registry={},
+    )
+    gw = gateway.OpenAIGateway()
+    try:
+        await gw.refresh_model_registry()
+    finally:
+        await gw.close()
+
+    assert lookup_calls == ["missing.dc1.local"]
+    mocks["set_host_instances"].assert_not_awaited()
+    mocks["update_host_status"].assert_not_awaited()
+    mocks["set_registry"].assert_awaited_once()
+    registry = mocks["set_registry"].await_args.args[0]
+    assert list(registry) == ["model-cached"]
+    assert registry["model-cached"][0].instance_id == "inst-cached"
+
+
+@pytest.mark.anyio
+async def test_refresh_model_registry_ip_literal_skips_custom_resolver(monkeypatch):
+    instances = [
+        {
+            "id": "inst-literal",
+            "status": "running",
+            "port": 3500,
+            "config": {
+                "alias": "model-literal",
+                "api_key": "instance-key",
+                "backend_type": "llamacpp",
+            },
+        }
+    ]
+    async with _instances_server(instances) as port:
+        host = Host(
+            id="host-literal",
+            name="Literal Host",
+            url=f"http://127.0.0.1:{port}",
+            api_key="host-key",
+            status=HostStatus.ONLINE,
+        )
+        resolver_calls = []
+        original_resolve = HostnameResolver.resolve
+
+        async def spy_resolve(self, host, port=0, family=socket.AF_INET):
+            resolver_calls.append((host, port, family))
+            return await original_resolve(self, host, port, family)
+
+        lookup_calls = []
+
+        def fail_lookup(hostname, family):
+            lookup_calls.append((hostname, family))
+            raise AssertionError("IP literal must not trigger a resolver lookup")
+
+        monkeypatch.setattr(HostnameResolver, "resolve", spy_resolve)
+        monkeypatch.setattr(host_resolver, "_lookup_sync", fail_lookup)
+        mocks = _patch_refresh(monkeypatch, host, cached_instances=[])
+        gw = gateway.OpenAIGateway()
+        try:
+            await gw.refresh_model_registry()
+        finally:
+            await gw.close()
+
+        assert resolver_calls == []
+        assert lookup_calls == []
+        mocks["set_host_instances"].assert_awaited_once()
+        mocks["set_registry"].assert_awaited_once()
+        registry = mocks["set_registry"].await_args.args[0]
+        assert list(registry) == ["model-literal"]
+        assert registry["model-literal"][0].instance_id == "inst-literal"
