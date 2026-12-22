@@ -57,6 +57,7 @@ _LookupResult = tuple[ResolvedAddress, ...] | None
 _CacheEntry = tuple[float, _LookupResult]
 
 _cache: dict[tuple[str, int], _CacheEntry] = {}
+_inflight: dict[tuple[str, int], asyncio.Task[_LookupResult]] = {}
 _executor: ThreadPoolExecutor | None = None
 _executor_lock = threading.Lock()
 
@@ -87,8 +88,19 @@ atexit.register(shutdown_host_resolver)
 
 
 def reset_host_resolver_cache() -> None:
-    """Clear cached hostname results."""
+    """Clear cached hostname results and completed in-flight entries."""
     _cache.clear()
+    for key, task in list(_inflight.items()):
+        if task.done() and _inflight.get(key) is task:
+            _inflight.pop(key, None)
+
+
+def _drop_inflight(
+    key: tuple[str, int],
+    task: asyncio.Task[_LookupResult],
+) -> None:
+    if _inflight.get(key) is task:
+        _inflight.pop(key, None)
 
 
 def _prune_cache(now: float) -> None:
@@ -168,6 +180,38 @@ def _with_port(addresses: _LookupResult, port: int) -> list[ResolvedAddress]:
     return resolved
 
 
+async def _run_lookup(
+    key: tuple[str, int],
+    hostname: str,
+    family: int,
+    *,
+    cache_result: bool = True,
+) -> _LookupResult:
+    try:
+        loop = asyncio.get_running_loop()
+        try:
+            executor = _get_executor()
+            future = executor.submit(_lookup_sync, hostname, family)
+        except RuntimeError:
+            # Executor shutdown during graceful exit is not a DNS failure; do
+            # not poison the negative cache with a lifecycle error.
+            return None
+        try:
+            addresses = await asyncio.wrap_future(future, loop=loop)
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if future.cancelled() and (current is None or not current.cancelling()):
+                # Executor shutdown cancelled the queued future, not our task;
+                # treat it like the submit RuntimeError path above.
+                return None
+            raise
+    except Exception:  # noqa: BLE001 - resolver failure means unreachable probe
+        addresses = None
+    if cache_result:
+        _store_cache(key, addresses, _now())
+    return addresses
+
+
 async def resolve_host(
     hostname: str,
     port: int,
@@ -215,20 +259,18 @@ async def resolve_host(
                 return _with_port(cached_addresses, port)
             _cache.pop(key, None)
 
-    try:
-        loop = asyncio.get_running_loop()
-        addresses = await loop.run_in_executor(
-            _get_executor(),
-            _lookup_sync,
-            hostname,
-            family,
+    task = _inflight.get(key)
+    if task is not None and task.get_loop() is not asyncio.get_running_loop():
+        _inflight.pop(key, None)
+        task = None
+    if task is None:
+        task = asyncio.create_task(
+            _run_lookup(key, hostname, family, cache_result=not is_literal)
         )
-    except RuntimeError:
-        # Executor shutdown during graceful exit is not a DNS failure; do not
-        # poison the negative cache with a lifecycle error.
+        _inflight[key] = task
+        task.add_done_callback(lambda done, key=key: _drop_inflight(key, done))
+    try:
+        addresses = await asyncio.shield(task)
+    except Exception:  # noqa: BLE001 - keep probe path failure-safe
         return []
-    except Exception:  # noqa: BLE001 - resolver failure means unreachable probe
-        addresses = None
-    if not is_literal:
-        _store_cache(key, addresses, _now())
     return _with_port(addresses, port)

@@ -1,3 +1,5 @@
+import asyncio
+import concurrent.futures
 import socket
 import threading
 
@@ -16,11 +18,28 @@ def _address(ip: str, port: int = 0) -> ResolvedAddress:
     )
 
 
+async def _wait_for_inflight_cleanup() -> None:
+    for attempt in range(200):
+        if not host_resolver._inflight:
+            return
+        await asyncio.sleep(0 if attempt < 20 else 0.01)
+
+
+async def _finish_test_tasks(*tasks) -> None:
+    for task in tasks:
+        if not task.done():
+            task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+    await _wait_for_inflight_cleanup()
+
+
 @pytest.fixture(autouse=True)
 def _reset_host_resolver_state():
     host_resolver.reset_host_resolver_cache()
+    assert host_resolver._inflight == {}
     yield
     host_resolver.reset_host_resolver_cache()
+    assert host_resolver._inflight == {}
 
 
 @pytest.mark.anyio
@@ -410,6 +429,284 @@ def test_cache_ttl_and_bound_constants_are_pinned():
     assert host_resolver._MAX_CACHE_ENTRIES == 4096
 
 
+@pytest.mark.anyio
+async def test_resolve_host_deduplicates_concurrent_lookups(monkeypatch):
+    started = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    def lookup(hostname, family):
+        calls.append((hostname, family))
+        started.set()
+        assert release.wait(timeout=5)
+        return (_address("10.0.0.7"),)
+
+    monkeypatch.setattr(host_resolver, "_lookup_sync", lookup)
+
+    tasks = [
+        asyncio.create_task(resolve_host("gpu.dc1.local", 8000 + index))
+        for index in range(10)
+    ]
+    try:
+        for _ in range(500):
+            if started.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert started.is_set()
+        assert list(host_resolver._inflight) == [("gpu.dc1.local", 0)]
+        release.set()
+        results = await asyncio.gather(*tasks)
+        await _wait_for_inflight_cleanup()
+
+        assert calls == [("gpu.dc1.local", 0)]
+        assert [result[0].port for result in results] == [
+            8000 + index for index in range(10)
+        ]
+        assert host_resolver._inflight == {}
+    finally:
+        release.set()
+        await _finish_test_tasks(*tasks)
+
+
+@pytest.mark.anyio
+async def test_resolve_host_first_caller_cancellation_keeps_shared_lookup(monkeypatch):
+    started = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    def lookup(hostname, family):
+        calls.append((hostname, family))
+        started.set()
+        assert release.wait(timeout=5)
+        return (_address("10.0.0.7"),)
+
+    monkeypatch.setattr(host_resolver, "_lookup_sync", lookup)
+    first = asyncio.create_task(resolve_host("gpu.dc1.local", 8001))
+    second = None
+    key = ("gpu.dc1.local", 0)
+    try:
+        for _ in range(500):
+            if started.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert started.is_set()
+        shared = host_resolver._inflight[key]
+
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+
+        assert not shared.done()
+        assert host_resolver._inflight[key] is shared
+        second = asyncio.create_task(resolve_host("gpu.dc1.local", 9000))
+        await asyncio.sleep(0)
+        release.set()
+        result = await second
+        await _wait_for_inflight_cleanup()
+
+        assert calls == [("gpu.dc1.local", 0)]
+        assert result[0].sockaddr == ("10.0.0.7", 9000)
+        assert host_resolver._inflight == {}
+    finally:
+        release.set()
+        await _finish_test_tasks(first, *([second] if second is not None else []))
+
+
+@pytest.mark.anyio
+async def test_resolve_host_wait_for_timeout_keeps_shared_lookup(monkeypatch):
+    started = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    def lookup(hostname, family):
+        calls.append((hostname, family))
+        started.set()
+        assert release.wait(timeout=5)
+        return (_address("10.0.0.7"),)
+
+    monkeypatch.setattr(host_resolver, "_lookup_sync", lookup)
+    caller = asyncio.create_task(resolve_host("gpu.dc1.local", 8001))
+    second = None
+    key = ("gpu.dc1.local", 0)
+    try:
+        for _ in range(500):
+            if started.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert started.is_set()
+        shared = host_resolver._inflight[key]
+
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(caller, timeout=0.01)
+
+        assert not shared.done()
+        assert host_resolver._inflight[key] is shared
+        second = asyncio.create_task(resolve_host("gpu.dc1.local", 9000))
+        await asyncio.sleep(0)
+        release.set()
+        result = await second
+        await _wait_for_inflight_cleanup()
+
+        assert calls == [("gpu.dc1.local", 0)]
+        assert result[0].sockaddr == ("10.0.0.7", 9000)
+        assert host_resolver._inflight == {}
+    finally:
+        release.set()
+        await _finish_test_tasks(caller, *([second] if second is not None else []))
+
+
+@pytest.mark.anyio
+async def test_resolve_host_deduplicates_by_family(monkeypatch):
+    release = threading.Event()
+    calls = []
+
+    def lookup(hostname, family):
+        calls.append((hostname, family))
+        assert release.wait(timeout=5)
+        if family == socket.AF_INET6:
+            return (
+                ResolvedAddress(
+                    family=socket.AF_INET6,
+                    socktype=socket.SOCK_STREAM,
+                    proto=socket.IPPROTO_TCP,
+                    sockaddr=("2001:db8::1", 0, 0, 0),
+                ),
+            )
+        return (_address("10.0.0.7"),)
+
+    monkeypatch.setattr(host_resolver, "_lookup_sync", lookup)
+    ipv4 = asyncio.create_task(
+        resolve_host("gpu.dc1.local", 8001, family=socket.AF_INET)
+    )
+    ipv6 = asyncio.create_task(
+        resolve_host("gpu.dc1.local", 8002, family=socket.AF_INET6)
+    )
+    try:
+        for _ in range(500):
+            if len(calls) == 2:
+                break
+            await asyncio.sleep(0.01)
+        assert set(calls) == {
+            ("gpu.dc1.local", socket.AF_INET),
+            ("gpu.dc1.local", socket.AF_INET6),
+        }
+        assert set(host_resolver._inflight) == {
+            ("gpu.dc1.local", socket.AF_INET),
+            ("gpu.dc1.local", socket.AF_INET6),
+        }
+        release.set()
+        result_v4, result_v6 = await asyncio.gather(ipv4, ipv6)
+        await _wait_for_inflight_cleanup()
+
+        assert len(calls) == 2
+        assert result_v4[0].sockaddr == ("10.0.0.7", 8001)
+        assert result_v6[0].family == socket.AF_INET6
+        assert result_v6[0].sockaddr == ("2001:db8::1", 8002, 0, 0)
+        assert host_resolver._inflight == {}
+    finally:
+        release.set()
+        await _finish_test_tasks(ipv4, ipv6)
+
+
+def test_resolve_host_replaces_foreign_loop_inflight_task(monkeypatch):
+    calls = []
+
+    def lookup(hostname, family):
+        calls.append((hostname, family))
+        return (_address("10.0.0.7"),)
+
+    monkeypatch.setattr(host_resolver, "_lookup_sync", lookup)
+    foreign_loop = asyncio.new_event_loop()
+    try:
+        stale = foreign_loop.create_task(asyncio.sleep(0))
+        foreign_loop.run_until_complete(stale)
+    finally:
+        foreign_loop.close()
+    key = ("gpu.dc1.local", 0)
+    host_resolver._inflight[key] = stale
+
+    async def run_resolve():
+        result = await resolve_host("gpu.dc1.local", 8001)
+        await _wait_for_inflight_cleanup()
+        return result
+
+    result = asyncio.run(run_resolve())
+
+    assert calls == [("gpu.dc1.local", 0)]
+    assert result[0].sockaddr == ("10.0.0.7", 8001)
+    assert host_resolver._inflight == {}
+
+
+@pytest.mark.anyio
+async def test_resolve_host_caches_lookup_exception_as_negative_result(monkeypatch):
+    now = [1000.0]
+    calls = []
+    monkeypatch.setattr(host_resolver, "_now", lambda: now[0])
+
+    def lookup(hostname, family):
+        calls.append((hostname, family))
+        if len(calls) == 1:
+            raise RuntimeError("resolver exploded")
+        return (_address("10.0.0.7"),)
+
+    monkeypatch.setattr(host_resolver, "_lookup_sync", lookup)
+
+    assert await resolve_host("gpu.dc1.local", 8001) == []
+    await _wait_for_inflight_cleanup()
+    key = ("gpu.dc1.local", 0)
+    assert host_resolver._inflight == {}
+    assert host_resolver._cache[key][1] is None
+
+    assert await resolve_host("gpu.dc1.local", 8002) == []
+    assert len(calls) == 1
+
+    now[0] += host_resolver._FAILURE_TTL_S + 0.1
+    result = await resolve_host("gpu.dc1.local", 8003)
+    assert result[0].sockaddr == ("10.0.0.7", 8003)
+    assert len(calls) == 2
+
+
+@pytest.mark.anyio
+async def test_reset_host_resolver_cache_only_clears_finished_inflight():
+    key = ("gpu.dc1.local", 0)
+    gate = asyncio.Event()
+
+    async def pending():
+        await gate.wait()
+
+    task = asyncio.create_task(pending())
+    host_resolver._inflight[key] = task
+    try:
+        host_resolver.reset_host_resolver_cache()
+        assert host_resolver._inflight[key] is task
+
+        gate.set()
+        await task
+        host_resolver.reset_host_resolver_cache()
+        assert host_resolver._inflight == {}
+    finally:
+        host_resolver._inflight.pop(key, None)
+        if not task.done():
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+
+@pytest.mark.anyio
+async def test_drop_inflight_only_removes_matching_task():
+    key = ("gpu.dc1.local", 0)
+    first = asyncio.create_task(asyncio.sleep(0))
+    second = asyncio.create_task(asyncio.sleep(0))
+    await asyncio.gather(first, second)
+    host_resolver._inflight[key] = second
+
+    host_resolver._drop_inflight(key, first)
+    assert host_resolver._inflight[key] is second
+
+    host_resolver._drop_inflight(key, second)
+    assert host_resolver._inflight == {}
+
+
 class _ShutdownExecutor:
     def submit(self, *args, **kwargs):
         raise RuntimeError("cannot schedule new futures after shutdown")
@@ -421,6 +718,64 @@ async def test_resolve_host_does_not_cache_executor_shutdown(monkeypatch):
 
     assert await resolve_host("gpu.dc1.local", 8001) == []
     assert host_resolver._cache == {}
+
+
+class _QueuedExecutor:
+    def __init__(self):
+        self.future = concurrent.futures.Future()
+        self.submit_called = False
+
+    def submit(self, *args, **kwargs):
+        self.submit_called = True
+        return self.future
+
+
+@pytest.mark.anyio
+async def test_resolve_host_does_not_cache_executor_shutdown_cancellation(monkeypatch):
+    executor = _QueuedExecutor()
+    monkeypatch.setattr(host_resolver, "_get_executor", lambda: executor)
+    caller = asyncio.create_task(resolve_host("gpu.dc1.local", 8001))
+    try:
+        for _ in range(100):
+            if executor.submit_called:
+                break
+            await asyncio.sleep(0)
+        assert executor.submit_called
+        await asyncio.sleep(0)
+        executor.future.cancel()
+        assert await caller == []
+        await _wait_for_inflight_cleanup()
+
+        assert host_resolver._inflight == {}
+        assert host_resolver._cache == {}
+    finally:
+        if not executor.future.done():
+            executor.future.cancel()
+        await _finish_test_tasks(caller)
+
+
+@pytest.mark.anyio
+async def test_run_lookup_propagates_task_cancellation(monkeypatch):
+    executor = _QueuedExecutor()
+    monkeypatch.setattr(host_resolver, "_get_executor", lambda: executor)
+    task = asyncio.create_task(
+        host_resolver._run_lookup(("gpu.dc1.local", 0), "gpu.dc1.local", 0)
+    )
+    try:
+        for _ in range(100):
+            if executor.submit_called:
+                break
+            await asyncio.sleep(0)
+        assert executor.submit_called
+        await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert host_resolver._cache == {}
+    finally:
+        if not executor.future.done():
+            executor.future.cancel()
+        await _finish_test_tasks(task)
 
 
 def test_lookup_sync_calls_getaddrinfo_and_dedupes_preserving_order(monkeypatch):
