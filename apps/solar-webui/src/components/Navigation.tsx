@@ -35,6 +35,7 @@ const NAV_ITEMS: NavItemDef[] = [
     isActive: (p) => p.startsWith('/virtual-models'),
   },
   { to: '/resources', icon: <Gauge size={18} />, label: 'Resources', isActive: (p) => p === '/resources' },
+  { to: '/concurrency', icon: <Gauge size={18} />, label: 'Concurrency', isActive: (p) => p === '/concurrency' },
   { to: '/endpoints', icon: <Key size={18} />, label: 'Endpoints', isActive: (p) => p === '/endpoints' },
   { to: '/catalog', icon: <Database size={18} />, label: 'Catalog', isActive: (p) => p === '/catalog' },
   { to: '/storage', icon: <HardDrive size={18} />, label: 'Storage', isActive: (p) => p === '/storage' },

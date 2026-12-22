@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import solarClient from '@/api/client';
 import type { ApiEndpoint, ApiKey, ConcurrencyGroup } from '@/api/types';
+import { ModelAliasInput } from '../concurrency/ModelAliasInput';
 import { useModelScopePreview } from './modelScope';
 
 /** Keep the inherited-scope hint from growing taller than the form. */
@@ -101,6 +102,7 @@ export function ApiKeyFormModal({
   const [overrideRows, setOverrideRows] = useState<OverrideRow[]>(() =>
     overridesToRows(editingKey?.concurrency_overrides),
   );
+  const [modelAliases, setModelAliases] = useState<string[]>([]);
   const [groupsLoading, setGroupsLoading] = useState(!isRotating);
   const [groupsError, setGroupsError] = useState<string | null>(null);
 
@@ -131,6 +133,15 @@ export function ApiKeyFormModal({
       })
       .finally(() => {
         if (!cancelled) setGroupsLoading(false);
+      });
+    solarClient
+      .getConcurrencyLoad()
+      .then((data) => {
+        if (cancelled) return;
+        setModelAliases(Array.isArray(data?.models) ? data.models.map((model) => model.alias).filter(Boolean) : []);
+      })
+      .catch(() => {
+        if (!cancelled) setModelAliases([]);
       });
     return () => {
       cancelled = true;
@@ -383,19 +394,18 @@ export function ApiKeyFormModal({
                       <div className="space-y-2">
                         {overrideRows.map((row, index) => (
                           <div key={index} className="flex items-center gap-2">
-                            <input
-                              type="text"
+                            <ModelAliasInput
                               value={row.alias}
-                              onChange={(e) => updateOverrideRow(index, { alias: e.target.value })}
+                              onChange={(value) => updateOverrideRow(index, { alias: value })}
+                              suggestions={modelAliases}
                               placeholder="Model alias"
-                              aria-label={`Override model ${index + 1}`}
-                              className="min-w-0 flex-1 px-3 py-2 bg-nord-2 border border-nord-3 text-nord-6 placeholder-nord-4 placeholder:opacity-60 rounded-md focus:outline-none focus:ring-2 focus:ring-nord-10"
+                              ariaLabel={`Override model ${index + 1}`}
                             />
                             <input
                               type="number"
                               value={row.limit}
                               onChange={(e) => updateOverrideRow(index, { limit: e.target.value })}
-                              placeholder="No limit"
+                              placeholder="Limit"
                               aria-label={`Override limit ${index + 1}`}
                               className="w-24 px-3 py-2 bg-nord-2 border border-nord-3 text-nord-6 placeholder-nord-4 placeholder:opacity-60 rounded-md focus:outline-none focus:ring-2 focus:ring-nord-10"
                             />
