@@ -78,16 +78,36 @@ def get_runner_for_config(config) -> BackendRunner:
         BackendType.HUGGINGFACE_EMBEDDING,
         BackendType.HUGGINGFACE_VISION,
         BackendType.HUGGINGFACE_AUDIO,
+        BackendType.HUGGINGFACE_DECISION,
         "huggingface_causal",
         "huggingface_classification",
         "huggingface_embedding",
         "huggingface_vision",
         "huggingface_audio",
+        "huggingface_decision",
     ):
         return HuggingFaceRunner()
     else:
         # Default to llama.cpp for backward compatibility
         return LlamaCppRunner()
+
+
+def resolve_supported_endpoints(runner: BackendRunner, config: Any) -> list[str]:
+    """Return the endpoints a runner advertises for an instance config.
+
+    llama.cpp declares a ``model_type``; the HuggingFace and GGML audio configs
+    declare a ``backend_type``, which is the value their shared contract takes.
+    """
+    if hasattr(runner, "get_supported_endpoints_for_model_type"):
+        model_type = getattr(config, "model_type", None)
+        if model_type is None:
+            model_type = getattr(config, "backend_type", "llamacpp")
+        return runner.get_supported_endpoints_for_model_type(model_type)
+    if hasattr(runner, "get_supported_endpoints_for_type"):
+        return runner.get_supported_endpoints_for_type(
+            getattr(config, "backend_type", "llamacpp")
+        )
+    return runner.get_supported_endpoints()
 
 
 class ProcessManager:
@@ -775,23 +795,9 @@ class ProcessManager:
         instance.status = InstanceStatus.STARTING
         instance.error_message = None
 
-        if hasattr(runner, "get_supported_endpoints_for_model_type"):
-            # llama.cpp declares a model_type; the HuggingFace and GGML audio
-            # configs declare a backend_type, which is the value their shared
-            # contract takes.
-            model_type = getattr(instance.config, "model_type", None)
-            if model_type is None:
-                model_type = getattr(instance.config, "backend_type", "llamacpp")
-            instance.supported_endpoints = (
-                runner.get_supported_endpoints_for_model_type(model_type)
-            )
-        elif hasattr(runner, "get_supported_endpoints_for_type"):
-            backend_type = getattr(instance.config, "backend_type", "llamacpp")
-            instance.supported_endpoints = runner.get_supported_endpoints_for_type(
-                backend_type
-            )
-        else:
-            instance.supported_endpoints = runner.get_supported_endpoints()
+        instance.supported_endpoints = resolve_supported_endpoints(
+            runner, instance.config
+        )
 
         instance.served_model_name = runner.get_served_model_name(instance.config)
         instance.capabilities = capabilities_for_config(instance.config)
@@ -1126,21 +1132,7 @@ class ProcessManager:
 
         runner = get_runner_for_config(config)
 
-        if hasattr(runner, "get_supported_endpoints_for_model_type"):
-            # llama.cpp declares a model_type; the HuggingFace and GGML audio
-            # configs declare a backend_type, which is the value their shared
-            # contract takes.
-            model_type = getattr(config, "model_type", None)
-            if model_type is None:
-                model_type = getattr(config, "backend_type", "llamacpp")
-            supported_endpoints = runner.get_supported_endpoints_for_model_type(
-                model_type
-            )
-        elif hasattr(runner, "get_supported_endpoints_for_type"):
-            backend_type = getattr(config, "backend_type", "llamacpp")
-            supported_endpoints = runner.get_supported_endpoints_for_type(backend_type)
-        else:
-            supported_endpoints = runner.get_supported_endpoints()
+        supported_endpoints = resolve_supported_endpoints(runner, config)
 
         instance = Instance(
             id=instance_id,

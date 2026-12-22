@@ -9,6 +9,7 @@ from app.database.logs import classify_request_type
     ("endpoint", "expected"),
     [
         ("/v1/audio/transcriptions", "transcription"),
+        ("/v1/systemone", "decision"),
         ("/v1/chat/completions", "chat"),
         ("/v1/completions", "completion"),
         ("/v1/embeddings", "embedding"),

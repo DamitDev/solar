@@ -28,6 +28,7 @@ import {
   HardDrive,
   MemoryStick,
   AudioLines,
+  Scale,
 } from 'lucide-react';
 import { useSortable } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
@@ -83,6 +84,8 @@ const CategoryIcon = ({ category, size = 14 }: { category: ModelCategory; size?:
       return <Search size={size} />;
     case 'transcription':
       return <AudioLines size={size} />;
+    case 'decision':
+      return <Scale size={size} />;
     default:
       return <Brain size={size} />;
   }
@@ -100,6 +103,8 @@ const getCategoryLabel = (category: ModelCategory): string => {
       return 'Reranker';
     case 'transcription':
       return 'Transcription';
+    case 'decision':
+      return 'Decision';
     default:
       return category;
   }
@@ -135,7 +140,7 @@ function SortableInstanceCard({
   };
 
   return (
-    <div ref={setNodeRef} style={style} {...attributes}>
+    <div ref={setNodeRef} style={style} {...attributes} className="h-full">
       <InstanceCard
         instance={instance}
         hostId={hostId}
@@ -206,6 +211,7 @@ export function HostCard({
       embedding: { total: 0, running: 0 },
       reranker: { total: 0, running: 0 },
       transcription: { total: 0, running: 0 },
+      decision: { total: 0, running: 0 },
     };
 
     for (const instance of host.instances) {
@@ -309,6 +315,7 @@ export function HostCard({
                         category === 'embedding' && 'bg-nord-15 bg-opacity-30 text-nord-15',
                         category === 'reranker' && 'bg-nord-12 bg-opacity-30 text-nord-12',
                         category === 'transcription' && 'bg-nord-8 bg-opacity-30 text-nord-8',
+                        category === 'decision' && 'bg-nord-6 bg-opacity-30 text-nord-6',
                       )}
                       title={`${getCategoryLabel(category)}: ${running}/${total}`}
                     >

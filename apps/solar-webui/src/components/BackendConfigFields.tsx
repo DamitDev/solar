@@ -79,10 +79,12 @@ function getInitialSelection(value: Record<string, any>): { primary: PrimaryBack
   if (backendType === 'huggingface_embedding') return { primary: 'huggingface', mode: 'embedding' };
   if (backendType === 'huggingface_vision') return { primary: 'huggingface', mode: 'causal' };
   if (backendType === 'huggingface_audio') return { primary: 'huggingface', mode: 'audio' };
+  if (backendType === 'huggingface_decision') return { primary: 'huggingface', mode: 'decision' };
   if (backendType === 'whispercpp') return { primary: 'whispercpp', mode: '' };
   if (backendType === 'nemospeech') return { primary: 'nemospeech', mode: '' };
   const modelType = value?.model_type;
-  if (modelType === 'embedding' || modelType === 'reranker') return { primary: 'llamacpp', mode: modelType };
+  if (modelType === 'embedding' || modelType === 'reranker' || modelType === 'decision')
+    return { primary: 'llamacpp', mode: modelType };
   return { primary: 'llamacpp', mode: 'llm' };
 }
 
@@ -130,7 +132,32 @@ export function BackendConfigFields({
     } else {
       setHuggingFaceMode(mode as HuggingFaceMode);
     }
-    onChange(getDefaultConfig(primaryBackend, mode, forIntent));
+    // Switching modes on the same backend keeps the model identity (and the
+    // alias an instance will be served under); mode-specific settings reset to
+    // that mode's defaults. Switching the backend itself still clears them
+    // because the backends' input sets differ.
+    const preserved: Record<string, any> = {};
+    const identityFields =
+      primaryBackend === 'huggingface'
+        ? ['model_id', 'model_source', 'file_filters', 'alias']
+        : [
+            'model',
+            'model_source',
+            'model_file',
+            'file_filters',
+            'alias',
+            // Shared by the two projector-rendering llama.cpp modes (llm and
+            // decision): stripEmptyOptionalFields drops them at submit for
+            // the modes that reject them.
+            'mmproj',
+            'mmproj_offload',
+          ];
+    for (const field of identityFields) {
+      if (field in value && value[field] !== undefined) {
+        preserved[field] = value[field];
+      }
+    }
+    onChange({ ...getDefaultConfig(primaryBackend, mode, forIntent), ...preserved });
     setLabelsInput('');
   };
 
@@ -512,8 +539,8 @@ export function BackendConfigFields({
                 </div>
               )}
 
-              {/* Multimodal projector (vision) — LLM only */}
-              {llamaCppMode === 'llm' && (
+              {/* Multimodal projector (vision / decision images) — LLM and decision */}
+              {(llamaCppMode === 'llm' || llamaCppMode === 'decision') && (
                 <div className="md:col-span-2">
                   <label className="block text-sm font-medium text-nord-4 mb-1">Multimodal projector (Optional)</label>
                   <input
@@ -525,15 +552,15 @@ export function BackendConfigFields({
                     className="w-full px-3 py-2 bg-nord-2 border border-nord-3 text-nord-6 placeholder-nord-4 placeholder:opacity-60 rounded-md focus:ring-2 focus:ring-nord-10 focus:border-transparent"
                   />
                   <p className="text-xs text-nord-4 mt-1">
-                    Passed to llama-server as <code>--mmproj</code> for vision-capable models. A bare filename or glob
-                    is resolved in the model directory, same as the model file.
+                    Passed to llama-server as <code>--mmproj</code> for vision-capable models and image-capable decision
+                    models. A bare filename or glob is resolved in the model directory, same as the model file.
                   </p>
                   {fieldError('backend.mmproj')}
                 </div>
               )}
 
               {/* Multimodal projector GPU offload — only when mmproj is set */}
-              {llamaCppMode === 'llm' && value.mmproj && (
+              {(llamaCppMode === 'llm' || llamaCppMode === 'decision') && value.mmproj && (
                 <div className="md:col-span-2">
                   <label className="block text-sm font-medium text-nord-4 mb-1">Projector GPU Offload</label>
                   <select
@@ -1371,9 +1398,9 @@ export function BackendConfigFields({
                 </select>
               </div>
 
-              {/* Max Length — audio models chunk instead of truncating */}
-              {huggingFaceMode !== 'audio' && (
-                <div>
+              {/* Max Length — audio models chunk instead of truncating, decision models have none */}
+              {huggingFaceMode !== 'audio' && huggingFaceMode !== 'decision' && (
+                <div key="max-length">
                   <label className="block text-sm font-medium text-nord-4 mb-1">Max Length</label>
                   <input
                     type="number"
@@ -1383,6 +1410,27 @@ export function BackendConfigFields({
                     min="1"
                     className="w-full px-3 py-2 bg-nord-2 border border-nord-3 text-nord-6 placeholder-nord-4 placeholder:opacity-60 rounded-md focus:ring-2 focus:ring-nord-10 focus:border-transparent"
                   />
+                </div>
+              )}
+
+              {/* Decision-specific: optional decision.json override */}
+              {huggingFaceMode === 'decision' && (
+                <div key="decision-config" className="md:col-span-2">
+                  <label className="block text-sm font-medium text-nord-4 mb-1">Decision config (Optional)</label>
+                  <input
+                    type="text"
+                    name="decision_config"
+                    value={value.decision_config || ''}
+                    onChange={handleChange}
+                    placeholder="decision.json or /path/to/decision.json"
+                    className="w-full px-3 py-2 bg-nord-2 border border-nord-3 text-nord-6 placeholder-nord-4 placeholder:opacity-60 rounded-md focus:ring-2 focus:ring-nord-10 focus:border-transparent font-mono text-sm"
+                  />
+                  <p className="text-xs text-nord-4 mt-1">
+                    Optional path passed as <code>--decision-config</code>. A relative name resolves only inside a local
+                    model directory, so a HuggingFace repo id needs an absolute path. When unset the model repo&apos;s
+                    own <code>decision.json</code> / <code>decision_template.jinja</code> is used.
+                  </p>
+                  {fieldError('backend.decision_config')}
                 </div>
               )}
 

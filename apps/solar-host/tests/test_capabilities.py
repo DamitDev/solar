@@ -173,3 +173,20 @@ def test_the_three_audio_backends_report_transcription() -> None:
         HuggingFaceAudioConfig(alias="whisper-hu", model_id="/tmp/m"),
     ):
         assert capabilities_for_config(config) == ["transcription"]
+
+
+def test_a_huggingface_decision_instance_reports_the_decision_capability() -> None:
+    with TestClient(app, raise_server_exceptions=True) as client:
+        resp = client.post(
+            "/instances",
+            headers={"X-API-Key": API_KEY},
+            json={
+                "config": {
+                    "backend_type": "huggingface_decision",
+                    "model_id": "/tmp/decision",
+                    "alias": "decision:demo",
+                }
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["instance"]["capabilities"] == ["decision"]

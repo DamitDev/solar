@@ -302,3 +302,64 @@ class HuggingFaceAudioConfig(BaseModel):
     port: int | None = Field(
         default=None, description="Port (auto-assigned if not specified)"
     )
+
+
+class HuggingFaceDecisionConfig(BaseModel):
+    """Configuration for a HuggingFace decision-model instance.
+
+    Serves Transformers' decision pipeline behind ``POST /v1/systemone``. The
+    model repo carries its own ``decision.json`` and ``decision_template.jinja``;
+    ``decision_config`` overrides the path to the config file.
+
+    Note: api_key is NOT a config parameter - instances always use the host's API key.
+    """
+
+    model_config = ConfigDict(protected_namespaces=())
+
+    @model_validator(mode="before")
+    @classmethod
+    def strip_api_key(cls, data: Any) -> Any:
+        return _strip_api_key(data)
+
+    backend_type: Literal["huggingface_decision"] = Field(
+        default="huggingface_decision", description="Backend type identifier"
+    )
+    model_source: str | None = Field(
+        default=None, description="Model source URI (e.g. local://model_dir)"
+    )
+    model_id: str | None = Field(
+        default=None,
+        description="HuggingFace model ID or local path of a decision model",
+    )
+    file_filters: list[str] | None = Field(
+        default=None,
+        description=_FILE_FILTERS_DESCRIPTION,
+    )
+
+    @model_validator(mode="after")
+    def check_model_id_or_source(self) -> "HuggingFaceDecisionConfig":
+        if not self.model_id and not self.model_source:
+            raise ValueError("Either 'model_id' or 'model_source' must be provided")
+        return self
+
+    alias: str = Field(..., description="Model alias (e.g., decision:typesafe)")
+    device: str = Field(
+        default="auto", description="Device to run on: auto, cuda, mps (Mac), cpu"
+    )
+    dtype: str = Field(
+        default="auto", description="Data type: auto, float16, bfloat16, float32"
+    )
+    trust_remote_code: bool = Field(
+        default=False, description="Whether to trust remote code from HuggingFace"
+    )
+    decision_config: str | None = Field(
+        default=None,
+        description=(
+            "Optional path to a decision.json override; when unset the pipeline "
+            "reads the model repo's own decision.json / decision_template.jinja"
+        ),
+    )
+    host: str = Field(default="0.0.0.0", description="Host to bind to")
+    port: int | None = Field(
+        default=None, description="Port (auto-assigned if not specified)"
+    )

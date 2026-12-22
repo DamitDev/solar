@@ -1800,6 +1800,19 @@ class TestFieldOwnership:
                 {"backend_type": "huggingface_audio", "max_length": 128}
             )
         ] == ["backend.max_length"]
+        # Decision configs likewise have no max_length and own decision_config.
+        assert BACKEND_FIELD_OWNERS["huggingface_decision"] == {
+            "device",
+            "dtype",
+            "trust_remote_code",
+            "decision_config",
+        }
+        assert [
+            e["field"]
+            for e in _validate_backend_field_ownership(
+                {"backend_type": "huggingface_decision", "max_length": 128}
+            )
+        ] == ["backend.max_length"]
         assert BACKEND_FIELD_OWNERS["sglang"] == {
             # Shared with huggingface — ownership is many-to-many.
             "dtype",
