@@ -13,7 +13,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 from sqlalchemy import delete, func, select, update
 
-from .api_keys import ApiKey
+from .api_keys import ApiKey, api_key_from_row
 from .connection import get_session_factory, isolated_db_op
 from .tables import ApiEndpointRow, ApiKeyRow, GatewayRequestRow
 
@@ -106,17 +106,7 @@ class EndpointDB:
             endpoint_row, key_row = row
             return (
                 self._row_to_endpoint(endpoint_row),
-                ApiKey(
-                    id=str(key_row.id),
-                    endpoint_id=str(key_row.endpoint_id),
-                    name=key_row.name,
-                    key=key_row.key,
-                    description=key_row.description,
-                    enabled=key_row.enabled,
-                    last_used_at=key_row.last_used_at,
-                    created_at=key_row.created_at,
-                    updated_at=key_row.updated_at,
-                ),
+                api_key_from_row(key_row),
             )
 
     @isolated_db_op

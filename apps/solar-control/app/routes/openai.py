@@ -38,6 +38,12 @@ from app.models import (
     TranscriptionRequest,
 )
 from app.services.client_ip import resolve_client_ip
+from app.services.concurrency_limit import (
+    LEASE_UNSET,
+    ConcurrencyLease,
+    ConcurrencyLimitError,
+    LeaseUnset,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/v1", tags=["openai"])
@@ -103,6 +109,35 @@ def _raise_virtual_unavailable(exc: VirtualModelUnavailableError):
     )
 
 
+def _raise_concurrency_limit(exc: ConcurrencyLimitError):
+    """OpenAI-shaped 429 for a concurrency denial, with Retry-After."""
+    raise HTTPException(
+        status_code=429,
+        detail={
+            "message": str(exc),
+            "type": "rate_limit_error",
+            "param": None,
+            "code": "rate_limit_exceeded",
+        },
+        headers={"Retry-After": "1"},
+    )
+
+
+class _LeaseStreamingResponse(StreamingResponse):
+    """Streaming response that releases its concurrency lease on every exit."""
+
+    def __init__(self, content, *, lease: ConcurrencyLease | None = None):
+        super().__init__(content, media_type="text/event-stream")
+        self._lease = lease
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            if self._lease is not None:
+                await self._lease.release()
+
+
 def _safe_stream(
     model: str,
     endpoint: str,
@@ -112,8 +147,11 @@ def _safe_stream(
     model_patterns: list[str] | None,
     api_key_id: str | None = None,
     api_key_name: str | None = None,
+    lease: ConcurrencyLease | None | LeaseUnset = LEASE_UNSET,
 ):
     """Wrap gateway.stream_request so client disconnects emit a proper error event."""
+
+    release_lease = lease if isinstance(lease, ConcurrencyLease) else None
 
     async def generator():
         stream = gateway.stream_request(
@@ -125,6 +163,7 @@ def _safe_stream(
             model_patterns=model_patterns,
             api_key_id=api_key_id,
             api_key_name=api_key_name,
+            lease=lease,
         )
         try:
             async for chunk in stream:
@@ -144,9 +183,13 @@ def _safe_stream(
             payload = json.dumps({"error": str(e)})
             yield f"data: {payload}\n\n".encode()
         finally:
-            await stream.aclose()
+            try:
+                await stream.aclose()
+            finally:
+                if release_lease is not None:
+                    await release_lease.release()
 
-    return StreamingResponse(generator(), media_type="text/event-stream")
+    return _LeaseStreamingResponse(generator(), lease=release_lease)
 
 
 def _transcription_error(
@@ -256,6 +299,8 @@ async def audio_transcriptions(request: Request):
                 media_type=result.content_type,
             )
         return result
+    except ConcurrencyLimitError as exc:
+        _raise_concurrency_limit(exc)
     except VirtualModelUnavailableError as exc:
         _raise_virtual_unavailable(exc)
     except UpstreamServiceError as exc:
@@ -304,6 +349,12 @@ async def chat_completions(request: ChatCompletionRequest, client: Request):
         request_data = request.model_dump(exclude_none=True)
 
         if request.stream:
+            lease = await gateway.admit(
+                request.model,
+                model_patterns=model_patterns,
+                api_key_id=api_key_id,
+                api_key_name=api_key_name,
+            )
             return _safe_stream(
                 request.model,
                 "/v1/chat/completions",
@@ -313,6 +364,7 @@ async def chat_completions(request: ChatCompletionRequest, client: Request):
                 model_patterns,
                 api_key_id,
                 api_key_name,
+                lease=lease,
             )
         else:
             response = await gateway.route_request(
@@ -326,6 +378,8 @@ async def chat_completions(request: ChatCompletionRequest, client: Request):
                 api_key_name=api_key_name,
             )
             return response
+    except ConcurrencyLimitError as exc:
+        _raise_concurrency_limit(exc)
     except VirtualModelUnavailableError as exc:
         _raise_virtual_unavailable(exc)
     except ValueError:
@@ -344,6 +398,12 @@ async def completions(request: CompletionRequest, client: Request):
         request_data = request.model_dump(exclude_none=True)
 
         if request.stream:
+            lease = await gateway.admit(
+                request.model,
+                model_patterns=model_patterns,
+                api_key_id=api_key_id,
+                api_key_name=api_key_name,
+            )
             return _safe_stream(
                 request.model,
                 "/v1/completions",
@@ -353,6 +413,7 @@ async def completions(request: CompletionRequest, client: Request):
                 model_patterns,
                 api_key_id,
                 api_key_name,
+                lease=lease,
             )
         else:
             response = await gateway.route_request(
@@ -366,6 +427,8 @@ async def completions(request: CompletionRequest, client: Request):
                 api_key_name=api_key_name,
             )
             return response
+    except ConcurrencyLimitError as exc:
+        _raise_concurrency_limit(exc)
     except VirtualModelUnavailableError as exc:
         _raise_virtual_unavailable(exc)
     except ValueError:
@@ -394,6 +457,8 @@ async def classify(request: ClassifyRequest, client: Request):
             api_key_name=api_key_name,
         )
         return response
+    except ConcurrencyLimitError as exc:
+        _raise_concurrency_limit(exc)
     except VirtualModelUnavailableError as exc:
         _raise_virtual_unavailable(exc)
     except ValueError:
@@ -422,6 +487,8 @@ async def embeddings(request: EmbeddingRequest, client: Request):
             api_key_name=api_key_name,
         )
         return response
+    except ConcurrencyLimitError as exc:
+        _raise_concurrency_limit(exc)
     except VirtualModelUnavailableError as exc:
         _raise_virtual_unavailable(exc)
     except ValueError:
@@ -450,6 +517,8 @@ async def rerank(request: RerankRequest, client: Request):
             api_key_name=api_key_name,
         )
         return response
+    except ConcurrencyLimitError as exc:
+        _raise_concurrency_limit(exc)
     except VirtualModelUnavailableError as exc:
         _raise_virtual_unavailable(exc)
     except ValueError:
