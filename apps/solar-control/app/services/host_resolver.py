@@ -18,6 +18,7 @@ import atexit
 import ipaddress
 import socket
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
@@ -25,6 +26,13 @@ from typing import Any
 # Large enough for a fleet's distinct probe hostnames, small enough that a DNS
 # outage cannot create unbounded threads.
 _EXECUTOR_WORKERS = 8
+
+# Repeated health probes and registry polls reuse results for the success TTL;
+# failures get a shorter TTL so a recovered host is re-tried promptly.
+_SUCCESS_TTL_S = 30.0
+_FAILURE_TTL_S = 15.0
+_MAX_CACHE_ENTRIES = 4096
+_now = time.monotonic
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,7 +54,9 @@ class ResolvedAddress:
 
 
 _LookupResult = tuple[ResolvedAddress, ...] | None
+_CacheEntry = tuple[float, _LookupResult]
 
+_cache: dict[tuple[str, int], _CacheEntry] = {}
 _executor: ThreadPoolExecutor | None = None
 _executor_lock = threading.Lock()
 
@@ -74,6 +84,35 @@ def shutdown_host_resolver() -> None:
 
 
 atexit.register(shutdown_host_resolver)
+
+
+def reset_host_resolver_cache() -> None:
+    """Clear cached hostname results."""
+    _cache.clear()
+
+
+def _prune_cache(now: float) -> None:
+    expired = [
+        key for key, (expires_at, _addresses) in _cache.items() if expires_at <= now
+    ]
+    for key in expired:
+        _cache.pop(key, None)
+    while len(_cache) > _MAX_CACHE_ENTRIES:
+        oldest = next(iter(_cache), None)
+        if oldest is None:
+            return
+        _cache.pop(oldest)
+
+
+def _store_cache(
+    key: tuple[str, int],
+    addresses: _LookupResult,
+    now: float,
+) -> None:
+    ttl = _SUCCESS_TTL_S if addresses else _FAILURE_TTL_S
+    _cache.pop(key, None)
+    _cache[key] = (now + ttl, addresses)
+    _prune_cache(now)
 
 
 def _lookup_sync(hostname: str, family: int) -> _LookupResult:
@@ -165,6 +204,17 @@ async def resolve_host(
             )
         ]
 
+    is_literal = literal is not None
+    key = (hostname, family)
+    if not is_literal:
+        now = _now()
+        cached = _cache.get(key)
+        if cached is not None:
+            expires_at, cached_addresses = cached
+            if now < expires_at:
+                return _with_port(cached_addresses, port)
+            _cache.pop(key, None)
+
     try:
         loop = asyncio.get_running_loop()
         addresses = await loop.run_in_executor(
@@ -173,6 +223,12 @@ async def resolve_host(
             hostname,
             family,
         )
+    except RuntimeError:
+        # Executor shutdown during graceful exit is not a DNS failure; do not
+        # poison the negative cache with a lifecycle error.
+        return []
     except Exception:  # noqa: BLE001 - resolver failure means unreachable probe
         addresses = None
+    if not is_literal:
+        _store_cache(key, addresses, _now())
     return _with_port(addresses, port)

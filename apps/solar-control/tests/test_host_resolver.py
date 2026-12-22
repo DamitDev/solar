@@ -16,6 +16,13 @@ def _address(ip: str, port: int = 0) -> ResolvedAddress:
     )
 
 
+@pytest.fixture(autouse=True)
+def _reset_host_resolver_state():
+    host_resolver.reset_host_resolver_cache()
+    yield
+    host_resolver.reset_host_resolver_cache()
+
+
 @pytest.mark.anyio
 async def test_resolve_host_ipv4_literal_skips_executor(monkeypatch):
     def fail(*args, **kwargs):
@@ -115,9 +122,12 @@ async def test_resolve_host_scoped_ipv6_literal_uses_lookup(monkeypatch):
     monkeypatch.setattr(host_resolver, "_lookup_sync", lookup)
 
     result = await resolve_host("fe80::1%eth0", 8001)
+    second = await resolve_host("fe80::1%eth0", 8002)
 
-    assert lookup_calls == [("fe80::1%eth0", 0)]
+    assert lookup_calls == [("fe80::1%eth0", 0), ("fe80::1%eth0", 0)]
     assert result[0].sockaddr == ("fe80::1", 8001, 0, 1)
+    assert second[0].sockaddr == ("fe80::1", 8002, 0, 1)
+    assert host_resolver._cache == {}
 
 
 @pytest.mark.anyio
@@ -228,6 +238,189 @@ async def test_resolve_host_returns_empty_list_on_lookup_exception(monkeypatch):
     monkeypatch.setattr(host_resolver, "_lookup_sync", lookup)
 
     assert await resolve_host("gpu.dc1.local", 8001) == []
+
+
+@pytest.mark.anyio
+async def test_resolve_host_caches_success_across_instance_ports(monkeypatch):
+    calls = []
+
+    def lookup(hostname, family):
+        calls.append((hostname, family))
+        return (_address("10.0.0.7"),)
+
+    monkeypatch.setattr(host_resolver, "_lookup_sync", lookup)
+
+    first = await resolve_host("gpu.dc1.local", 8001)
+    assert host_resolver._cache[("gpu.dc1.local", 0)][1] == (_address("10.0.0.7"),)
+    second = await resolve_host("gpu.dc1.local", 9000)
+
+    assert calls == [("gpu.dc1.local", 0)]
+    assert host_resolver._cache[("gpu.dc1.local", 0)][1] == (_address("10.0.0.7"),)
+    assert first[0].sockaddr == ("10.0.0.7", 8001)
+    assert second[0].sockaddr == ("10.0.0.7", 9000)
+
+
+@pytest.mark.anyio
+async def test_resolve_host_caches_negative_result_until_failure_ttl(monkeypatch):
+    now = [1000.0]
+    calls = []
+    monkeypatch.setattr(host_resolver, "_now", lambda: now[0])
+
+    def lookup(hostname, family):
+        calls.append((hostname, family))
+        if len(calls) == 1:
+            return None
+        return (_address("10.0.0.7"),)
+
+    monkeypatch.setattr(host_resolver, "_lookup_sync", lookup)
+
+    assert await resolve_host("gpu.dc1.local", 8001) == []
+    assert calls == [("gpu.dc1.local", 0)]
+
+    now[0] += host_resolver._FAILURE_TTL_S - 0.1
+    assert await resolve_host("gpu.dc1.local", 8001) == []
+    assert len(calls) == 1
+
+    now[0] += 0.2
+    result = await resolve_host("gpu.dc1.local", 8001)
+    assert result[0].sockaddr == ("10.0.0.7", 8001)
+    assert len(calls) == 2
+
+
+@pytest.mark.anyio
+async def test_resolve_host_refreshes_success_after_success_ttl(monkeypatch):
+    now = [1000.0]
+    calls = []
+    monkeypatch.setattr(host_resolver, "_now", lambda: now[0])
+
+    def lookup(hostname, family):
+        calls.append((hostname, family))
+        return (_address(f"10.0.0.{len(calls)}"),)
+
+    monkeypatch.setattr(host_resolver, "_lookup_sync", lookup)
+
+    first = await resolve_host("gpu.dc1.local", 8001)
+    assert first[0].host == "10.0.0.1"
+    now[0] += host_resolver._SUCCESS_TTL_S - 0.1
+    cached = await resolve_host("gpu.dc1.local", 8001)
+    assert cached[0].host == "10.0.0.1"
+    assert len(calls) == 1
+
+    now[0] += 0.2
+    refreshed = await resolve_host("gpu.dc1.local", 8001)
+    assert refreshed[0].host == "10.0.0.2"
+    assert len(calls) == 2
+
+
+@pytest.mark.anyio
+async def test_resolve_host_cache_is_keyed_by_family(monkeypatch):
+    calls = []
+
+    def lookup(hostname, family):
+        calls.append((hostname, family))
+        return (_address("10.0.0.7"),)
+
+    monkeypatch.setattr(host_resolver, "_lookup_sync", lookup)
+
+    await resolve_host("gpu.dc1.local", 8001)
+    await resolve_host("gpu.dc1.local", 8002, family=socket.AF_INET6)
+    cached = await resolve_host("gpu.dc1.local", 8003, family=socket.AF_INET6)
+
+    assert calls == [
+        ("gpu.dc1.local", 0),
+        ("gpu.dc1.local", socket.AF_INET6),
+    ]
+    assert cached[0].sockaddr == ("10.0.0.7", 8003)
+
+
+@pytest.mark.anyio
+async def test_resolve_host_cache_prunes_expired_entries_on_write(monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(host_resolver, "_now", lambda: now[0])
+    monkeypatch.setattr(
+        host_resolver, "_lookup_sync", lambda hostname, family: (_address("10.0.0.7"),)
+    )
+
+    await resolve_host("old.example", 8001)
+    now[0] += host_resolver._SUCCESS_TTL_S + 1.0
+    await resolve_host("new.example", 8001)
+
+    assert ("old.example", 0) not in host_resolver._cache
+    assert ("new.example", 0) in host_resolver._cache
+
+
+@pytest.mark.anyio
+async def test_resolve_host_cache_is_bounded(monkeypatch):
+    monkeypatch.setattr(host_resolver, "_MAX_CACHE_ENTRIES", 2)
+    monkeypatch.setattr(
+        host_resolver, "_lookup_sync", lambda hostname, family: (_address("10.0.0.7"),)
+    )
+
+    for hostname in ("one.example", "two.example", "three.example"):
+        await resolve_host(hostname, 8001)
+
+    assert len(host_resolver._cache) == 2
+    assert ("one.example", 0) not in host_resolver._cache
+    assert ("two.example", 0) in host_resolver._cache
+    assert ("three.example", 0) in host_resolver._cache
+
+
+@pytest.mark.anyio
+async def test_resolve_host_cache_prunes_expired_before_evicting_oldest(monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(host_resolver, "_now", lambda: now[0])
+    monkeypatch.setattr(host_resolver, "_MAX_CACHE_ENTRIES", 2)
+
+    def lookup(hostname, family):
+        if hostname == "failure.example":
+            return None
+        return (_address("10.0.0.7"),)
+
+    monkeypatch.setattr(host_resolver, "_lookup_sync", lookup)
+
+    await resolve_host("old.example", 8001)
+    now[0] += 1.0
+    await resolve_host("failure.example", 8001)
+    now[0] += 19.0
+    await resolve_host("new.example", 8001)
+
+    assert ("failure.example", 0) not in host_resolver._cache
+    assert ("old.example", 0) in host_resolver._cache
+    assert ("new.example", 0) in host_resolver._cache
+    assert len(host_resolver._cache) == 2
+
+
+@pytest.mark.anyio
+async def test_reset_host_resolver_cache_clears_entries(monkeypatch):
+    monkeypatch.setattr(
+        host_resolver, "_lookup_sync", lambda hostname, family: (_address("10.0.0.7"),)
+    )
+
+    await resolve_host("gpu.dc1.local", 8001)
+    assert host_resolver._cache
+
+    host_resolver.reset_host_resolver_cache()
+
+    assert host_resolver._cache == {}
+
+
+def test_cache_ttl_and_bound_constants_are_pinned():
+    assert host_resolver._SUCCESS_TTL_S == 30.0
+    assert host_resolver._FAILURE_TTL_S == 15.0
+    assert host_resolver._MAX_CACHE_ENTRIES == 4096
+
+
+class _ShutdownExecutor:
+    def submit(self, *args, **kwargs):
+        raise RuntimeError("cannot schedule new futures after shutdown")
+
+
+@pytest.mark.anyio
+async def test_resolve_host_does_not_cache_executor_shutdown(monkeypatch):
+    monkeypatch.setattr(host_resolver, "_get_executor", lambda: _ShutdownExecutor())
+
+    assert await resolve_host("gpu.dc1.local", 8001) == []
+    assert host_resolver._cache == {}
 
 
 def test_lookup_sync_calls_getaddrinfo_and_dedupes_preserving_order(monkeypatch):
