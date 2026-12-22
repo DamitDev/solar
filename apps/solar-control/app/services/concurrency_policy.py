@@ -66,6 +66,10 @@ def _policy_cache_key(api_key_id: str | None, alias: str) -> str:
     return f"{POLICY_CACHE_PREFIX}{actor}:{alias}"
 
 
+class PolicyUnavailableError(RuntimeError):
+    """Policy resolution failed after a caller asked for the error to propagate."""
+
+
 def _warn_policy_failure(exc: Exception) -> None:
     """Log the fail-open path once per process, not once per request."""
     global _WARNED_FAILURE
@@ -75,8 +79,19 @@ def _warn_policy_failure(exc: Exception) -> None:
     logger.warning("Concurrency policy unavailable, allowing requests: %s", exc)
 
 
-async def resolve_policy(api_key_id: str | None, alias: str) -> EffectivePolicy:
-    """Resolve and cache the effective policy for an actor and model alias."""
+async def resolve_policy(
+    api_key_id: str | None,
+    alias: str,
+    *,
+    raise_on_error: bool = False,
+) -> EffectivePolicy:
+    """Resolve and cache the effective policy for an actor and model alias.
+
+    By default any Redis or database error fails open to an unlimited policy.
+    Callers that must distinguish degradation from a legitimate unlimited
+    policy can pass ``raise_on_error=True`` to receive
+    ``PolicyUnavailableError`` instead of the fallback policy.
+    """
     try:
         cache_key = _policy_cache_key(api_key_id, alias)
         r = redis_client()
@@ -106,8 +121,10 @@ async def resolve_policy(api_key_id: str | None, alias: str) -> EffectivePolicy:
             ex=POLICY_CACHE_TTL_S,
         )
         return policy
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         _warn_policy_failure(exc)
+        if raise_on_error:
+            raise PolicyUnavailableError(str(exc)) from exc
         return EffectivePolicy(None, None)
 
 
