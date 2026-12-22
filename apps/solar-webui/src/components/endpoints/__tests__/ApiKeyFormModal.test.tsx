@@ -7,6 +7,7 @@ import { ApiKeyFormModal } from '@/components/endpoints/ApiKeyFormModal';
 vi.mock('@/api/client', () => ({
   default: {
     getConcurrencyGroups: vi.fn(),
+    getConcurrencyLoad: vi.fn(),
     previewEndpointModels: vi.fn(),
     createApiKey: vi.fn(),
     updateApiKey: vi.fn(),
@@ -76,6 +77,13 @@ beforeEach(() => {
     concurrencyGroup(),
     concurrencyGroup({ id: 'group-b', name: 'team-beta', limits: { wind: 5 } }),
   ]);
+  mockedClient.getConcurrencyLoad.mockResolvedValue({
+    generated_at: '2026-08-01T00:00:00Z',
+    models: [
+      { alias: 'core', active: 0, ideal: null },
+      { alias: 'wind', active: 0, ideal: null },
+    ],
+  });
   mockedClient.previewEndpointModels.mockResolvedValue({ aliases: [], count: 0, available: [] });
   mockedClient.createApiKey.mockResolvedValue(apiKey({ id: 'new-key', key: 'sk-new-key' }));
   mockedClient.updateApiKey.mockResolvedValue(apiKey());
@@ -140,6 +148,25 @@ describe('ApiKeyFormModal concurrency section', () => {
       concurrency_overrides: {},
     });
     await waitFor(() => expect(onDone).toHaveBeenCalled());
+  });
+
+  it('offers available model aliases in the override input while allowing manual input', async () => {
+    renderCreate();
+    await waitForGroups();
+
+    fireEvent.change(screen.getByPlaceholderText('e.g. CI runner'), { target: { value: 'CI runner' } });
+    fireEvent.click(screen.getByRole('button', { name: /Add override/ }));
+    expect(screen.getByLabelText('Override limit 1')).toHaveAttribute('placeholder', 'Limit');
+    const aliasInput = screen.getByLabelText('Override model 1');
+    fireEvent.click(aliasInput);
+
+    expect(await screen.findByRole('option', { name: 'core' })).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: 'wind' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('option', { name: 'core' }));
+    expect(aliasInput).toHaveValue('core');
+
+    fireEvent.change(aliasInput, { target: { value: 'custom-model' } });
+    expect(aliasInput).toHaveValue('custom-model');
   });
 
   it('writes an explicit null override when the limit is cleared', async () => {
@@ -289,5 +316,6 @@ describe('ApiKeyFormModal concurrency section', () => {
     expect(screen.queryByLabelText('Concurrency group')).toBeNull();
     expect(screen.queryByText('Overrides')).toBeNull();
     expect(mockedClient.getConcurrencyGroups).not.toHaveBeenCalled();
+    expect(mockedClient.getConcurrencyLoad).not.toHaveBeenCalled();
   });
 });

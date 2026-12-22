@@ -12,6 +12,7 @@ vi.mock('@/api/client', () => ({
     getEndpointModels: vi.fn(),
     previewEndpointModels: vi.fn(),
     getConcurrencyGroups: vi.fn(),
+    getConcurrencyLoad: vi.fn(),
     createEndpoint: vi.fn(),
     updateEndpoint: vi.fn(),
     deleteEndpoint: vi.fn(),
@@ -90,6 +91,7 @@ beforeEach(() => {
   mockedClient.getEndpointModels.mockResolvedValue(emptyModels());
   mockedClient.previewEndpointModels.mockResolvedValue({ aliases: [], count: 0, available: [] });
   mockedClient.getConcurrencyGroups.mockResolvedValue([]);
+  mockedClient.getConcurrencyLoad.mockResolvedValue({ generated_at: '2026-08-01T00:00:00Z', models: [] });
 });
 
 describe('EndpointsDashboard', () => {
