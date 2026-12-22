@@ -1,0 +1,786 @@
+import asyncio
+import socket
+from contextlib import asynccontextmanager
+from unittest.mock import AsyncMock
+
+import aiohttp
+import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+
+from app import gateway
+from app.config import settings
+from app.models import Host, HostStatus, RegistryEntry
+from app.services import host_resolver
+from app.services.host_resolver import HostnameResolver, ResolvedAddress
+
+
+def _address(ip: str, port: int = 0) -> ResolvedAddress:
+    return ResolvedAddress(
+        family=socket.AF_INET,
+        socktype=socket.SOCK_STREAM,
+        proto=socket.IPPROTO_TCP,
+        sockaddr=(ip, port),
+    )
+
+
+@pytest.fixture(autouse=True)
+def _reset_host_resolver_cache():
+    host_resolver.reset_host_resolver_cache()
+    yield
+    host_resolver.reset_host_resolver_cache()
+
+
+@asynccontextmanager
+async def _instances_server(instances):
+    async def handle_instances(request):
+        return web.json_response(instances)
+
+    app = web.Application()
+    app.router.add_get("/instances", handle_instances)
+    server = TestServer(app, host="127.0.0.1")
+    await server.start_server()
+    try:
+        yield server.port
+    finally:
+        await server.close()
+
+
+def _patch_refresh(monkeypatch, host, *, cached_instances=None, previous_registry=None):
+    from app.socketio_app import host_handlers
+
+    get_host_instances = AsyncMock(return_value=cached_instances or [])
+    set_host_instances = AsyncMock()
+    update_host_status = AsyncMock()
+    set_registry = AsyncMock()
+    monkeypatch.setattr(
+        gateway.host_db, "get_all_hosts", AsyncMock(return_value=[host])
+    )
+    monkeypatch.setattr(gateway.host_db, "update_host_status", update_host_status)
+    monkeypatch.setattr(
+        gateway.host_store, "get_disconnect_time", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(gateway.host_store, "set_host_instances", set_host_instances)
+    monkeypatch.setattr(
+        gateway.registry_store,
+        "get_registry",
+        AsyncMock(return_value=previous_registry),
+    )
+    monkeypatch.setattr(gateway.registry_store, "set_registry", set_registry)
+    monkeypatch.setattr(
+        host_handlers, "is_host_connected", AsyncMock(return_value=False)
+    )
+    monkeypatch.setattr(host_handlers, "get_host_instances", get_host_instances)
+    return {
+        "get_host_instances": get_host_instances,
+        "set_host_instances": set_host_instances,
+        "update_host_status": update_host_status,
+        "set_registry": set_registry,
+    }
+
+
+class _Writer:
+    def __init__(self, *, wait_error=None, wait_forever=False):
+        self.closed = False
+        self.waited = False
+        self._wait_error = wait_error
+        self._wait_forever = wait_forever
+
+    def close(self):
+        self.closed = True
+
+    async def wait_closed(self):
+        self.waited = True
+        if self._wait_forever:
+            await asyncio.Event().wait()
+        if self._wait_error is not None:
+            raise self._wait_error
+
+
+@pytest.mark.anyio
+async def test_tcp_connect_ok_connects_to_resolved_numeric_address(monkeypatch):
+    resolve_calls = []
+
+    async def fake_resolve(hostname, port):
+        resolve_calls.append((hostname, port))
+        return [_address("10.0.0.7", port)]
+
+    monkeypatch.setattr(gateway, "resolve_host", fake_resolve)
+    writer = _Writer()
+    open_calls = []
+
+    async def fake_open(host, port):
+        open_calls.append((host, port))
+        return None, writer
+
+    monkeypatch.setattr(gateway.asyncio, "open_connection", fake_open)
+
+    assert await gateway.OpenAIGateway()._tcp_connect_ok("http://gpu.dc1.local:8001")
+
+    assert resolve_calls == [("gpu.dc1.local", 8001)]
+    assert open_calls == [("10.0.0.7", 8001)]
+    assert writer.closed is True
+    assert writer.waited is True
+
+
+@pytest.mark.anyio
+async def test_tcp_connect_ok_preserves_scoped_ipv6_zone(monkeypatch):
+    scoped_addresses = []
+
+    async def fake_resolve(hostname, port):
+        return [
+            ResolvedAddress(
+                family=socket.AF_INET6,
+                socktype=socket.SOCK_STREAM,
+                proto=socket.IPPROTO_TCP,
+                sockaddr=("fe80::1", port, 0, 1),
+            )
+        ]
+
+    async def fake_scoped_connect(address, timeout):
+        scoped_addresses.append((address.sockaddr, timeout))
+        return True
+
+    async def fail_open(*args, **kwargs):
+        raise AssertionError("scoped IPv6 must not go through open_connection")
+
+    monkeypatch.setattr(gateway, "resolve_host", fake_resolve)
+    monkeypatch.setattr(gateway, "_connect_scoped_address", fake_scoped_connect)
+    monkeypatch.setattr(gateway.asyncio, "open_connection", fail_open)
+
+    assert await gateway.OpenAIGateway()._tcp_connect_ok("http://[fe80::1%lo]:8001")
+
+    assert len(scoped_addresses) == 1
+    assert scoped_addresses[0][0] == ("fe80::1", 8001, 0, 1)
+    assert scoped_addresses[0][1] > 0
+
+
+@pytest.mark.anyio
+async def test_connect_scoped_address_uses_resolved_sockaddr(monkeypatch):
+    calls = []
+    closed = []
+    blocking = []
+
+    class FakeSocket:
+        def setblocking(self, flag):
+            blocking.append(flag)
+
+        def close(self):
+            closed.append(True)
+
+    class FakeLoop:
+        async def sock_connect(self, sock, sockaddr):
+            calls.append((sock, sockaddr))
+
+    fake_socket = FakeSocket()
+    monkeypatch.setattr(
+        gateway.socket, "socket", lambda family, socktype, proto: fake_socket
+    )
+    monkeypatch.setattr(gateway.asyncio, "get_running_loop", lambda: FakeLoop())
+    address = ResolvedAddress(
+        family=socket.AF_INET6,
+        socktype=socket.SOCK_STREAM,
+        proto=socket.IPPROTO_TCP,
+        sockaddr=("fe80::1", 8001, 0, 1),
+    )
+
+    assert await gateway._connect_scoped_address(address, 0.5) is True
+
+    assert calls == [(fake_socket, ("fe80::1", 8001, 0, 1))]
+    assert blocking == [False]
+    assert closed == [True]
+
+
+@pytest.mark.anyio
+async def test_connect_scoped_address_returns_false_on_error(monkeypatch):
+    closed = []
+
+    class FakeSocket:
+        def setblocking(self, flag):
+            pass
+
+        def close(self):
+            closed.append(True)
+
+    class FakeLoop:
+        async def sock_connect(self, sock, sockaddr):
+            raise RuntimeError("uvloop connect failure")
+
+    fake_socket = FakeSocket()
+    monkeypatch.setattr(
+        gateway.socket, "socket", lambda family, socktype, proto: fake_socket
+    )
+    monkeypatch.setattr(gateway.asyncio, "get_running_loop", lambda: FakeLoop())
+    address = ResolvedAddress(
+        family=socket.AF_INET6,
+        socktype=socket.SOCK_STREAM,
+        proto=socket.IPPROTO_TCP,
+        sockaddr=("fe80::1", 8001, 0, 1),
+    )
+
+    assert await gateway._connect_scoped_address(address, 0.5) is False
+    assert closed == [True]
+
+
+@pytest.mark.anyio
+async def test_tcp_connect_ok_returns_false_without_connecting_on_dns_failure(
+    monkeypatch,
+):
+    resolve_calls = []
+
+    async def fake_resolve(hostname, port):
+        resolve_calls.append((hostname, port))
+        if hostname == "empty.dc1.local":
+            return []
+        raise OSError("resolver failed")
+
+    monkeypatch.setattr(gateway, "resolve_host", fake_resolve)
+    open_calls = []
+
+    async def fake_open(host, port):
+        open_calls.append((host, port))
+        return None, _Writer()
+
+    monkeypatch.setattr(gateway.asyncio, "open_connection", fake_open)
+    gw = gateway.OpenAIGateway()
+
+    assert await gw._tcp_connect_ok("http://empty.dc1.local:8001") is False
+    assert await gw._tcp_connect_ok("http://boom.dc1.local:8002") is False
+
+    assert resolve_calls == [
+        ("empty.dc1.local", 8001),
+        ("boom.dc1.local", 8002),
+    ]
+    assert open_calls == []
+
+
+@pytest.mark.anyio
+async def test_tcp_connect_ok_returns_false_on_resolver_timeout(monkeypatch):
+    monkeypatch.setattr(settings, "health_check_interval_s", 0.05)
+
+    async def slow_resolve(hostname, port):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(gateway, "resolve_host", slow_resolve)
+    open_calls = []
+
+    async def fake_open(host, port):
+        open_calls.append((host, port))
+        return None, _Writer()
+
+    monkeypatch.setattr(gateway.asyncio, "open_connection", fake_open)
+
+    assert (
+        await gateway.OpenAIGateway()._tcp_connect_ok("http://slow.dc1.local:8001")
+        is False
+    )
+    assert open_calls == []
+
+
+@pytest.mark.anyio
+async def test_tcp_connect_ok_tries_next_address_after_connect_failure(monkeypatch):
+    async def fake_resolve(hostname, port):
+        return [_address("10.0.0.7", port), _address("10.0.0.8", port)]
+
+    monkeypatch.setattr(gateway, "resolve_host", fake_resolve)
+    open_calls = []
+    writers = []
+
+    async def fake_open(host, port):
+        open_calls.append((host, port))
+        if host == "10.0.0.7":
+            raise asyncio.TimeoutError
+        writer = _Writer()
+        writers.append(writer)
+        return None, writer
+
+    monkeypatch.setattr(gateway.asyncio, "open_connection", fake_open)
+
+    assert await gateway.OpenAIGateway()._tcp_connect_ok("http://gpu.dc1.local:8001")
+
+    assert open_calls == [("10.0.0.7", 8001), ("10.0.0.8", 8001)]
+    assert len(writers) == 1
+    assert writers[0].closed is True
+    assert writers[0].waited is True
+
+
+@pytest.mark.anyio
+async def test_tcp_connect_ok_returns_false_when_all_addresses_fail(monkeypatch):
+    async def fake_resolve(hostname, port):
+        return [_address("10.0.0.7", port), _address("10.0.0.8", port)]
+
+    monkeypatch.setattr(gateway, "resolve_host", fake_resolve)
+    open_calls = []
+
+    async def fake_open(host, port):
+        open_calls.append((host, port))
+        if host == "10.0.0.7":
+            raise OSError("connection refused")
+        raise asyncio.TimeoutError
+
+    monkeypatch.setattr(gateway.asyncio, "open_connection", fake_open)
+
+    assert (
+        await gateway.OpenAIGateway()._tcp_connect_ok("http://gpu.dc1.local:8001")
+        is False
+    )
+    assert open_calls == [("10.0.0.7", 8001), ("10.0.0.8", 8001)]
+
+
+@pytest.mark.anyio
+async def test_tcp_connect_ok_tries_next_address_after_runtime_error(monkeypatch):
+    async def fake_resolve(hostname, port):
+        return [_address("10.0.0.7", port), _address("10.0.0.8", port)]
+
+    monkeypatch.setattr(gateway, "resolve_host", fake_resolve)
+    open_calls = []
+    writers = []
+
+    async def fake_open(host, port):
+        open_calls.append((host, port))
+        if host == "10.0.0.7":
+            raise RuntimeError("uvloop connection runtime error")
+        writer = _Writer()
+        writers.append(writer)
+        return None, writer
+
+    monkeypatch.setattr(gateway.asyncio, "open_connection", fake_open)
+
+    assert await gateway.OpenAIGateway()._tcp_connect_ok("http://gpu.dc1.local:8001")
+
+    assert open_calls == [("10.0.0.7", 8001), ("10.0.0.8", 8001)]
+    assert len(writers) == 1
+    assert writers[0].closed is True
+
+
+@pytest.mark.anyio
+async def test_tcp_connect_ok_invalid_url_skips_resolution(monkeypatch):
+    resolve_calls = []
+    open_calls = []
+
+    async def fail_resolve(*args, **kwargs):
+        resolve_calls.append(args)
+        raise AssertionError("resolve_host must not be called for invalid URL")
+
+    async def fail_open(*args, **kwargs):
+        open_calls.append(args)
+        raise AssertionError("open_connection must not be called for invalid URL")
+
+    monkeypatch.setattr(gateway, "resolve_host", fail_resolve)
+    monkeypatch.setattr(gateway.asyncio, "open_connection", fail_open)
+    gw = gateway.OpenAIGateway()
+
+    for url in (
+        "not-a-url",
+        "http://gpu.dc1.local",
+        "http://gpu.dc1.local:notaport",
+        "http://gpu.dc1.local:99999",
+        "",
+    ):
+        assert await gw._tcp_connect_ok(url) is False
+
+    assert resolve_calls == []
+    assert open_calls == []
+
+
+@pytest.mark.anyio
+async def test_tcp_connect_ok_returns_false_on_unexpected_connect_error(monkeypatch):
+    async def fake_resolve(hostname, port):
+        return [_address("10.0.0.7", port)]
+
+    monkeypatch.setattr(gateway, "resolve_host", fake_resolve)
+    open_calls = []
+
+    async def fake_open(host, port):
+        open_calls.append((host, port))
+        raise ValueError("unexpected connect failure")
+
+    monkeypatch.setattr(gateway.asyncio, "open_connection", fake_open)
+
+    assert (
+        await gateway.OpenAIGateway()._tcp_connect_ok("http://gpu.dc1.local:8001")
+        is False
+    )
+    assert open_calls == [("10.0.0.7", 8001)]
+
+
+@pytest.mark.anyio
+async def test_tcp_connect_ok_ignores_writer_close_error(monkeypatch):
+    async def fake_resolve(hostname, port):
+        return [_address("10.0.0.7", port)]
+
+    monkeypatch.setattr(gateway, "resolve_host", fake_resolve)
+    writer = _Writer(wait_error=OSError("close failed"))
+
+    async def fake_open(host, port):
+        return None, writer
+
+    monkeypatch.setattr(gateway.asyncio, "open_connection", fake_open)
+
+    assert await gateway.OpenAIGateway()._tcp_connect_ok("http://gpu.dc1.local:8001")
+    assert writer.closed is True
+    assert writer.waited is True
+
+
+@pytest.mark.anyio
+async def test_tcp_connect_ok_bounds_writer_close_wait(monkeypatch):
+    monkeypatch.setattr(settings, "health_check_interval_s", 0.05)
+
+    async def fake_resolve(hostname, port):
+        return [_address("10.0.0.7", port)]
+
+    monkeypatch.setattr(gateway, "resolve_host", fake_resolve)
+    writer = _Writer(wait_forever=True)
+
+    async def fake_open(host, port):
+        return None, writer
+
+    monkeypatch.setattr(gateway.asyncio, "open_connection", fake_open)
+
+    result = await asyncio.wait_for(
+        gateway.OpenAIGateway()._tcp_connect_ok("http://gpu.dc1.local:8001"),
+        timeout=0.2,
+    )
+
+    assert result is True
+    assert writer.closed is True
+    assert writer.waited is True
+
+
+@pytest.mark.anyio
+async def test_tcp_connect_ok_shares_one_deadline_across_dns_and_connects(monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(gateway, "_loop_time", lambda: now[0])
+    monkeypatch.setattr(settings, "health_check_interval_s", 0.1)
+    addresses = [
+        _address("10.0.0.7", 8001),
+        _address("10.0.0.8", 8001),
+        _address("10.0.0.9", 8001),
+    ]
+
+    async def fake_resolve(hostname, port):
+        now[0] += 0.01
+        return addresses
+
+    monkeypatch.setattr(gateway, "resolve_host", fake_resolve)
+    open_calls = []
+
+    async def fake_open(host, port):
+        open_calls.append((host, port))
+        now[0] += 0.03
+        raise OSError("connection refused")
+
+    monkeypatch.setattr(gateway.asyncio, "open_connection", fake_open)
+    timeouts = []
+
+    async def fake_wait_for(coro, *, timeout=None):
+        timeouts.append(timeout)
+        return await coro
+
+    monkeypatch.setattr(gateway.asyncio, "wait_for", fake_wait_for)
+
+    assert (
+        await gateway.OpenAIGateway()._tcp_connect_ok("http://gpu.dc1.local:8001")
+        is False
+    )
+
+    assert open_calls == [("10.0.0.7", 8001), ("10.0.0.8", 8001)]
+    assert timeouts == pytest.approx([0.05, 0.04, 0.01])
+
+
+@pytest.mark.anyio
+async def test_probe_all_instances_marks_healthy_while_slow_probe_in_flight(
+    monkeypatch,
+):
+    monkeypatch.setattr(settings, "health_check_interval_s", 5.0)
+    slow_started = asyncio.Event()
+    slow_release = asyncio.Event()
+    healthy_marked = asyncio.Event()
+    resolve_calls = []
+
+    async def fake_resolve(hostname, port):
+        resolve_calls.append((hostname, port))
+        if hostname == "slow.dc1.local":
+            slow_started.set()
+            await slow_release.wait()
+            return []
+        await slow_started.wait()
+        return [_address("10.0.0.7", port)]
+
+    monkeypatch.setattr(gateway, "resolve_host", fake_resolve)
+    open_calls = []
+    writer = _Writer()
+
+    async def fake_open(host, port):
+        open_calls.append((host, port))
+        return None, writer
+
+    monkeypatch.setattr(gateway.asyncio, "open_connection", fake_open)
+    entries = {
+        "model-a": [
+            RegistryEntry(
+                host_id="host-healthy",
+                instance_id="inst-healthy",
+                url="http://healthy.dc1.local:8001",
+                api_key="key",
+                model_alias="model-a",
+            )
+        ],
+        "model-b": [
+            RegistryEntry(
+                host_id="host-slow",
+                instance_id="inst-slow",
+                url="http://slow.dc1.local:8002",
+                api_key="key",
+                model_alias="model-b",
+            )
+        ],
+    }
+    monkeypatch.setattr(
+        gateway.registry_store, "get_registry", AsyncMock(return_value=entries)
+    )
+    healthy_calls = []
+
+    async def mark_healthy(host_id, instance_id, *, ttl_s):
+        healthy_calls.append((host_id, instance_id, ttl_s))
+        if host_id == "host-healthy":
+            healthy_marked.set()
+
+    monkeypatch.setattr(
+        gateway.health_store,
+        "mark_healthy",
+        AsyncMock(side_effect=mark_healthy),
+    )
+
+    probe = asyncio.create_task(gateway.OpenAIGateway()._probe_all_instances_once())
+    try:
+        await asyncio.wait_for(slow_started.wait(), timeout=1)
+        await asyncio.wait_for(healthy_marked.wait(), timeout=1)
+        assert not probe.done()
+        assert ("slow.dc1.local", 8002) in resolve_calls
+        assert open_calls == [("10.0.0.7", 8001)]
+    finally:
+        slow_release.set()
+        await probe
+
+    assert healthy_calls == [
+        ("host-healthy", "inst-healthy", settings.health_ttl_s + 2)
+    ]
+    assert writer.closed is True
+    assert writer.waited is True
+
+
+@pytest.mark.anyio
+async def test_ensure_session_uses_isolated_hostname_resolver():
+    gw = gateway.OpenAIGateway()
+    try:
+        await gw._ensure_session()
+        session = gw.session
+        assert isinstance(session, aiohttp.ClientSession)
+        connector = session.connector
+        assert isinstance(connector, aiohttp.TCPConnector)
+        assert isinstance(getattr(connector, "_resolver", None), HostnameResolver)
+        assert connector.use_dns_cache is False
+
+        await gw._ensure_session()
+        assert gw.session is session
+    finally:
+        await gw.close()
+
+
+@pytest.mark.anyio
+async def test_refresh_model_registry_polls_through_isolated_resolver(monkeypatch):
+    instances = [
+        {
+            "id": "inst-resolved",
+            "status": "running",
+            "port": 3500,
+            "supported_endpoints": ["/v1/chat/completions", "/v1/models"],
+            "config": {
+                "alias": "model-resolved",
+                "api_key": "instance-key",
+                "backend_type": "llamacpp",
+            },
+        }
+    ]
+    async with _instances_server(instances) as port:
+        host = Host(
+            id="host-resolved",
+            name="Resolved Host",
+            url=f"http://probe-host.dc1.local:{port}",
+            api_key="host-key",
+            status=HostStatus.ONLINE,
+        )
+        lookup_calls = []
+
+        def fake_lookup(hostname, family):
+            lookup_calls.append((hostname, family))
+            return (_address("127.0.0.1"),)
+
+        monkeypatch.setattr(host_resolver, "_lookup_sync", fake_lookup)
+        mocks = _patch_refresh(monkeypatch, host, cached_instances=[])
+        gw = gateway.OpenAIGateway()
+        try:
+            await gw.refresh_model_registry()
+        finally:
+            await gw.close()
+
+        assert [call[0] for call in lookup_calls] == ["probe-host.dc1.local"]
+        mocks["set_host_instances"].assert_awaited_once()
+        mocks["update_host_status"].assert_awaited_once_with(
+            "host-resolved", HostStatus.ONLINE
+        )
+        mocks["set_registry"].assert_awaited_once()
+        registry = mocks["set_registry"].await_args.args[0]
+        assert list(registry) == ["model-resolved"]
+        assert registry["model-resolved"][0].instance_id == "inst-resolved"
+
+
+@pytest.mark.anyio
+async def test_refresh_negative_resolution_marks_offline_and_carries_forward(
+    monkeypatch,
+):
+    host = Host(
+        id="host-missing",
+        name="Missing Host",
+        url="http://missing.dc1.local:8001",
+        api_key="host-key",
+        status=HostStatus.ONLINE,
+    )
+    previous = {
+        "model-old": [
+            RegistryEntry(
+                host_id="host-missing",
+                instance_id="inst-old",
+                url="http://missing.dc1.local:3500",
+                api_key="key",
+                model_alias="model-old",
+            )
+        ]
+    }
+    lookup_calls = []
+
+    def fake_lookup(hostname, family):
+        lookup_calls.append(hostname)
+
+    monkeypatch.setattr(host_resolver, "_lookup_sync", fake_lookup)
+    mocks = _patch_refresh(
+        monkeypatch,
+        host,
+        cached_instances=[],
+        previous_registry=previous,
+    )
+    gw = gateway.OpenAIGateway()
+    try:
+        await gw.refresh_model_registry()
+    finally:
+        await gw.close()
+
+    assert lookup_calls == ["missing.dc1.local"]
+    mocks["set_host_instances"].assert_not_awaited()
+    mocks["update_host_status"].assert_awaited_once_with(
+        "host-missing", HostStatus.OFFLINE
+    )
+    mocks["set_registry"].assert_awaited_once()
+    registry = mocks["set_registry"].await_args.args[0]
+    assert [entry.instance_id for entry in registry["model-old"]] == ["inst-old"]
+
+
+@pytest.mark.anyio
+async def test_refresh_negative_resolution_uses_cached_instances_fallback(
+    monkeypatch,
+):
+    host = Host(
+        id="host-cached",
+        name="Cached Host",
+        url="http://missing.dc1.local:8001",
+        api_key="host-key",
+        status=HostStatus.ONLINE,
+    )
+    cached_instances = [
+        {
+            "id": "inst-cached",
+            "alias": "model-cached",
+            "status": "running",
+            "port": 3500,
+            "backend_type": "llamacpp",
+        }
+    ]
+    lookup_calls = []
+
+    def fake_lookup(hostname, family):
+        lookup_calls.append(hostname)
+
+    monkeypatch.setattr(host_resolver, "_lookup_sync", fake_lookup)
+    mocks = _patch_refresh(
+        monkeypatch,
+        host,
+        cached_instances=cached_instances,
+        previous_registry={},
+    )
+    gw = gateway.OpenAIGateway()
+    try:
+        await gw.refresh_model_registry()
+    finally:
+        await gw.close()
+
+    assert lookup_calls == ["missing.dc1.local"]
+    mocks["set_host_instances"].assert_not_awaited()
+    mocks["update_host_status"].assert_not_awaited()
+    mocks["set_registry"].assert_awaited_once()
+    registry = mocks["set_registry"].await_args.args[0]
+    assert list(registry) == ["model-cached"]
+    assert registry["model-cached"][0].instance_id == "inst-cached"
+
+
+@pytest.mark.anyio
+async def test_refresh_model_registry_ip_literal_skips_custom_resolver(monkeypatch):
+    instances = [
+        {
+            "id": "inst-literal",
+            "status": "running",
+            "port": 3500,
+            "config": {
+                "alias": "model-literal",
+                "api_key": "instance-key",
+                "backend_type": "llamacpp",
+            },
+        }
+    ]
+    async with _instances_server(instances) as port:
+        host = Host(
+            id="host-literal",
+            name="Literal Host",
+            url=f"http://127.0.0.1:{port}",
+            api_key="host-key",
+            status=HostStatus.ONLINE,
+        )
+        resolver_calls = []
+        original_resolve = HostnameResolver.resolve
+
+        async def spy_resolve(self, host, port=0, family=socket.AF_INET):
+            resolver_calls.append((host, port, family))
+            return await original_resolve(self, host, port, family)
+
+        lookup_calls = []
+
+        def fail_lookup(hostname, family):
+            lookup_calls.append((hostname, family))
+            raise AssertionError("IP literal must not trigger a resolver lookup")
+
+        monkeypatch.setattr(HostnameResolver, "resolve", spy_resolve)
+        monkeypatch.setattr(host_resolver, "_lookup_sync", fail_lookup)
+        mocks = _patch_refresh(monkeypatch, host, cached_instances=[])
+        gw = gateway.OpenAIGateway()
+        try:
+            await gw.refresh_model_registry()
+        finally:
+            await gw.close()
+
+        assert resolver_calls == []
+        assert lookup_calls == []
+        mocks["set_host_instances"].assert_awaited_once()
+        mocks["set_registry"].assert_awaited_once()
+        registry = mocks["set_registry"].await_args.args[0]
+        assert list(registry) == ["model-literal"]
+        assert registry["model-literal"][0].instance_id == "inst-literal"

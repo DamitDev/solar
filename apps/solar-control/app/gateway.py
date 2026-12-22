@@ -7,12 +7,13 @@ import asyncio
 import json
 import logging
 import re
+import socket
 import sys
 import time
 import uuid
 from collections import defaultdict
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, BinaryIO
@@ -25,6 +26,11 @@ from app.models import HostStatus, RegistryEntry, WSMessageType
 from app.models.virtual_model import VirtualModelContract
 from app.redis_state import health_store, host_store, registry_store, routing_store
 from app.redis_state.routing import request_ttl_s
+from app.services.host_resolver import (
+    HostnameResolver,
+    ResolvedAddress,
+    resolve_host,
+)
 from app.services.model_access import filter_aliases_for_patterns
 from app.services.model_list_cache import model_list_cache
 from app.services.virtual_model_cache import virtual_model_cache
@@ -51,6 +57,48 @@ def _abandon_reason(exc: BaseException | None) -> str:
     if exc is None:
         return "Request ended without a terminal event"
     return f"{type(exc).__name__}: {exc}"
+
+
+def _loop_time() -> float:
+    return asyncio.get_running_loop().time()
+
+
+def _remaining(deadline: float) -> float:
+    return deadline - _loop_time()
+
+
+def _has_ipv6_scope(address: ResolvedAddress) -> bool:
+    return (
+        address.family == socket.AF_INET6
+        and len(address.sockaddr) >= 4
+        and bool(address.sockaddr[3])
+    )
+
+
+async def _connect_scoped_address(address: ResolvedAddress, timeout: float) -> bool:
+    """Connect directly to a scoped IPv6 sockaddr without host re-parsing.
+
+    Passing a ``fe80::1%1`` string to ``asyncio.open_connection`` makes
+    CPython's and uvloop's numeric fast path fall back to loop getaddrinfo.
+    A nonblocking socket connected with the resolved sockaddr keeps the scope
+    id and stays off the loop's shared DNS worker pool.
+    """
+    try:
+        sock = socket.socket(address.family, address.socktype, address.proto)
+    except OSError:
+        return False
+    try:
+        sock.setblocking(False)
+        loop = asyncio.get_running_loop()
+        await asyncio.wait_for(
+            loop.sock_connect(sock, address.sockaddr),
+            timeout=timeout,
+        )
+        return True
+    except (asyncio.TimeoutError, OSError, RuntimeError):
+        return False
+    finally:
+        sock.close()
 
 
 class SystemOneAssetConflictError(ValueError):
@@ -227,7 +275,14 @@ class OpenAIGateway:
             return
         async with self._session_lock:
             if self.session is None or self.session.closed:
-                self.session = aiohttp.ClientSession()
+                # use_dns_cache=False delegates positive/negative caching and
+                # TTL handling to the shared host probe resolver.
+                self.session = aiohttp.ClientSession(
+                    connector=aiohttp.TCPConnector(
+                        resolver=HostnameResolver(),
+                        use_dns_cache=False,
+                    )
+                )
 
     async def close(self) -> None:
         if self.session and not self.session.closed:
@@ -645,13 +700,44 @@ class OpenAIGateway:
             port = parsed.port
             if not hostname or not port:
                 return False
-            _, writer = await asyncio.wait_for(
-                asyncio.open_connection(hostname, port),
-                timeout=settings.health_check_interval_s / 2,
-            )
-            writer.close()
-            await writer.wait_closed()
-            return True
+
+            deadline = _loop_time() + settings.health_check_interval_s / 2
+            resolve_timeout = _remaining(deadline)
+            if resolve_timeout <= 0:
+                return False
+            try:
+                addresses = await asyncio.wait_for(
+                    resolve_host(hostname, port), timeout=resolve_timeout
+                )
+            except Exception:  # noqa: BLE001 - timeout or resolver failure
+                return False
+            if not addresses:
+                return False
+
+            for address in addresses:
+                connect_timeout = _remaining(deadline)
+                if connect_timeout <= 0:
+                    break
+                try:
+                    if _has_ipv6_scope(address):
+                        if await _connect_scoped_address(address, connect_timeout):
+                            return True
+                        continue
+                    _, writer = await asyncio.wait_for(
+                        asyncio.open_connection(address.connect_host, address.port),
+                        timeout=connect_timeout,
+                    )
+                except (asyncio.TimeoutError, OSError, RuntimeError):
+                    continue
+                writer.close()
+                close_timeout = _remaining(deadline)
+                if close_timeout > 0:
+                    with suppress(Exception):
+                        await asyncio.wait_for(
+                            writer.wait_closed(), timeout=close_timeout
+                        )
+                return True
+            return False
         except Exception:  # noqa: BLE001
             return False
 
