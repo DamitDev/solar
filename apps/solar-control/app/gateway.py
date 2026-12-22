@@ -25,6 +25,12 @@ from app.models import HostStatus, RegistryEntry, WSMessageType
 from app.models.virtual_model import VirtualModelContract
 from app.redis_state import health_store, host_store, registry_store, routing_store
 from app.redis_state.routing import request_ttl_s
+from app.services.concurrency_limit import (
+    LEASE_UNSET,
+    ConcurrencyLease,
+    LeaseUnset,
+    acquire_lease,
+)
 from app.services.model_access import filter_aliases_for_patterns
 from app.services.model_list_cache import model_list_cache
 from app.services.virtual_model_cache import virtual_model_cache
@@ -2200,6 +2206,49 @@ class OpenAIGateway:
 
     # ── Public routing API ────────────────────────────────────
 
+    async def admit(
+        self,
+        model: str,
+        *,
+        model_patterns: list[str] | None,
+        api_key_id: str | None,
+        api_key_name: str | None = None,
+    ) -> ConcurrencyLease | None:
+        """Resolve the served alias and reserve a concurrency slot.
+
+        Virtual models are admitted under the first available target alias;
+        regular names use the same exact/prefix registry resolution as the
+        placement path. ``None`` means admission was skipped (unknown model,
+        unavailable virtual, or a transient resolution failure) so the existing
+        routing error path takes over without touching a counter.
+        """
+        try:
+            virtuals = await self._get_virtuals()
+            if any(vm.name == model for vm in virtuals):
+                virtual_target, virtual_reasons, _ = await self._resolve_virtual(
+                    model, model_patterns
+                )
+                if virtual_target is not None:
+                    alias = virtual_target
+                elif virtual_reasons:
+                    return None
+                else:
+                    alias = await self._resolve_model_name(model, model_patterns)
+            else:
+                alias = await self._resolve_model_name(model, model_patterns)
+        except Exception as exc:  # noqa: BLE001 - lookup failure skips admission
+            logger.debug(
+                "Concurrency admission skipped; alias resolution failed: %s", exc
+            )
+            return None
+        if alias is None:
+            return None
+        return await acquire_lease(
+            alias,
+            api_key_id=api_key_id,
+            api_key_name=api_key_name,
+        )
+
     async def route_request(
         self,
         model: str,
@@ -2213,12 +2262,20 @@ class OpenAIGateway:
         api_key_name: str | None = None,
         multipart: MultipartUpload | None = None,
         timeout_s: float | None = None,
+        lease: ConcurrencyLease | None | LeaseUnset = LEASE_UNSET,
     ) -> dict[str, Any] | UpstreamResponse:
         request_id = str(uuid.uuid4())
         start_time = time.time()
         original_model = model
 
         try:
+            if isinstance(lease, LeaseUnset):
+                lease = await self.admit(
+                    original_model,
+                    model_patterns=model_patterns,
+                    api_key_id=api_key_id,
+                    api_key_name=api_key_name,
+                )
             # The start event is what creates the registry entry and arms its
             # heartbeat (see _update_active_registry), so it belongs inside this
             # lifecycle: a cancellation or error while it is being fanned out
@@ -2623,22 +2680,26 @@ class OpenAIGateway:
                 raise ValueError(error_msg)
             raise ValueError(error_msg)
         finally:
-            # Every exit that never reached a terminal event leaves a registry
-            # entry whose heartbeat keeps refreshing it, so only the ceiling
-            # would reap it. The heartbeat registry is the cheap test (a
-            # terminal emit pops it synchronously); the schedule itself is
-            # idempotent per request, so a path that already cleaned up here
-            # keeps its own (first) reason and this call is a no-op.
-            if request_id in self._request_heartbeats:
-                self._schedule_abandoned_request(
-                    request_id,
-                    model,
-                    endpoint_id,
-                    reason=_abandon_reason(sys.exc_info()[1]),
-                    client_ip=client_ip,
-                    api_key_id=api_key_id,
-                    api_key_name=api_key_name,
-                )
+            try:
+                if isinstance(lease, ConcurrencyLease):
+                    await lease.release()
+            finally:
+                # Every exit that never reached a terminal event leaves a registry
+                # entry whose heartbeat keeps refreshing it, so only the ceiling
+                # would reap it. The heartbeat registry is the cheap test (a
+                # terminal emit pops it synchronously); the schedule itself is
+                # idempotent per request, so a path that already cleaned up here
+                # keeps its own (first) reason and this call is a no-op.
+                if request_id in self._request_heartbeats:
+                    self._schedule_abandoned_request(
+                        request_id,
+                        model,
+                        endpoint_id,
+                        reason=_abandon_reason(sys.exc_info()[1]),
+                        client_ip=client_ip,
+                        api_key_id=api_key_id,
+                        api_key_name=api_key_name,
+                    )
 
     async def stream_request(
         self,
@@ -2651,6 +2712,7 @@ class OpenAIGateway:
         model_patterns: list[str] | None = None,
         api_key_id: str | None = None,
         api_key_name: str | None = None,
+        lease: ConcurrencyLease | None | LeaseUnset = LEASE_UNSET,
     ):
         request_id = str(uuid.uuid4())
         start_time = time.time()
@@ -2658,6 +2720,13 @@ class OpenAIGateway:
         original_model = model
 
         try:
+            if isinstance(lease, LeaseUnset):
+                lease = await self.admit(
+                    original_model,
+                    model_patterns=model_patterns,
+                    api_key_id=api_key_id,
+                    api_key_name=api_key_name,
+                )
             # Same lifecycle rule as route_request: the start event creates the
             # registry entry and arms its heartbeat, so a cancellation while it
             # is being fanned out has to reach the finally below.
@@ -2980,22 +3049,26 @@ class OpenAIGateway:
                 raise ValueError(error_msg)
             raise ValueError(error_msg)
         finally:
-            # Every exit that never reached a terminal event leaves a registry
-            # entry whose heartbeat keeps refreshing it, so only the ceiling
-            # would reap it. The heartbeat registry is the cheap test (a
-            # terminal emit pops it synchronously); the schedule itself is
-            # idempotent per request, so the silent cleanup the streaming path
-            # already scheduled above keeps its reason and this call is a no-op.
-            if request_id in self._request_heartbeats:
-                self._schedule_abandoned_request(
-                    request_id,
-                    model,
-                    endpoint_id,
-                    reason=_abandon_reason(sys.exc_info()[1]),
-                    client_ip=client_ip,
-                    api_key_id=api_key_id,
-                    api_key_name=api_key_name,
-                )
+            try:
+                if isinstance(lease, ConcurrencyLease):
+                    await lease.release()
+            finally:
+                # Every exit that never reached a terminal event leaves a registry
+                # entry whose heartbeat keeps refreshing it, so only the ceiling
+                # would reap it. The heartbeat registry is the cheap test (a
+                # terminal emit pops it synchronously); the schedule itself is
+                # idempotent per request, so the silent cleanup the streaming path
+                # already scheduled above keeps its reason and this call is a no-op.
+                if request_id in self._request_heartbeats:
+                    self._schedule_abandoned_request(
+                        request_id,
+                        model,
+                        endpoint_id,
+                        reason=_abandon_reason(sys.exc_info()[1]),
+                        client_ip=client_ip,
+                        api_key_id=api_key_id,
+                        api_key_name=api_key_name,
+                    )
 
 
 gateway = OpenAIGateway()
