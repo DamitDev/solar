@@ -1079,3 +1079,174 @@ def test_lookup_sync_forwards_family_to_getaddrinfo(monkeypatch):
 
     assert host_resolver._lookup_sync("gpu.dc1.local", socket.AF_INET6) is None
     assert calls == [("gpu.dc1.local", 0, socket.AF_INET6, socket.SOCK_STREAM)]
+
+
+def test_lookup_sync_preserves_same_address_with_different_scope_ids(monkeypatch):
+    infos = [
+        (
+            socket.AF_INET6,
+            socket.SOCK_STREAM,
+            socket.IPPROTO_TCP,
+            "",
+            ("fe80::1", 0, 0, 1),
+        ),
+        (
+            socket.AF_INET6,
+            socket.SOCK_STREAM,
+            socket.IPPROTO_TCP,
+            "",
+            ("fe80::1", 0, 0, 2),
+        ),
+    ]
+    monkeypatch.setattr(
+        host_resolver.socket, "getaddrinfo", lambda *args, **kwargs: infos
+    )
+
+    addresses = host_resolver._lookup_sync("scoped.dc1.local", 0)
+
+    assert addresses is not None
+    assert [address.sockaddr for address in addresses] == [
+        ("fe80::1", 0, 0, 1),
+        ("fe80::1", 0, 0, 2),
+    ]
+
+
+def test_get_lane_executors_are_separate_and_bounded(monkeypatch):
+    monkeypatch.setattr(host_resolver, "_executor", None)
+    monkeypatch.setattr(host_resolver, "_reserve_executor", None)
+    monkeypatch.setattr(host_resolver, "_http_executor", None)
+
+    primary = host_resolver._get_executor()
+    reserve = host_resolver._get_reserve_executor()
+    http = host_resolver._get_http_executor()
+    try:
+        assert primary is not reserve
+        assert primary is not http
+        assert reserve is not http
+        assert primary._max_workers == host_resolver._EXECUTOR_WORKERS
+        assert reserve._max_workers == host_resolver._RESERVED_PROBE_WORKERS
+        assert http._max_workers == host_resolver._HTTP_EXECUTOR_WORKERS
+        assert primary._thread_name_prefix == "solar-host-dns"
+        assert reserve._thread_name_prefix == "solar-host-dns-reserve"
+        assert http._thread_name_prefix == "solar-host-dns-http"
+    finally:
+        host_resolver.shutdown_host_resolver()
+
+
+@pytest.mark.anyio
+async def test_healthy_lookup_completes_when_base_probe_workers_are_blocked(
+    monkeypatch,
+):
+    release = threading.Event()
+    started: list[str] = []
+    started_lock = threading.Lock()
+    healthy_threads: list[str] = []
+    slow_count = host_resolver._EXECUTOR_WORKERS + 1
+
+    def lookup(hostname, family):
+        if hostname.startswith("slow-"):
+            with started_lock:
+                started.append(hostname)
+            release.wait(timeout=10.0)
+            return None
+        healthy_threads.append(threading.current_thread().name)
+        return (_address("10.0.0.7"),)
+
+    monkeypatch.setattr(host_resolver, "_lookup_sync", lookup)
+    tasks = [
+        asyncio.create_task(resolve_host(f"slow-{i}.dc1.local", 8001))
+        for i in range(slow_count)
+    ]
+    try:
+        for _ in range(500):
+            with started_lock:
+                if len(started) == slow_count:
+                    break
+            await asyncio.sleep(0.01)
+        with started_lock:
+            assert len(started) == slow_count
+
+        result = await asyncio.wait_for(
+            resolve_host("healthy.dc1.local", 8001), timeout=2.0
+        )
+
+        assert result[0].sockaddr == ("10.0.0.7", 8001)
+        assert healthy_threads
+        assert healthy_threads[0].startswith("solar-host-dns")
+    finally:
+        release.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        for _ in range(200):
+            if host_resolver._probe_primary_active == 0:
+                break
+            await asyncio.sleep(0.01)
+        assert host_resolver._probe_primary_active == 0
+        await _wait_for_inflight_cleanup()
+
+
+@pytest.mark.anyio
+async def test_hostname_resolver_uses_http_lane(monkeypatch):
+    calls = []
+
+    async def spy_resolve(hostname, port, *, family=0, lane="probe"):
+        calls.append((hostname, port, family, lane))
+        return [_address("10.0.0.7", port)]
+
+    monkeypatch.setattr(host_resolver, "resolve_host", spy_resolve)
+    resolver = HostnameResolver()
+
+    records = await resolver.resolve("gpu.dc1.local", 8001, family=socket.AF_INET6)
+
+    assert calls == [("gpu.dc1.local", 8001, socket.AF_INET6, "http")]
+    assert records[0]["host"] == "10.0.0.7"
+
+
+@pytest.mark.anyio
+async def test_http_lane_uses_http_executor(monkeypatch):
+    calls = []
+
+    class FakeExecutor:
+        def submit(self, fn, *args):
+            calls.append((fn, args))
+            future = concurrent.futures.Future()
+            future.set_result(fn(*args))
+            return future
+
+    def fail_probe_executor():
+        raise AssertionError("HTTP lane must not use the probe executor")
+
+    monkeypatch.setattr(host_resolver, "_get_executor", fail_probe_executor)
+    monkeypatch.setattr(host_resolver, "_get_http_executor", lambda: FakeExecutor())
+    monkeypatch.setattr(
+        host_resolver,
+        "_lookup_sync",
+        lambda hostname, family: (_address("10.0.0.7"),),
+    )
+
+    result = await resolve_host("gpu.dc1.local", 8001, lane="http")
+
+    assert result[0].sockaddr == ("10.0.0.7", 8001)
+    assert calls and calls[0][1] == ("gpu.dc1.local", 0)
+
+
+@pytest.mark.anyio
+async def test_run_lookup_skips_cache_when_not_inflight_owner(monkeypatch):
+    monkeypatch.setattr(
+        host_resolver,
+        "_lookup_sync",
+        lambda hostname, family: (_address("10.0.0.7"),),
+    )
+    key = ("gpu.dc1.local", 0)
+    other = asyncio.create_task(asyncio.sleep(10))
+    host_resolver._inflight[key] = other
+    try:
+        result = await asyncio.wait_for(
+            host_resolver._run_lookup(key, "gpu.dc1.local", 0),
+            timeout=2.0,
+        )
+        assert result is not None
+        assert key not in host_resolver._cache
+    finally:
+        other.cancel()
+        await asyncio.gather(other, return_exceptions=True)
+        host_resolver._inflight.pop(key, None)

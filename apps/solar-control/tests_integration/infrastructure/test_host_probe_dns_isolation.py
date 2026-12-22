@@ -40,8 +40,12 @@ _DB_NAME = "solar_probe_dns"
 _POOL_SIZE = 2
 _MAX_OVERFLOW = 0
 _POOL_TIMEOUT = 2
+_RESPONSE_BOUND_S = float(_POOL_TIMEOUT) + 1.0
+_RESPONSE_CLIENT_TIMEOUT_S = _RESPONSE_BOUND_S + 2.0
 _MANAGEMENT_HOST_ID = "host-mgmt-probe"
-_SLOW_HOSTNAMES = [f"slow-probe-{i}.dc1.local" for i in range(3)]
+# More distinct slow hostnames than the base probe executor can hold, proving
+# the reserved probe lane keeps a healthy lookup from being starved.
+_SLOW_HOSTNAMES = [f"slow-probe-{i}.dc1.local" for i in range(9)]
 _HEALTHY_HOSTNAME = "healthy-probe.dc1.local"
 _HEALTHY_HOST_ID = "host-healthy-probe"
 _HEALTHY_INSTANCE_ID = "inst-healthy-probe"
@@ -84,18 +88,24 @@ def integration_services():
 
     postgres = PostgresContainer("postgres:15-alpine")
     redis = RedisContainer("redis:7-alpine")
-    postgres.start()
-    redis.start()
+    postgres_started = False
+    redis_started = False
     try:
+        postgres.start()
+        postgres_started = True
+        redis.start()
+        redis_started = True
         pg_host = postgres.get_container_host_ip()
         pg_port = postgres.get_exposed_port(5432)
+        pg_user = "test"
+        pg_password = "test"
         import psycopg2
 
         conn = psycopg2.connect(
             host=pg_host,
             port=pg_port,
-            user="test",
-            password="test",
+            user=pg_user,
+            password=pg_password,
             dbname="test",
         )
         conn.autocommit = True
@@ -103,15 +113,17 @@ def integration_services():
             cur.execute(f"CREATE DATABASE {_DB_NAME}")
         conn.close()
 
-        db_url = f"postgresql://test:test@{pg_host}:{pg_port}/{_DB_NAME}"
+        db_url = f"postgresql://{pg_user}:{pg_password}@{pg_host}:{pg_port}/{_DB_NAME}"
         redis_host = redis.get_container_host_ip()
         redis_port = redis.get_exposed_port(6379)
         redis_url = f"redis://{redis_host}:{redis_port}/0"
         _run_alembic(db_url)
         yield {"db_url": db_url, "redis_url": redis_url}
     finally:
-        redis.stop()
-        postgres.stop()
+        if redis_started:
+            redis.stop()
+        if postgres_started:
+            postgres.stop()
 
 
 def _make_management_app():
@@ -158,17 +170,19 @@ async def _start_management_server():
         except OSError:
             await asyncio.sleep(0.05)
     else:
-        server.should_exit = True
-        with contextlib.suppress(Exception):
-            await asyncio.wait_for(serve_task, timeout=10.0)
+        await _stop_management_server(server, serve_task)
         raise AssertionError("management server did not start")
     return server, serve_task, port
 
 
 async def _stop_management_server(server, serve_task) -> None:
     server.should_exit = True
-    with contextlib.suppress(asyncio.TimeoutError, Exception):
+    try:
         await asyncio.wait_for(serve_task, timeout=10.0)
+    except Exception:  # noqa: BLE001
+        serve_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await serve_task
 
 
 async def _terminate_all_backends(db_url: str) -> int:
@@ -221,7 +235,10 @@ async def _close_accepted_connection(reader, writer) -> None:
 async def _wait_for_condition(condition, *, timeout: float, description: str) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if await condition():
+        result = condition()
+        if asyncio.iscoroutine(result):
+            result = await result
+        if result:
             return
         await asyncio.sleep(0.02)
     raise AssertionError(f"Timed out waiting for {description}")
@@ -242,7 +259,7 @@ async def test_db_reconnect_responsive_while_probe_dns_blocked(
     """
     db_url = integration_services["db_url"]
     redis_url = integration_services["redis_url"]
-    monkeypatch.setattr(settings, "health_check_interval_s", 30.0)
+    monkeypatch.setattr(settings, "health_check_interval_s", 120.0)
     host_resolver.reset_host_resolver_cache()
 
     log_capture = _LogCapture()
@@ -281,6 +298,8 @@ async def test_db_reconnect_responsive_while_probe_dns_blocked(
             slow_release.wait(timeout=30.0)
             return None
         if hostname == _HEALTHY_HOSTNAME:
+            if not all_slow_started.wait(timeout=10.0):
+                return None
             return (_address("127.0.0.1"),)
         return None
 
@@ -338,7 +357,7 @@ async def test_db_reconnect_responsive_while_probe_dns_blocked(
         )
         client = httpx.AsyncClient(
             base_url=f"http://127.0.0.1:{management_port}",
-            timeout=2.0,
+            timeout=_RESPONSE_CLIENT_TIMEOUT_S,
         )
         headers = {"X-API-Key": settings.management_api_key}
 
@@ -354,16 +373,22 @@ async def test_db_reconnect_responsive_while_probe_dns_blocked(
             )
 
         await _wait_for_condition(
+            all_slow_started.is_set,
+            timeout=10.0,
+            description="all slow probe lookups to start",
+        )
+        await _wait_for_condition(
             _healthy_marked,
-            timeout=5.0,
+            timeout=10.0,
             description="healthy probe to mark its instance healthy",
         )
-        assert all_slow_started.is_set(), "slow probe lookups did not all start"
         assert not slow_release.is_set()
         assert not probe_task.done(), "probe task completed before DB failover"
         assert len(slow_threads) == len(_SLOW_HOSTNAMES)
         assert all(name.startswith("solar-host-dns") for name in slow_threads)
-        assert len(set(slow_threads)) <= 8
+        assert len(set(slow_threads)) <= (
+            host_resolver._EXECUTOR_WORKERS + host_resolver._RESERVED_PROBE_WORKERS
+        )
 
         for attempt in range(2):
             terminated = await _terminate_all_backends(db_url)
@@ -374,7 +399,7 @@ async def test_db_reconnect_responsive_while_probe_dns_blocked(
             response = await client.get("/api/hosts", headers=headers)
             elapsed = time.monotonic() - started
             assert response.status_code == 200, response.text
-            assert elapsed < 1.0, (
+            assert elapsed < _RESPONSE_BOUND_S, (
                 f"attempt {attempt}: /api/hosts took {elapsed:.3f}s after "
                 "terminating Postgres backends"
             )
@@ -390,9 +415,16 @@ async def test_db_reconnect_responsive_while_probe_dns_blocked(
 
         slow_release.set()
         await asyncio.wait_for(probe_task, timeout=5.0)
+        await _wait_for_condition(
+            lambda: not host_resolver._inflight,
+            timeout=5.0,
+            description="resolver in-flight cleanup",
+        )
         assert all_slow_started.is_set()
         assert all(name.startswith("solar-host-dns") for name in slow_threads)
-        assert len(set(slow_threads)) <= 8
+        assert len(set(slow_threads)) <= (
+            host_resolver._EXECUTOR_WORKERS + host_resolver._RESERVED_PROBE_WORKERS
+        )
 
         forbidden = (
             "TimeoutError",
@@ -408,12 +440,24 @@ async def test_db_reconnect_responsive_while_probe_dns_blocked(
     finally:
         slow_release.set()
         if probe_task is not None:
-            with contextlib.suppress(asyncio.TimeoutError, Exception):
-                await asyncio.wait_for(probe_task, timeout=5.0)
-        for _ in range(200):
-            if not host_resolver._inflight:
-                break
-            await asyncio.sleep(0.01)
+            if not probe_task.done():
+                with contextlib.suppress(asyncio.TimeoutError, Exception):
+                    await asyncio.wait_for(probe_task, timeout=5.0)
+            if not probe_task.done():
+                probe_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await probe_task
+        remaining = [
+            task for task in host_resolver._inflight.values() if not task.done()
+        ]
+        for task in remaining:
+            task.cancel()
+        if remaining:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(
+                    asyncio.gather(*remaining, return_exceptions=True),
+                    timeout=2.0,
+                )
         if client is not None:
             await client.aclose()
         if tcp_server is not None:

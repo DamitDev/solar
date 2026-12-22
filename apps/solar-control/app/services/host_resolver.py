@@ -26,8 +26,12 @@ from typing import Any
 from aiohttp.abc import AbstractResolver, ResolveResult
 
 # Large enough for a fleet's distinct probe hostnames, small enough that a DNS
-# outage cannot create unbounded threads.
+# outage cannot create unbounded threads. Probe lookups overflow into the
+# reserved probe lane once the base executor is occupied; gateway HTTP polling
+# uses its own lane so probe DNS saturation cannot delay registry refreshes.
 _EXECUTOR_WORKERS = 8
+_RESERVED_PROBE_WORKERS = 8
+_HTTP_EXECUTOR_WORKERS = 8
 
 # Repeated health probes and registry polls reuse results for the success TTL;
 # failures get a shorter TTL so a recovered host is re-tried promptly.
@@ -72,7 +76,11 @@ _CacheEntry = tuple[float, _LookupResult]
 _cache: dict[tuple[str, int], _CacheEntry] = {}
 _inflight: dict[tuple[str, int], asyncio.Task[_LookupResult]] = {}
 _executor: ThreadPoolExecutor | None = None
+_reserve_executor: ThreadPoolExecutor | None = None
+_http_executor: ThreadPoolExecutor | None = None
 _executor_lock = threading.Lock()
+_probe_primary_active = 0
+_probe_primary_lock = threading.Lock()
 
 
 def _get_executor() -> ThreadPoolExecutor:
@@ -87,14 +95,81 @@ def _get_executor() -> ThreadPoolExecutor:
     return _executor
 
 
+def _get_reserve_executor() -> ThreadPoolExecutor:
+    global _reserve_executor
+    if _reserve_executor is None:
+        with _executor_lock:
+            if _reserve_executor is None:
+                _reserve_executor = ThreadPoolExecutor(
+                    max_workers=_RESERVED_PROBE_WORKERS,
+                    thread_name_prefix="solar-host-dns-reserve",
+                )
+    return _reserve_executor
+
+
+def _get_http_executor() -> ThreadPoolExecutor:
+    global _http_executor
+    if _http_executor is None:
+        with _executor_lock:
+            if _http_executor is None:
+                _http_executor = ThreadPoolExecutor(
+                    max_workers=_HTTP_EXECUTOR_WORKERS,
+                    thread_name_prefix="solar-host-dns-http",
+                )
+    return _http_executor
+
+
+def _reserve_probe_primary_slot() -> bool:
+    global _probe_primary_active
+    with _probe_primary_lock:
+        if _probe_primary_active < _EXECUTOR_WORKERS:
+            _probe_primary_active += 1
+            return True
+    return False
+
+
+def _release_probe_primary_slot() -> None:
+    global _probe_primary_active
+    with _probe_primary_lock:
+        if _probe_primary_active > 0:
+            _probe_primary_active -= 1
+
+
+def _submit_lookup(
+    lane: str,
+    hostname: str,
+    family: int,
+):
+    counted = False
+    if lane == "http":
+        executor = _get_http_executor()
+    elif _reserve_probe_primary_slot():
+        executor = _get_executor()
+        counted = True
+    else:
+        executor = _get_reserve_executor()
+    try:
+        future = executor.submit(_lookup_sync, hostname, family)
+    except RuntimeError:
+        if counted:
+            _release_probe_primary_slot()
+        raise
+    if counted:
+        future.add_done_callback(lambda _future: _release_probe_primary_slot())
+    return future
+
+
 def shutdown_host_resolver() -> None:
-    """Release the shared probe DNS executor, cancelling queued lookups."""
-    global _executor
+    """Release the shared resolver executors, cancelling queued lookups."""
+    global _executor, _reserve_executor, _http_executor
     with _executor_lock:
-        executor = _executor
+        executors = [_executor, _reserve_executor, _http_executor]
         _executor = None
-    if executor is not None:
-        executor.shutdown(wait=False, cancel_futures=True)
+        _reserve_executor = None
+        _http_executor = None
+    for executor in executors:
+        if executor is not None:
+            executor.shutdown(wait=False, cancel_futures=True)
 
 
 atexit.register(shutdown_host_resolver)
@@ -157,9 +232,9 @@ def _lookup_sync(hostname: str, family: int) -> _LookupResult:
         return None
 
     addresses: list[ResolvedAddress] = []
-    seen: set[tuple[int, str]] = set()
+    seen: set[tuple[int, tuple[Any, ...]]] = set()
     for addr_family, socktype, proto, _canonname, sockaddr in infos:
-        identity = (addr_family, str(sockaddr[0]))
+        identity = (addr_family, tuple(sockaddr))
         if identity in seen:
             continue
         seen.add(identity)
@@ -199,12 +274,12 @@ async def _run_lookup(
     family: int,
     *,
     cache_result: bool = True,
+    lane: str = "probe",
 ) -> _LookupResult:
     try:
         loop = asyncio.get_running_loop()
         try:
-            executor = _get_executor()
-            future = executor.submit(_lookup_sync, hostname, family)
+            future = _submit_lookup(lane, hostname, family)
         except RuntimeError:
             # Executor shutdown during graceful exit is not a DNS failure; do
             # not poison the negative cache with a lifecycle error.
@@ -220,7 +295,9 @@ async def _run_lookup(
             raise
     except Exception:  # noqa: BLE001 - resolver failure means unreachable probe
         addresses = None
-    if cache_result:
+    # A task replaced by another loop must not overwrite the newer owner's
+    # cache entry when the old task eventually finishes.
+    if cache_result and _inflight.get(key) is asyncio.current_task():
         _store_cache(key, addresses, _now())
     return addresses
 
@@ -230,6 +307,7 @@ async def resolve_host(
     port: int,
     *,
     family: int = 0,
+    lane: str = "probe",
 ) -> list[ResolvedAddress]:
     """Resolve *hostname* for a probe without using the loop's DNS pool."""
     try:
@@ -278,7 +356,13 @@ async def resolve_host(
         task = None
     if task is None:
         task = asyncio.create_task(
-            _run_lookup(key, hostname, family, cache_result=not is_literal)
+            _run_lookup(
+                key,
+                hostname,
+                family,
+                cache_result=not is_literal,
+                lane=lane,
+            )
         )
         _inflight[key] = task
         task.add_done_callback(lambda done, key=key: _drop_inflight(key, done))
@@ -298,7 +382,7 @@ class HostnameResolver(AbstractResolver):
         port: int = 0,
         family: int = socket.AF_INET,
     ) -> list[ResolveResult]:
-        addresses = await resolve_host(host, port, family=int(family))
+        addresses = await resolve_host(host, port, family=int(family), lane="http")
         if not addresses:
             error = OSError(f"Name or service not known: {host}")
             error.strerror = error.args[0]
