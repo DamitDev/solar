@@ -25,6 +25,7 @@ from solar_host.models.huggingface import (
     HuggingFaceAudioConfig,
     HuggingFaceCausalConfig,
     HuggingFaceClassificationConfig,
+    HuggingFaceDecisionConfig,
     HuggingFaceEmbeddingConfig,
     HuggingFaceVisionConfig,
 )
@@ -44,6 +45,7 @@ InstanceConfig = Annotated[
     | HuggingFaceEmbeddingConfig
     | HuggingFaceVisionConfig
     | HuggingFaceAudioConfig
+    | HuggingFaceDecisionConfig
     | SglangConfig
     | VllmConfig
     | WhisperCppConfig
@@ -58,6 +60,7 @@ __all__ = [
     "HuggingFaceAudioConfig",
     "HuggingFaceCausalConfig",
     "HuggingFaceClassificationConfig",
+    "HuggingFaceDecisionConfig",
     "HuggingFaceEmbeddingConfig",
     "HuggingFaceVisionConfig",
     # Instance models

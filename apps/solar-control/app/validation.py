@@ -23,6 +23,7 @@ VALID_BACKEND_TYPES: frozenset[str] = frozenset(
         "huggingface_embedding",
         "huggingface_vision",
         "huggingface_audio",
+        "huggingface_decision",
         "sglang",
         "vllm",
         "whispercpp",
@@ -62,9 +63,9 @@ GPU_TYPE_ALIASES: dict[str, str] = {
 
 # C3 field ownership: which backend owns which field (mirrors the host's
 # config models — the duplication is intentional and pinned by a test).
-# ``huggingface`` covers all huggingface_* backends; the per-type entries
-# are the backend-specific extras (labels, normalize_embeddings,
-# use_flash_attention).
+# ``huggingface`` covers the fields every huggingface_* backend accepts; a
+# per-type entry adds that backend's own fields and may repeat the shared ones
+# its host model declares (see huggingface_audio and huggingface_decision).
 _LLAMACPP_ONLY_FIELDS: frozenset[str] = frozenset(
     {
         "model_file",
@@ -179,6 +180,17 @@ BACKEND_FIELD_OWNERS: dict[str, frozenset[str]] = {
             "language",
             "chunk_length_s",
             "batch_size",
+        }
+    ),
+    # Decision models share the HF device/dtype/trust fields and add the
+    # decision.json override path; there is no max_length (decision questions
+    # are bounded by their own contract, not a generation window).
+    "huggingface_decision": frozenset(
+        {
+            "device",
+            "dtype",
+            "trust_remote_code",
+            "decision_config",
         }
     ),
     "sglang": _SGLANG_FIELDS,
@@ -431,13 +443,13 @@ def _validate_backend_model_selection(
     mmproj = backend.get("mmproj")
     if mmproj is not None and "mmproj" not in exempt_fields:
         model_type = backend.get("model_type")
-        if model_type not in (None, "llm"):
+        if model_type not in (None, "llm", "decision"):
             errors.append(
                 {
                     "field": "backend.mmproj",
                     "message": (
                         f"mmproj is meaningless for model_type '{model_type}' — "
-                        "a projector applies to LLM vision modes only"
+                        "a projector applies to LLM and decision vision models only"
                     ),
                 }
             )

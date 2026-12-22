@@ -291,6 +291,7 @@ async def test_instance_pinning_and_release_lifecycle(http_control, stack, clean
         a_job = f"intent:{intent_a['id']}"
         b_job = f"intent:{intent_b['id']}"
         seen_replica = {"a": False, "b": False}
+        ever_held = {"a": False, "b": False}
         observed_claim = False
         deadline = _time.monotonic() + 90.0
         async with httpx.AsyncClient(
@@ -311,19 +312,33 @@ async def test_instance_pinning_and_release_lifecycle(http_control, stack, clean
                 b_holds = any(r.get("job_id") == b_job for r in reservations)
                 if a_holds or b_holds:
                     observed_claim = True
+                if a_holds:
+                    ever_held["a"] = True
+                if b_holds:
+                    ever_held["b"] = True
+                if a_holds and b_holds:
+                    raise AssertionError(
+                        "both intents held reservations on device 2 at once — "
+                        "double-booking"
+                    )
 
                 a_count = await _intent_replica_count(http_control, intent_a["id"])
                 b_count = await _intent_replica_count(http_control, intent_b["id"])
                 if b_count > 0 and not seen_replica["b"]:
                     seen_replica["b"] = True
-                    if a_holds:
+                    if a_holds and not ever_held["b"]:
                         raise AssertionError(
                             "intent B was placed while A's reservation still "
                             "pinned device 2 — double-booking"
                         )
                 if a_count > 0 and not seen_replica["a"]:
                     seen_replica["a"] = True
-                    if b_holds:
+                    # The control intent status can lag the host ledger: the
+                    # winning replica's first visibility may land after its
+                    # own cold-start reservation was released and the other
+                    # intent legitimately reserved the device. Only a replica
+                    # that never held its own reservation is a double-book.
+                    if b_holds and not ever_held["a"]:
                         raise AssertionError(
                             "intent A was placed while B's reservation still "
                             "pinned device 2 — double-booking"

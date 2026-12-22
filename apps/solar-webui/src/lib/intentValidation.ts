@@ -20,6 +20,7 @@ export const INTENT_BACKEND_TYPES = [
   'huggingface_embedding',
   'huggingface_vision',
   'huggingface_audio',
+  'huggingface_decision',
   'whispercpp',
   'nemospeech',
   'sglang',
@@ -540,6 +541,45 @@ function validateGpuDevicePositions(
   return errors;
 }
 
+/**
+ * Mirror the server's field-ownership rule for decision fields:
+ * `decision_config` belongs only to `huggingface_decision`, and decision
+ * configs carry no `max_length` (questions are bounded by their own contract).
+ */
+function validateDecisionFieldOwnership(
+  backend: Record<string, any>,
+  unchanged: readonly string[],
+): IntentFieldError[] {
+  const errors: IntentFieldError[] = [];
+  const backendType = backend.backend_type;
+  const decisionConfig = backend.decision_config;
+  if (
+    decisionConfig !== undefined &&
+    decisionConfig !== null &&
+    backendType !== 'huggingface_decision' &&
+    !unchanged.includes('decision_config')
+  ) {
+    errors.push({
+      field: 'backend.decision_config',
+      message: 'decision_config is only supported for the huggingface_decision backend',
+    });
+  }
+
+  const maxLength = backend.max_length;
+  if (
+    backendType === 'huggingface_decision' &&
+    maxLength !== undefined &&
+    maxLength !== null &&
+    !unchanged.includes('max_length')
+  ) {
+    errors.push({
+      field: 'backend.max_length',
+      message: 'max_length is not supported for the huggingface_decision backend',
+    });
+  }
+  return errors;
+}
+
 export function validateIntentRequest(
   req: IntentCreateRequest,
   unchangedFields: readonly string[] = [],
@@ -665,6 +705,7 @@ export function validateIntentRequest(
     errors.push(...validateMultiGpu(req.backend));
     errors.push(...validateDevice(req.backend, req.placement, unchangedFields));
     errors.push(...validateCudaEngineFieldOwnership(req.backend, unchangedFields));
+    errors.push(...validateDecisionFieldOwnership(req.backend, unchangedFields));
     errors.push(...validateSglang(req.backend, req.placement));
     errors.push(...validateVllm(req.backend, req.placement));
   }

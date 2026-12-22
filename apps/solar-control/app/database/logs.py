@@ -114,6 +114,8 @@ def classify_request_type(endpoint: str | None) -> str:
         return "completion"
     if "/classify" in ep:
         return "classification"
+    if "/systemone" in ep:
+        return "decision"
     if "/rerank" in ep:
         return "rerank"
     if "/tokenize" in ep:

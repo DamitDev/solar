@@ -45,6 +45,7 @@ const CATEGORY_ORDER: Record<ModelCategory, number> = {
   classification: 2,
   reranker: 3,
   transcription: 4,
+  decision: 5,
 };
 
 export function UnifiedTable({

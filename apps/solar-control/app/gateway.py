@@ -53,6 +53,14 @@ def _abandon_reason(exc: BaseException | None) -> str:
     return f"{type(exc).__name__}: {exc}"
 
 
+class SystemOneAssetConflictError(ValueError):
+    """A System One asset cannot be translated for a llama.cpp target.
+
+    Raised when the request mixes ``assets`` with native llama.cpp media
+    fields or carries an asset that cannot be converted.
+    """
+
+
 class VirtualModelUnavailableError(ValueError):
     """A virtual model's targets cannot serve the request (all dead/violating).
 
@@ -660,6 +668,21 @@ class OpenAIGateway:
             out["completion_tokens"] = int(usage["completion_tokens"])
         if isinstance(usage.get("total_tokens"), (int, float)):
             out["total_tokens"] = int(usage["total_tokens"])
+        # System One decision runtimes report input_tokens / output_tokens.
+        if "prompt_tokens" not in out and isinstance(
+            usage.get("input_tokens"), (int, float)
+        ):
+            out["prompt_tokens"] = int(usage["input_tokens"])
+        if "completion_tokens" not in out and isinstance(
+            usage.get("output_tokens"), (int, float)
+        ):
+            out["completion_tokens"] = int(usage["output_tokens"])
+        if (
+            "total_tokens" not in out
+            and "prompt_tokens" in out
+            and "completion_tokens" in out
+        ):
+            out["total_tokens"] = out["prompt_tokens"] + out["completion_tokens"]
         # prompt_tokens_details.cached_tokens (OpenAI shape, emitted by
         # llama.cpp and SGLang) is the prompt-cache hit portion.
         details = (
@@ -867,6 +890,7 @@ class OpenAIGateway:
         *,
         stream: bool = False,
         virtual: bool = False,
+        endpoint: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
         """Translate the request's ``model`` to the name the backend serves.
 
@@ -885,11 +909,16 @@ class OpenAIGateway:
         name, the rewrite targets the alias instead: it is the only name that
         ever existed on the host side.
 
-        Backends that do serve the alias (llama.cpp, HuggingFace) get the body
-        untouched, including a partial name the client used — rewriting that
-        would change long-standing behaviour for them. vLLM also serves the
-        alias, but its lookup is exact-match: a partial (prefix-resolved) name
-        is unanswerable there, a pre-existing gap for direct requests.
+        Backends that do serve the alias (llama.cpp, HuggingFace) keep the
+        ``model`` field as the client sent it — rewriting it would change
+        long-standing behaviour for them. vLLM also serves the alias, but its
+        lookup is exact-match: a partial (prefix-resolved) name is unanswerable
+        there, a pre-existing gap for direct requests.
+
+        When *endpoint* is ``/v1/systemone`` on a llama.cpp instance, the System
+        One ``assets`` map is translated to llama.cpp's media data URLs and the
+        reference placeholders are rewritten; HuggingFace targets and all other
+        endpoints keep the original assets form untouched.
 
         With *stream* the caller is the streaming relay, which can read the
         terminal ``usage`` block only when the upstream is asked to include
@@ -912,6 +941,13 @@ class OpenAIGateway:
                 body = {**data, "model": instance.model_alias}
 
         injected = False
+        if (
+            endpoint == "/v1/systemone"
+            and instance.backend_type == "llamacpp"
+            and isinstance(body, dict)
+            and isinstance(body.get("assets"), dict)
+        ):
+            body = OpenAIGateway._systemone_body_for_llamacpp(body)
         if stream:
             existing = body.get("stream_options") if isinstance(body, dict) else None
             if not isinstance(existing, dict) or not existing.get("include_usage"):
@@ -925,6 +961,146 @@ class OpenAIGateway:
                 injected = True
 
         return body, injected
+
+    @staticmethod
+    def _systemone_body_for_llamacpp(data: dict[str, Any]) -> dict[str, Any]:
+        """Translate System One ``assets`` into llama.cpp's media extension.
+
+        llama.cpp accepts media as data URLs in ``files``/``images``/``audio``
+        and places them before the state without supporting asset-reference
+        placeholders. Build the data URLs in request order and replace each
+        reference inside the supported string fields with a positional
+        ``[image N]`` marker. Mixing ``assets`` with any llama.cpp-native
+        media field is rejected: native media is placed before the converted
+        assets, so the positional markers would address the wrong image. A
+        malformed or unsupported asset is rejected too instead of being
+        forwarded untranslated, which would let a llama.cpp target answer
+        text-only to an image question.
+        """
+        assets = data.get("assets")
+        if not isinstance(assets, dict):
+            return data
+        images: list[str] = []
+        markers: dict[str, str] = {}
+        for ref, asset in assets.items():
+            if not isinstance(ref, str) or not ref or not isinstance(asset, dict):
+                raise SystemOneAssetConflictError(
+                    "asset map keys must be non-empty strings and assets must "
+                    "be objects"
+                )
+            asset_type = asset.get("type", "image")
+            if asset_type not in (None, "", "image"):
+                raise SystemOneAssetConflictError(
+                    f"unsupported asset type {asset_type!r} for asset {ref!r}"
+                )
+            fmt = asset.get("format")
+            data_base64 = asset.get("data_base64")
+            if not isinstance(fmt, str) or not fmt:
+                raise SystemOneAssetConflictError(f"asset {ref!r} is missing a format")
+            image_format = fmt.strip().lower()
+            if image_format not in ("png", "jpeg", "jpg"):
+                raise SystemOneAssetConflictError(
+                    f"unsupported asset format {fmt!r} for asset {ref!r}"
+                )
+            if image_format == "jpg":
+                # Emit the canonical subtype in the data URL; ``image/jpg`` is
+                # not a registered MIME type.
+                image_format = "jpeg"
+            if not isinstance(data_base64, str) or not data_base64:
+                raise SystemOneAssetConflictError(
+                    f"asset {ref!r} is missing data_base64"
+                )
+            markers[ref] = f"[image {len(images) + 1}]"
+            images.append(f"data:image/{image_format};base64,{data_base64}")
+
+        updated = {key: value for key, value in data.items() if key != "assets"}
+        if images:
+            if any(updated.get(key) for key in ("images", "files", "audio")):
+                raise SystemOneAssetConflictError(
+                    "cannot combine 'assets' with native 'images', 'files' or "
+                    "'audio' fields"
+                )
+            updated["images"] = images
+
+        if markers:
+            ordered_refs = sorted(markers, key=len, reverse=True)
+            pattern = re.compile("|".join(re.escape(ref) for ref in ordered_refs))
+            if "state" in updated:
+                updated["state"] = OpenAIGateway._replace_systemone_refs(
+                    updated["state"], pattern, markers
+                )
+            questions = updated.get("questions")
+            if isinstance(questions, dict):
+                rewritten: dict[Any, Any] = {}
+                for question_id, question in questions.items():
+                    if not isinstance(question, dict):
+                        rewritten[question_id] = question
+                        continue
+                    updated_question = dict(question)
+                    if "instructions" in updated_question:
+                        updated_question["instructions"] = (
+                            OpenAIGateway._replace_systemone_refs(
+                                updated_question["instructions"], pattern, markers
+                            )
+                        )
+                    if "criteria" in updated_question:
+                        updated_question["criteria"] = (
+                            OpenAIGateway._replace_systemone_refs(
+                                updated_question["criteria"], pattern, markers
+                            )
+                        )
+                    rewritten[question_id] = updated_question
+                updated["questions"] = rewritten
+        return updated
+
+    @staticmethod
+    def _replace_systemone_refs(
+        value: Any,
+        pattern: re.Pattern[str],
+        markers: dict[str, str],
+    ) -> Any:
+        """Replace asset references in string values, never in object keys."""
+
+        def replace_text(text: str) -> str:
+            return pattern.sub(lambda match: markers[match.group(0)], text)
+
+        if isinstance(value, str):
+            return replace_text(value)
+        if not isinstance(value, (dict, list)):
+            return value
+        root: Any = {} if isinstance(value, dict) else []
+        stack: list[tuple[Any, Any]] = [(value, root)]
+        while stack:
+            source, target = stack.pop()
+            if isinstance(source, dict):
+                for key, item in source.items():
+                    if isinstance(item, str):
+                        target[key] = replace_text(item)
+                    elif isinstance(item, list):
+                        child_list: list[Any] = []
+                        target[key] = child_list
+                        stack.append((item, child_list))
+                    elif isinstance(item, dict):
+                        child_dict: dict[Any, Any] = {}
+                        target[key] = child_dict
+                        stack.append((item, child_dict))
+                    else:
+                        target[key] = item
+            else:
+                for item in source:
+                    if isinstance(item, str):
+                        target.append(replace_text(item))
+                    elif isinstance(item, list):
+                        child_list = []
+                        target.append(child_list)
+                        stack.append((item, child_list))
+                    elif isinstance(item, dict):
+                        child_dict = {}
+                        target.append(child_dict)
+                        stack.append((item, child_dict))
+                    else:
+                        target.append(item)
+        return root
 
     @staticmethod
     def _upstream_fields(
@@ -1207,40 +1383,68 @@ class OpenAIGateway:
                         payload = self._restore_alias_in_models(
                             await response.json(), instance
                         )
+                        fallback_caps = (
+                            list(instance.capabilities)
+                            if instance.capabilities
+                            else (
+                                self._fallback_capabilities(instance.backend_type)
+                                if instance.backend_type == "huggingface_decision"
+                                else []
+                            )
+                        )
 
                         ollama_models = payload.get("models") or []
                         caps_by_name: dict[str, list[str]] = {}
                         for m in ollama_models:
                             if not isinstance(m, dict):
                                 continue
-                            name = m.get("name") or m.get("model")
-                            if name and name not in ollama:
-                                ollama[name] = self._override_context_metadata(
-                                    m, context_size
+                            raw_name = m.get("name")
+                            if not isinstance(raw_name, str) or not raw_name:
+                                raw_name = m.get("model")
+                            if not isinstance(raw_name, str) or not raw_name:
+                                continue
+                            name = raw_name
+                            raw_caps = m.get("capabilities")
+                            upstream_caps = (
+                                list(raw_caps)
+                                if isinstance(raw_caps, list) and raw_caps
+                                else None
+                            )
+                            if name not in ollama:
+                                entry = self._stamp_model_metadata(
+                                    self._override_context_metadata(m, context_size),
+                                    name,
                                 )
-                            caps = m.get("capabilities")
-                            if name and isinstance(caps, list):
-                                caps_by_name[name] = caps
+                                resolved_caps = self._effective_model_capabilities(
+                                    instance, upstream_caps, fallback_caps
+                                )
+                                if resolved_caps is not None:
+                                    entry = {
+                                        **entry,
+                                        "capabilities": resolved_caps,
+                                    }
+                                ollama[name] = entry
+                            if upstream_caps is not None:
+                                caps_by_name[name] = upstream_caps
 
                         oai_data = payload.get("data") or []
                         for model in oai_data:
                             if not isinstance(model, dict):
                                 continue
                             model_id = model.get("id", alias)
-                            if "capabilities" not in model and model_id in caps_by_name:
+                            current_caps = model.get("capabilities")
+                            upstream_caps = (
+                                list(current_caps)
+                                if isinstance(current_caps, list) and current_caps
+                                else caps_by_name.get(model_id)
+                            )
+                            resolved_caps = self._effective_model_capabilities(
+                                instance, upstream_caps, fallback_caps
+                            )
+                            if resolved_caps is not None:
                                 model = {
                                     **model,
-                                    "capabilities": caps_by_name[model_id],
-                                }
-                            # SGLang advertises no capabilities at all (no
-                            # Ollama-style models array to copy from). Stamp
-                            # the host-derived capabilities onto the entry so
-                            # downstream apps (e.g. the orchestrator's vision
-                            # sensor) can differentiate text vs multimodal.
-                            if "capabilities" not in model and instance.capabilities:
-                                model = {
-                                    **model,
-                                    "capabilities": instance.capabilities,
+                                    "capabilities": resolved_caps,
                                 }
                             model = self._override_context_metadata(model, context_size)
                             if model_id not in data:
@@ -1280,7 +1484,6 @@ class OpenAIGateway:
             "size": "",
             "digest": "",
             "type": "model",
-            "description": "",
             "tags": [""],
             "capabilities": fallback_caps,
             "parameters": "",
@@ -1293,8 +1496,68 @@ class OpenAIGateway:
                 "quantization_level": "",
             },
         }
-        ollama = self._override_context_metadata(ollama, context_size)
+        ollama = self._stamp_model_metadata(
+            self._override_context_metadata(ollama, context_size), alias
+        )
         return {alias: data}, {alias: ollama}
+
+    @staticmethod
+    def _stamp_model_metadata(
+        model: dict[str, Any], fallback_name: str
+    ) -> dict[str, Any]:
+        """Ensure Ollama-style entries carry TypeSafe ``ModelMetadata`` fields.
+
+        Decision clients (the TypeSafe SDK's ``models.list()``) require
+        ``name``, ``description`` and ``release_date`` on every entry; upstream
+        llama.cpp and hf_server payloads may omit the latter two, so unknown
+        values become empty strings.
+        """
+        updated = dict(model)
+        name = updated.get("name")
+        if not isinstance(name, str) or not name:
+            model_name = updated.get("model")
+            if isinstance(model_name, str) and model_name:
+                updated["name"] = model_name
+            elif isinstance(fallback_name, str) and fallback_name:
+                updated["name"] = fallback_name
+            else:
+                updated["name"] = ""
+        for field in ("description", "release_date"):
+            if not isinstance(updated.get(field), str):
+                updated[field] = ""
+        return updated
+
+    @staticmethod
+    def _effective_model_capabilities(
+        instance: RegistryEntry,
+        upstream_caps: list[str] | None,
+        fallback_caps: list[str],
+    ) -> list[str] | None:
+        """Resolve the capabilities advertised for one probed model entry.
+
+        llama.cpp serves decision models through its ordinary chat server and
+        advertises the generic ``["completion", "multimodal"]`` capabilities,
+        not ``"decision"``. For decision instances the host-derived
+        capabilities (``"decision"`` plus ``"multimodal"`` when an mmproj is
+        configured) are authoritative. Every other backend keeps upstream
+        truth: hf_server itself reports whether a decision model's processor
+        handles images.
+
+        Host-reported capabilities are a precondition for the override: a
+        llama.cpp registry entry without them reaches this method with an
+        empty ``fallback_caps`` and keeps the upstream advertisement, since
+        ``RegistryEntry`` carries no model-type marker to identify a decision
+        GGUF. When upstream provides no capabilities either, that empty
+        fallback resolves to ``None`` so the key stays absent instead of
+        inventing ``completion``.
+        """
+        if instance.backend_type == "llamacpp" and "decision" in fallback_caps:
+            return list(fallback_caps)
+        if upstream_caps is not None:
+            return list(upstream_caps)
+        if fallback_caps:
+            return list(fallback_caps)
+        return None
 
     @staticmethod
     def _fallback_capabilities(backend_type: str) -> list[str]:
@@ -1303,6 +1566,8 @@ class OpenAIGateway:
             return ["classification"]
         if backend_type == "huggingface_embedding":
             return ["embedding"]
+        if backend_type == "huggingface_decision":
+            return ["decision"]
         if backend_type in ("whispercpp", "nemospeech", "huggingface_audio"):
             return ["transcription"]
         return ["completion"]
@@ -1440,8 +1705,13 @@ class OpenAIGateway:
             virtuals = [vm for vm in virtuals if vm.name in allowed]
         for vm in virtuals:
             result["data"].append({"id": vm.name, **OpenAIGateway._virtual_entry(vm)})
+            ollama_entry = {
+                "name": vm.name,
+                "model": vm.name,
+                **OpenAIGateway._virtual_entry(vm),
+            }
             result["models"].append(
-                {"name": vm.name, "model": vm.name, **OpenAIGateway._virtual_entry(vm)}
+                OpenAIGateway._stamp_model_metadata(ollama_entry, vm.name)
             )
 
     async def _resolve_model_name(
@@ -2213,6 +2483,7 @@ class OpenAIGateway:
         api_key_name: str | None = None,
         multipart: MultipartUpload | None = None,
         timeout_s: float | None = None,
+        relay_statuses: frozenset[int] | None = None,
     ) -> dict[str, Any] | UpstreamResponse:
         request_id = str(uuid.uuid4())
         start_time = time.time()
@@ -2404,6 +2675,7 @@ class OpenAIGateway:
                                         instance,
                                         data,
                                         virtual=virtual_target is not None,
+                                        endpoint=endpoint,
                                     )[0]
                                 }
 
@@ -2446,9 +2718,14 @@ class OpenAIGateway:
                                     usage_fields = self._extract_usage_from_result(
                                         result
                                     )
-                                    usage_fields = await self._fill_usage_gaps(
-                                        usage_fields, instance
-                                    )
+                                    if endpoint != "/v1/systemone":
+                                        # System One's usage block is
+                                        # self-contained; decision runtimes
+                                        # expose no cached-token split, so a
+                                        # host probe is only a round-trip.
+                                        usage_fields = await self._fill_usage_gaps(
+                                            usage_fields, instance
+                                        )
 
                                     await self._emit_success(
                                         request_id,
@@ -2508,9 +2785,13 @@ class OpenAIGateway:
                                         api_key_id=api_key_id,
                                         api_key_name=api_key_name,
                                     )
-                                    if multipart is not None:
-                                        # The host's 400/404 body is OpenAI-shaped
-                                        # already; relaying it keeps the reason.
+                                    if multipart is not None or (
+                                        relay_statuses is not None
+                                        and response.status in relay_statuses
+                                    ):
+                                        # The host's 400/404/422/501 body is
+                                        # already contract-shaped; relaying it
+                                        # keeps the runtime's validation detail.
                                         return UpstreamResponse(
                                             response.status,
                                             error_text.encode(),
@@ -2800,6 +3081,7 @@ class OpenAIGateway:
                             data,
                             stream=(endpoint in _STREAM_USAGE_ENDPOINTS),
                             virtual=virtual_target is not None,
+                            endpoint=endpoint,
                         )
 
                         async with self.session.post(

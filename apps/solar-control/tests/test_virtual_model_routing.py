@@ -793,6 +793,8 @@ class TestVirtualModelsEntries:
         assert result["data"][0]["max_model_len"] == 200_000
         assert result["data"][0]["owned_by"] == "solar-virtual"
         assert result["models"][0]["name"] == "team"
+        assert result["models"][0]["description"] == ""
+        assert result["models"][0]["release_date"] == ""
 
     @pytest.mark.anyio
     async def test_undeclared_contract_fields_omitted(self, gateway):

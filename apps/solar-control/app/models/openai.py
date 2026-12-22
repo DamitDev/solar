@@ -1,7 +1,9 @@
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from .systemone_assets import validate_systemone_image
 
 
 class ModelInfo(BaseModel):
@@ -11,7 +13,7 @@ class ModelInfo(BaseModel):
     so downstream apps can differentiate text vs multimodal models without
     trial-and-error. Typical values: ``["completion"]``,
     ``["completion", "multimodal"]``, ``["embedding"]``, ``["classification"]``,
-    ``["transcription"]``.
+    ``["transcription"]``, ``["decision"]``.
     """
 
     id: str
@@ -142,6 +144,85 @@ class ClassifyResponse(BaseModel):
     model: str
     choices: list[ClassifyChoice]
     usage: dict[str, int]
+
+
+class SystemOneAsset(BaseModel):
+    """One image asset in the shared System One ``assets`` map."""
+
+    model_config = ConfigDict(extra="allow")
+
+    type: Literal["image"] | None = None
+    format: str = Field(..., min_length=1)
+    data_base64: str = Field(..., min_length=1)
+
+    @model_validator(mode="before")
+    @classmethod
+    def drop_multipart_part(cls, data: Any) -> Any:
+        """Drop the multipart-only ``part`` selector from both request shapes."""
+        if isinstance(data, dict) and "part" in data:
+            return {key: value for key, value in data.items() if key != "part"}
+        return data
+
+    @model_validator(mode="after")
+    def validate_image_payload(self) -> "SystemOneAsset":
+        image_format, encoded = validate_systemone_image(self.format, self.data_base64)
+        self.format = image_format
+        self.data_base64 = encoded
+        return self
+
+
+class SystemOneRequest(BaseModel):
+    """System One decision request (TypeSafe's /v1/systemone contract)."""
+
+    model_config = ConfigDict(extra="allow")
+
+    model: str
+    state: str | dict[str, Any] | list[Any]
+    questions: dict[str, dict[str, Any]] = Field(..., min_length=1, max_length=64)
+    assets: dict[str, SystemOneAsset] | None = None
+
+    @field_validator("assets")
+    @classmethod
+    def validate_asset_references(
+        cls, assets: dict[str, SystemOneAsset] | None
+    ) -> dict[str, SystemOneAsset] | None:
+        if assets is None:
+            return None
+        for ref in assets:
+            if not isinstance(ref, str) or not ref.strip():
+                raise ValueError("asset reference keys must be non-empty strings")
+        return assets
+
+    @model_validator(mode="after")
+    def reject_native_media_conflict(self) -> "SystemOneRequest":
+        extra = self.model_extra or {}
+        if self.assets and any(
+            extra.get(field) for field in ("files", "images", "audio")
+        ):
+            raise ValueError(
+                "cannot combine 'assets' with native llama.cpp 'files', "
+                "'images' or 'audio' media fields"
+            )
+        return self
+
+
+class SystemOneUsage(BaseModel):
+    """Token usage for a System One decision."""
+
+    model_config = ConfigDict(extra="allow")
+
+    input_tokens: int
+    output_tokens: int
+
+
+class SystemOneResponse(BaseModel):
+    """System One decision response keyed by the request's question names."""
+
+    model_config = ConfigDict(extra="allow")
+
+    model: str
+    answers: dict[str, dict[str, Any]]
+    usage: SystemOneUsage
 
 
 class EmbeddingRequest(BaseModel):
