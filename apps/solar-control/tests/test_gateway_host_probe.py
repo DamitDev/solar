@@ -125,6 +125,8 @@ async def test_tcp_connect_ok_connects_to_resolved_numeric_address(monkeypatch):
 
 @pytest.mark.anyio
 async def test_tcp_connect_ok_preserves_scoped_ipv6_zone(monkeypatch):
+    scoped_addresses = []
+
     async def fake_resolve(hostname, port):
         return [
             ResolvedAddress(
@@ -135,18 +137,89 @@ async def test_tcp_connect_ok_preserves_scoped_ipv6_zone(monkeypatch):
             )
         ]
 
+    async def fake_scoped_connect(address, timeout):
+        scoped_addresses.append((address.sockaddr, timeout))
+        return True
+
+    async def fail_open(*args, **kwargs):
+        raise AssertionError("scoped IPv6 must not go through open_connection")
+
     monkeypatch.setattr(gateway, "resolve_host", fake_resolve)
-    open_calls = []
-
-    async def fake_open(host, port):
-        open_calls.append((host, port))
-        return None, _Writer()
-
-    monkeypatch.setattr(gateway.asyncio, "open_connection", fake_open)
+    monkeypatch.setattr(gateway, "_connect_scoped_address", fake_scoped_connect)
+    monkeypatch.setattr(gateway.asyncio, "open_connection", fail_open)
 
     assert await gateway.OpenAIGateway()._tcp_connect_ok("http://[fe80::1%lo]:8001")
 
-    assert open_calls == [("fe80::1%1", 8001)]
+    assert len(scoped_addresses) == 1
+    assert scoped_addresses[0][0] == ("fe80::1", 8001, 0, 1)
+    assert scoped_addresses[0][1] > 0
+
+
+@pytest.mark.anyio
+async def test_connect_scoped_address_uses_resolved_sockaddr(monkeypatch):
+    calls = []
+    closed = []
+    blocking = []
+
+    class FakeSocket:
+        def setblocking(self, flag):
+            blocking.append(flag)
+
+        def close(self):
+            closed.append(True)
+
+    class FakeLoop:
+        async def sock_connect(self, sock, sockaddr):
+            calls.append((sock, sockaddr))
+
+    fake_socket = FakeSocket()
+    monkeypatch.setattr(
+        gateway.socket, "socket", lambda family, socktype, proto: fake_socket
+    )
+    monkeypatch.setattr(gateway.asyncio, "get_running_loop", lambda: FakeLoop())
+    address = ResolvedAddress(
+        family=socket.AF_INET6,
+        socktype=socket.SOCK_STREAM,
+        proto=socket.IPPROTO_TCP,
+        sockaddr=("fe80::1", 8001, 0, 1),
+    )
+
+    assert await gateway._connect_scoped_address(address, 0.5) is True
+
+    assert calls == [(fake_socket, ("fe80::1", 8001, 0, 1))]
+    assert blocking == [False]
+    assert closed == [True]
+
+
+@pytest.mark.anyio
+async def test_connect_scoped_address_returns_false_on_error(monkeypatch):
+    closed = []
+
+    class FakeSocket:
+        def setblocking(self, flag):
+            pass
+
+        def close(self):
+            closed.append(True)
+
+    class FakeLoop:
+        async def sock_connect(self, sock, sockaddr):
+            raise RuntimeError("uvloop connect failure")
+
+    fake_socket = FakeSocket()
+    monkeypatch.setattr(
+        gateway.socket, "socket", lambda family, socktype, proto: fake_socket
+    )
+    monkeypatch.setattr(gateway.asyncio, "get_running_loop", lambda: FakeLoop())
+    address = ResolvedAddress(
+        family=socket.AF_INET6,
+        socktype=socket.SOCK_STREAM,
+        proto=socket.IPPROTO_TCP,
+        sockaddr=("fe80::1", 8001, 0, 1),
+    )
+
+    assert await gateway._connect_scoped_address(address, 0.5) is False
+    assert closed == [True]
 
 
 @pytest.mark.anyio
@@ -255,6 +328,32 @@ async def test_tcp_connect_ok_returns_false_when_all_addresses_fail(monkeypatch)
 
 
 @pytest.mark.anyio
+async def test_tcp_connect_ok_tries_next_address_after_runtime_error(monkeypatch):
+    async def fake_resolve(hostname, port):
+        return [_address("10.0.0.7", port), _address("10.0.0.8", port)]
+
+    monkeypatch.setattr(gateway, "resolve_host", fake_resolve)
+    open_calls = []
+    writers = []
+
+    async def fake_open(host, port):
+        open_calls.append((host, port))
+        if host == "10.0.0.7":
+            raise RuntimeError("uvloop connection runtime error")
+        writer = _Writer()
+        writers.append(writer)
+        return None, writer
+
+    monkeypatch.setattr(gateway.asyncio, "open_connection", fake_open)
+
+    assert await gateway.OpenAIGateway()._tcp_connect_ok("http://gpu.dc1.local:8001")
+
+    assert open_calls == [("10.0.0.7", 8001), ("10.0.0.8", 8001)]
+    assert len(writers) == 1
+    assert writers[0].closed is True
+
+
+@pytest.mark.anyio
 async def test_tcp_connect_ok_invalid_url_skips_resolution(monkeypatch):
     resolve_calls = []
     open_calls = []
@@ -294,7 +393,7 @@ async def test_tcp_connect_ok_returns_false_on_unexpected_connect_error(monkeypa
 
     async def fake_open(host, port):
         open_calls.append((host, port))
-        raise RuntimeError("unexpected connect failure")
+        raise ValueError("unexpected connect failure")
 
     monkeypatch.setattr(gateway.asyncio, "open_connection", fake_open)
 

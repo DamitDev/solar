@@ -7,6 +7,7 @@ import asyncio
 import json
 import logging
 import re
+import socket
 import sys
 import time
 import uuid
@@ -25,7 +26,11 @@ from app.models import HostStatus, RegistryEntry, WSMessageType
 from app.models.virtual_model import VirtualModelContract
 from app.redis_state import health_store, host_store, registry_store, routing_store
 from app.redis_state.routing import request_ttl_s
-from app.services.host_resolver import HostnameResolver, resolve_host
+from app.services.host_resolver import (
+    HostnameResolver,
+    ResolvedAddress,
+    resolve_host,
+)
 from app.services.model_access import filter_aliases_for_patterns
 from app.services.model_list_cache import model_list_cache
 from app.services.virtual_model_cache import virtual_model_cache
@@ -60,6 +65,40 @@ def _loop_time() -> float:
 
 def _remaining(deadline: float) -> float:
     return deadline - _loop_time()
+
+
+def _has_ipv6_scope(address: ResolvedAddress) -> bool:
+    return (
+        address.family == socket.AF_INET6
+        and len(address.sockaddr) >= 4
+        and bool(address.sockaddr[3])
+    )
+
+
+async def _connect_scoped_address(address: ResolvedAddress, timeout: float) -> bool:
+    """Connect directly to a scoped IPv6 sockaddr without host re-parsing.
+
+    Passing a ``fe80::1%1`` string to ``asyncio.open_connection`` makes
+    CPython's and uvloop's numeric fast path fall back to loop getaddrinfo.
+    A nonblocking socket connected with the resolved sockaddr keeps the scope
+    id and stays off the loop's shared DNS worker pool.
+    """
+    try:
+        sock = socket.socket(address.family, address.socktype, address.proto)
+    except OSError:
+        return False
+    try:
+        sock.setblocking(False)
+        loop = asyncio.get_running_loop()
+        await asyncio.wait_for(
+            loop.sock_connect(sock, address.sockaddr),
+            timeout=timeout,
+        )
+        return True
+    except (asyncio.TimeoutError, OSError, RuntimeError):
+        return False
+    finally:
+        sock.close()
 
 
 class VirtualModelUnavailableError(ValueError):
@@ -672,11 +711,15 @@ class OpenAIGateway:
                 if connect_timeout <= 0:
                     break
                 try:
+                    if _has_ipv6_scope(address):
+                        if await _connect_scoped_address(address, connect_timeout):
+                            return True
+                        continue
                     _, writer = await asyncio.wait_for(
                         asyncio.open_connection(address.connect_host, address.port),
                         timeout=connect_timeout,
                     )
-                except (asyncio.TimeoutError, OSError):
+                except (asyncio.TimeoutError, OSError, RuntimeError):
                     continue
                 writer.close()
                 close_timeout = _remaining(deadline)
