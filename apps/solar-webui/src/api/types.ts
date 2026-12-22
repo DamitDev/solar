@@ -898,6 +898,8 @@ export interface ApiKey {
   description?: string | null;
   enabled: boolean;
   last_used_at?: string | null;
+  concurrency_group_id: string | null;
+  concurrency_overrides: Record<string, number | null>;
   created_at: string;
   updated_at: string;
 }
@@ -906,6 +908,8 @@ export interface ApiKeyCreateRequest {
   endpoint_id: string;
   name: string;
   description?: string | null;
+  concurrency_group_id?: string | null;
+  concurrency_overrides?: Record<string, number | null>;
 }
 
 export interface ApiKeyUpdateRequest {
@@ -913,6 +917,46 @@ export interface ApiKeyUpdateRequest {
   description?: string | null;
   enabled?: boolean;
   endpoint_id?: string;
+  concurrency_group_id?: string | null;
+  concurrency_overrides?: Record<string, number | null>;
+}
+
+// Concurrency limits
+
+export interface ConcurrencyGroup {
+  id: string;
+  name: string;
+  limits: Record<string, number>;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ConcurrencyGroupCreateRequest {
+  name: string;
+  limits?: Record<string, number>;
+}
+
+export interface ConcurrencyGroupUpdateRequest {
+  name?: string;
+  limits?: Record<string, number>;
+}
+
+export interface ConcurrencyIdeal {
+  alias: string;
+  ideal: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ConcurrencyLoadEntry {
+  alias: string;
+  active: number;
+  ideal: number | null;
+}
+
+export interface ConcurrencyLoadResponse {
+  generated_at: string;
+  models: ConcurrencyLoadEntry[];
 }
 
 export interface ModelPreviewRequest {

@@ -188,4 +188,64 @@ describe('SolarClient', () => {
     mock.onPost('/api/storage/delete', { items }).reply(200, results);
     await expect(client.deleteStoredModels(items)).resolves.toEqual(results);
   });
+
+  it('lists, creates, updates and deletes concurrency groups', async () => {
+    const group = {
+      id: 'group-a',
+      name: 'team-alpha',
+      limits: { core: 2 },
+      created_at: '2026-08-01T00:00:00Z',
+      updated_at: '2026-08-01T00:00:00Z',
+    };
+    const updated = { ...group, name: 'team-alpha 2', limits: { wind: 5 } };
+    mock.onGet('/api/concurrency/groups').reply(200, [group]);
+    mock.onPost('/api/concurrency/groups', { name: 'team-alpha', limits: { core: 2 } }).reply(201, group);
+    mock.onPut('/api/concurrency/groups/group-a', { name: 'team-alpha 2', limits: { wind: 5 } }).reply(200, updated);
+    mock
+      .onDelete('/api/concurrency/groups/group-a')
+      .reply(200, { message: 'Concurrency group deleted', id: 'group-a' });
+
+    await expect(client.getConcurrencyGroups()).resolves.toEqual([group]);
+    await expect(client.createConcurrencyGroup({ name: 'team-alpha', limits: { core: 2 } })).resolves.toEqual(group);
+    await expect(
+      client.updateConcurrencyGroup('group-a', { name: 'team-alpha 2', limits: { wind: 5 } }),
+    ).resolves.toEqual(updated);
+    await expect(client.deleteConcurrencyGroup('group-a')).resolves.toEqual({
+      message: 'Concurrency group deleted',
+      id: 'group-a',
+    });
+  });
+
+  it('lists, saves and deletes concurrency ideals, encoding colon aliases', async () => {
+    const ideal = {
+      alias: 'qwen3.6:35b',
+      ideal: 4,
+      created_at: '2026-08-01T00:00:00Z',
+      updated_at: '2026-08-01T00:00:00Z',
+    };
+    mock.onGet('/api/concurrency/ideals').reply(200, [ideal]);
+    mock.onPut('/api/concurrency/ideals/qwen3.6%3A35b', { ideal: 4 }).reply(200, ideal);
+    mock
+      .onDelete('/api/concurrency/ideals/qwen3.6%3A35b')
+      .reply(200, { message: 'Concurrency ideal deleted', alias: 'qwen3.6:35b' });
+
+    await expect(client.getConcurrencyIdeals()).resolves.toEqual([ideal]);
+    await expect(client.putConcurrencyIdeal('qwen3.6:35b', 4)).resolves.toEqual(ideal);
+    await expect(client.deleteConcurrencyIdeal('qwen3.6:35b')).resolves.toEqual({
+      message: 'Concurrency ideal deleted',
+      alias: 'qwen3.6:35b',
+    });
+  });
+
+  it('fetches the live concurrency load', async () => {
+    const payload = {
+      generated_at: '2026-08-01T00:00:00Z',
+      models: [
+        { alias: 'core', active: 2, ideal: 8 },
+        { alias: 'wind', active: 0, ideal: null },
+      ],
+    };
+    mock.onGet('/api/concurrency/load').reply(200, payload);
+    await expect(client.getConcurrencyLoad()).resolves.toEqual(payload);
+  });
 });
