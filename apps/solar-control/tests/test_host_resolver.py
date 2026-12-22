@@ -147,6 +147,8 @@ async def test_resolve_host_scoped_ipv6_literal_uses_lookup(monkeypatch):
     assert lookup_calls == [("fe80::1%eth0", 0), ("fe80::1%eth0", 0)]
     assert result[0].sockaddr == ("fe80::1", 8001, 0, 1)
     assert second[0].sockaddr == ("fe80::1", 8002, 0, 1)
+    assert result[0].connect_host == "fe80::1%1"
+    assert second[0].connect_host == "fe80::1%1"
     assert host_resolver._cache == {}
 
 

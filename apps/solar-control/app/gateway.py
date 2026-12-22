@@ -12,7 +12,7 @@ import time
 import uuid
 from collections import defaultdict
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, BinaryIO
@@ -25,6 +25,7 @@ from app.models import HostStatus, RegistryEntry, WSMessageType
 from app.models.virtual_model import VirtualModelContract
 from app.redis_state import health_store, host_store, registry_store, routing_store
 from app.redis_state.routing import request_ttl_s
+from app.services.host_resolver import resolve_host
 from app.services.model_access import filter_aliases_for_patterns
 from app.services.model_list_cache import model_list_cache
 from app.services.virtual_model_cache import virtual_model_cache
@@ -51,6 +52,14 @@ def _abandon_reason(exc: BaseException | None) -> str:
     if exc is None:
         return "Request ended without a terminal event"
     return f"{type(exc).__name__}: {exc}"
+
+
+def _loop_time() -> float:
+    return asyncio.get_running_loop().time()
+
+
+def _remaining(deadline: float) -> float:
+    return deadline - _loop_time()
 
 
 class VirtualModelUnavailableError(ValueError):
@@ -637,13 +646,40 @@ class OpenAIGateway:
             port = parsed.port
             if not hostname or not port:
                 return False
-            _, writer = await asyncio.wait_for(
-                asyncio.open_connection(hostname, port),
-                timeout=settings.health_check_interval_s / 2,
-            )
-            writer.close()
-            await writer.wait_closed()
-            return True
+
+            deadline = _loop_time() + settings.health_check_interval_s / 2
+            resolve_timeout = _remaining(deadline)
+            if resolve_timeout <= 0:
+                return False
+            try:
+                addresses = await asyncio.wait_for(
+                    resolve_host(hostname, port), timeout=resolve_timeout
+                )
+            except Exception:  # noqa: BLE001 - timeout or resolver failure
+                return False
+            if not addresses:
+                return False
+
+            for address in addresses:
+                connect_timeout = _remaining(deadline)
+                if connect_timeout <= 0:
+                    break
+                try:
+                    _, writer = await asyncio.wait_for(
+                        asyncio.open_connection(address.connect_host, address.port),
+                        timeout=connect_timeout,
+                    )
+                except (asyncio.TimeoutError, OSError):
+                    continue
+                writer.close()
+                close_timeout = _remaining(deadline)
+                if close_timeout > 0:
+                    with suppress(Exception):
+                        await asyncio.wait_for(
+                            writer.wait_closed(), timeout=close_timeout
+                        )
+                return True
+            return False
         except Exception:  # noqa: BLE001
             return False
 

@@ -51,6 +51,17 @@ class ResolvedAddress:
         return str(self.sockaddr[0])
 
     @property
+    def connect_host(self) -> str:
+        """Host string suitable for connections, preserving IPv6 scope ids."""
+        if (
+            self.family == socket.AF_INET6
+            and len(self.sockaddr) >= 4
+            and self.sockaddr[3]
+        ):
+            return f"{self.host}%{self.sockaddr[3]}"
+        return self.host
+
+    @property
     def port(self) -> int:
         return int(self.sockaddr[1])
 
@@ -278,17 +289,6 @@ async def resolve_host(
     return _with_port(addresses, port)
 
 
-def _result_host(address: ResolvedAddress) -> str:
-    """Preserve IPv6 scope ids in aiohttp host strings."""
-    if (
-        address.family == socket.AF_INET6
-        and len(address.sockaddr) >= 4
-        and address.sockaddr[3]
-    ):
-        return f"{address.host}%{address.sockaddr[3]}"
-    return address.host
-
-
 class HostnameResolver(AbstractResolver):
     """aiohttp resolver backed by the shared host probe resolver and cache."""
 
@@ -306,7 +306,7 @@ class HostnameResolver(AbstractResolver):
         return [
             ResolveResult(
                 hostname=host,
-                host=_result_host(address),
+                host=address.connect_host,
                 port=address.port,
                 family=address.family,
                 proto=address.proto,
