@@ -4,9 +4,10 @@ import socket
 import threading
 
 import pytest
+from aiohttp.abc import AbstractResolver
 
 from app.services import host_resolver
-from app.services.host_resolver import ResolvedAddress, resolve_host
+from app.services.host_resolver import HostnameResolver, ResolvedAddress, resolve_host
 
 
 def _address(ip: str, port: int = 0) -> ResolvedAddress:
@@ -776,6 +777,214 @@ async def test_run_lookup_propagates_task_cancellation(monkeypatch):
         if not executor.future.done():
             executor.future.cancel()
         await _finish_test_tasks(task)
+
+
+@pytest.mark.anyio
+async def test_hostname_resolver_returns_aiohttp_records(monkeypatch):
+    calls = []
+
+    def lookup(hostname, family):
+        calls.append((hostname, family))
+        return (_address("10.0.0.7"),)
+
+    monkeypatch.setattr(host_resolver, "_lookup_sync", lookup)
+    resolver = HostnameResolver()
+
+    assert isinstance(resolver, AbstractResolver)
+    records = await resolver.resolve("gpu.dc1.local", 8001)
+
+    assert calls == [("gpu.dc1.local", socket.AF_INET)]
+    assert records == [
+        {
+            "hostname": "gpu.dc1.local",
+            "host": "10.0.0.7",
+            "port": 8001,
+            "family": socket.AF_INET,
+            "proto": socket.IPPROTO_TCP,
+            "flags": 0,
+        }
+    ]
+
+
+@pytest.mark.anyio
+async def test_hostname_resolver_returns_record_per_address(monkeypatch):
+    addresses = (
+        _address("10.0.0.7"),
+        ResolvedAddress(
+            family=socket.AF_INET6,
+            socktype=socket.SOCK_STREAM,
+            proto=socket.IPPROTO_TCP,
+            sockaddr=("2001:db8::1", 0, 0, 0),
+        ),
+    )
+    monkeypatch.setattr(
+        host_resolver, "_lookup_sync", lambda hostname, family: addresses
+    )
+    resolver = HostnameResolver()
+
+    records = await resolver.resolve("multi.dc1.local", 8001, family=0)
+
+    assert records == [
+        {
+            "hostname": "multi.dc1.local",
+            "host": "10.0.0.7",
+            "port": 8001,
+            "family": socket.AF_INET,
+            "proto": socket.IPPROTO_TCP,
+            "flags": 0,
+        },
+        {
+            "hostname": "multi.dc1.local",
+            "host": "2001:db8::1",
+            "port": 8001,
+            "family": socket.AF_INET6,
+            "proto": socket.IPPROTO_TCP,
+            "flags": 0,
+        },
+    ]
+
+
+@pytest.mark.anyio
+async def test_hostname_resolver_preserves_scoped_ipv6_zone(monkeypatch):
+    scoped = ResolvedAddress(
+        family=socket.AF_INET6,
+        socktype=socket.SOCK_STREAM,
+        proto=socket.IPPROTO_TCP,
+        sockaddr=("fe80::1", 0, 0, 1),
+    )
+    monkeypatch.setattr(
+        host_resolver, "_lookup_sync", lambda hostname, family: (scoped,)
+    )
+    resolver = HostnameResolver()
+
+    records = await resolver.resolve("scoped.dc1.local", 8001, family=socket.AF_INET6)
+
+    assert records == [
+        {
+            "hostname": "scoped.dc1.local",
+            "host": "fe80::1%1",
+            "port": 8001,
+            "family": socket.AF_INET6,
+            "proto": socket.IPPROTO_TCP,
+            "flags": 0,
+        }
+    ]
+
+
+@pytest.mark.anyio
+async def test_hostname_resolver_raises_oserror_for_failed_lookup(monkeypatch):
+    calls = []
+
+    def lookup(hostname, family):
+        calls.append((hostname, family))
+        if hostname == "missing.dc1.local":
+            return
+        raise RuntimeError("resolver exploded")
+
+    monkeypatch.setattr(host_resolver, "_lookup_sync", lookup)
+    resolver = HostnameResolver()
+
+    with pytest.raises(OSError) as exc_info:
+        await resolver.resolve("missing.dc1.local", 8001)
+    assert str(exc_info.value) == "Name or service not known: missing.dc1.local"
+    assert exc_info.value.strerror == "Name or service not known: missing.dc1.local"
+    assert exc_info.value.errno is None
+
+    with pytest.raises(OSError) as exc_info:
+        await resolver.resolve("boom.dc1.local", 8001)
+    assert str(exc_info.value) == "Name or service not known: boom.dc1.local"
+    assert exc_info.value.strerror == "Name or service not known: boom.dc1.local"
+    assert exc_info.value.errno is None
+
+    assert calls == [
+        ("missing.dc1.local", socket.AF_INET),
+        ("boom.dc1.local", socket.AF_INET),
+    ]
+
+
+@pytest.mark.anyio
+async def test_hostname_resolver_forwards_family_and_shares_cache(monkeypatch):
+    calls = []
+
+    def lookup(hostname, family):
+        calls.append((hostname, family))
+        if family == socket.AF_INET6:
+            return (
+                ResolvedAddress(
+                    family=socket.AF_INET6,
+                    socktype=socket.SOCK_STREAM,
+                    proto=socket.IPPROTO_TCP,
+                    sockaddr=("2001:db8::1", 0, 0, 0),
+                ),
+            )
+        return (_address("10.0.0.7"),)
+
+    monkeypatch.setattr(host_resolver, "_lookup_sync", lookup)
+    resolver = HostnameResolver()
+
+    records = await resolver.resolve("gpu.dc1.local", 8001, family=socket.AF_INET6)
+    direct = await resolve_host("gpu.dc1.local", 8002, family=socket.AF_INET6)
+
+    assert calls == [("gpu.dc1.local", socket.AF_INET6)]
+    assert type(calls[0][1]) is int
+    assert records == [
+        {
+            "hostname": "gpu.dc1.local",
+            "host": "2001:db8::1",
+            "port": 8001,
+            "family": socket.AF_INET6,
+            "proto": socket.IPPROTO_TCP,
+            "flags": 0,
+        }
+    ]
+    assert direct[0].sockaddr == ("2001:db8::1", 8002, 0, 0)
+    assert host_resolver._cache[("gpu.dc1.local", socket.AF_INET6)][1] == (
+        ResolvedAddress(
+            family=socket.AF_INET6,
+            socktype=socket.SOCK_STREAM,
+            proto=socket.IPPROTO_TCP,
+            sockaddr=("2001:db8::1", 0, 0, 0),
+        ),
+    )
+
+    default_records = await resolver.resolve("gpu.dc1.local", 8003, family=0)
+    direct_default = await resolve_host("gpu.dc1.local", 8004)
+
+    assert calls == [("gpu.dc1.local", socket.AF_INET6), ("gpu.dc1.local", 0)]
+    assert default_records[0]["host"] == "10.0.0.7"
+    assert default_records[0]["port"] == 8003
+    assert direct_default[0].sockaddr == ("10.0.0.7", 8004)
+
+
+@pytest.mark.anyio
+async def test_hostname_resolver_close_is_noop(monkeypatch):
+    calls = []
+
+    def lookup(hostname, family):
+        calls.append((hostname, family))
+        return (_address("10.0.0.7"),)
+
+    monkeypatch.setattr(host_resolver, "_lookup_sync", lookup)
+    resolver = HostnameResolver()
+    executor = host_resolver._get_executor()
+
+    records = await resolver.resolve("gpu.dc1.local", 8001)
+    key = ("gpu.dc1.local", socket.AF_INET)
+    cached = host_resolver._cache[key]
+
+    assert await resolver.close() is None
+    assert host_resolver._get_executor() is executor
+    assert host_resolver._cache[key] is cached
+
+    again = await resolver.resolve("gpu.dc1.local", 8002)
+    assert await resolver.close() is None
+    assert host_resolver._get_executor() is executor
+    assert host_resolver._cache[key] is cached
+
+    assert calls == [("gpu.dc1.local", socket.AF_INET)]
+    assert records[0]["host"] == "10.0.0.7"
+    assert records[0]["port"] == 8001
+    assert again[0]["port"] == 8002
 
 
 def test_lookup_sync_calls_getaddrinfo_and_dedupes_preserving_order(monkeypatch):
