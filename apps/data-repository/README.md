@@ -2,6 +2,16 @@
 
 Metadata katalógus OCI artifactokhoz (modellek és datasetek), amelyeket a Harbor-ban tárolunk ORAS-on keresztül. Registration, catalog, search és URI resolution endpointokat biztosít. A Data Repository **nem** proxy-zza a blob adatokat — a consumerek közvetlenül push/pull-olnak Harbor-ba/ból.
 
+## In-cluster TLS
+
+A klaszteren belül a szolgáltatás HTTPS-t szolgál ki a chart által mountolt
+`Certificate` titkával (`UVICORN_SSL_CERTFILE` / `UVICORN_SSL_KEYFILE`).
+A régi HTTP listener addig marad, amíg minden kliens át nem állt. A kliens
+oldal `SSL_CERT_FILE` / `REQUESTS_CA_BUNDLE` változókkal a combined
+bundle-t bízza; a Docker healthcheck a `TLS_CERT_FILE` jelenlétéhez igazodik.
+A tanúsítványok a klaszter `cluster-ca-issuer`-jétől jönnek, nem a céges
+`.damit.hu` CA-tól.
+
 ## Quick Start
 
 ### 1. Környezet előkészítése
