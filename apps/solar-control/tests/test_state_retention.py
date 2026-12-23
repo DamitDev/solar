@@ -21,6 +21,7 @@ class _FakeHistory:
     def __init__(self, sampled_at: list[datetime]):
         self.rows = list(sampled_at)
         self.cutoffs: list[datetime] = []
+        self.rollup_cutoffs: list[datetime] = []
 
     async def delete_older_than(self, cutoff: datetime) -> int:
         self.cutoffs.append(cutoff)
@@ -28,6 +29,10 @@ class _FakeHistory:
         deleted = len(self.rows) - len(kept)
         self.rows = kept
         return deleted
+
+    async def delete_rollup_older_than(self, cutoff: datetime) -> tuple[int, int]:
+        self.rollup_cutoffs.append(cutoff)
+        return (0, 0)
 
 
 @pytest.mark.asyncio
@@ -48,6 +53,7 @@ async def test_retention_boundary_keeps_inside_and_deletes_beyond():
 
     assert deleted == 2
     assert fake.cutoffs == [boundary]
+    assert fake.rollup_cutoffs == [boundary]
     assert fake.rows == [boundary, boundary + timedelta(seconds=1), NOW]
 
 
@@ -66,7 +72,21 @@ async def test_retention_window_is_configurable():
         deleted = await StateHistoryRetention().cleanup_once(NOW)
 
     assert deleted == 1
+    assert fake.rollup_cutoffs == [NOW - timedelta(days=5)]
     assert fake.rows == [NOW - timedelta(days=2)]
+
+
+@pytest.mark.asyncio
+async def test_cleanup_logs_rollup_rows_and_markers_separately(caplog):
+    fake = _FakeHistory([])
+    fake.delete_rollup_older_than = AsyncMock(return_value=(4, 2))
+    with (
+        patch("app.services.state_retention.state_history_db", fake),
+        caplog.at_level("INFO", logger="app.services.state_retention"),
+    ):
+        await StateHistoryRetention().cleanup_once(NOW)
+
+    assert "removed 4 rows and 2 day markers" in caplog.text
 
 
 @pytest.mark.asyncio

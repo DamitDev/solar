@@ -1,0 +1,146 @@
+"""Daily rollup materializer for the public status page's uptime history.
+
+Closed UTC days are aggregated from ``instance_state_history`` into
+``instance_state_daily_rollup`` so status reads no longer scan 90 days of raw
+samples. The current UTC day is never materialized here: status reads compute it
+from raw history so availability stays live. Missing markers fall back to raw in
+the status read, so a pending catch-up never makes the page wrong.
+"""
+
+import asyncio
+import logging
+from datetime import datetime, timedelta, timezone
+
+from app.database.state_history import DAY_SECONDS, state_history_db, utc_day_start
+from app.redis_state.connection import redis_client
+from app.services.status_summary import WINDOW_DAYS as ROLLUP_WINDOW_DAYS
+
+logger = logging.getLogger(__name__)
+
+# Rollup coverage matches the status page's 90-day UTC bucket window
+# (today plus the previous 89 closed days).
+# Let a tick written just before midnight land before closing the day.
+_CLOSE_GRACE_SECONDS = 300.0
+# Hourly check; cheap once every closed day has a marker.
+_CHECK_INTERVAL_SECONDS = 3600.0
+_LOCK_KEY = "solar:status_rollup:lock"
+# Sized to cover a full 89-day catch-up plus margin; per-day advisory locks in
+# materialize_status_day keep overlapping passes safe if this ever expires.
+_LOCK_TTL_SECONDS = 3600.0
+_MAX_CONCURRENCY = 4
+
+
+class StatusRollup:
+    """Background loop that materializes closed UTC days for the status page."""
+
+    def __init__(self) -> None:
+        self._task: asyncio.Task[None] | None = None
+        self._stop_event = asyncio.Event()
+        self._running = False
+
+    async def start(self) -> None:
+        """Start the catch-up/daily materializer loop."""
+        if self._running:
+            return
+        self._running = True
+        self._stop_event.clear()
+        self._task = asyncio.create_task(self._loop())
+        logger.info(
+            "Status daily rollup started (window=%dd, check=%.0fs)",
+            ROLLUP_WINDOW_DAYS,
+            _CHECK_INTERVAL_SECONDS,
+        )
+
+    async def stop(self) -> None:
+        """Stop the materializer loop."""
+        self._running = False
+        self._stop_event.set()
+        if self._task:
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+            self._task = None
+        logger.info("Status daily rollup stopped")
+
+    async def _loop(self) -> None:
+        while self._running:
+            try:
+                await self._tick()
+            except Exception:
+                logger.exception("Status daily rollup pass failed")
+
+            try:
+                await asyncio.wait_for(
+                    self._stop_event.wait(),
+                    timeout=_CHECK_INTERVAL_SECONDS,
+                )
+            except asyncio.TimeoutError:
+                pass
+
+    async def _tick(self, now: datetime | None = None) -> int:
+        """Run a catch-up pass unless another replica holds the lock."""
+        acquired = await redis_client().set(
+            _LOCK_KEY,
+            "1",
+            nx=True,
+            px=int(_LOCK_TTL_SECONDS * 1000),
+        )
+        if not acquired:
+            return 0
+        return await self.run_once(now)
+
+    async def run_once(self, now: datetime | None = None) -> int:
+        """Materialize every due closed day missing a marker.
+
+        Returns the number of days materialized successfully. Per-day failures
+        are logged and left for the next pass; the raw fallback keeps status
+        reads correct in the meantime.
+        """
+        now = now or datetime.now(timezone.utc)
+        today_start = utc_day_start(now)
+        window_start = today_start - timedelta(days=ROLLUP_WINDOW_DAYS - 1)
+        if today_start <= window_start:
+            return 0
+        markers = await state_history_db.rollup_day_markers(window_start, today_start)
+        due: list[datetime] = []
+        day = window_start
+        while day < today_start:
+            day_end = day + timedelta(seconds=DAY_SECONDS)
+            if day not in markers and now >= day_end + timedelta(
+                seconds=_CLOSE_GRACE_SECONDS
+            ):
+                due.append(day)
+            day = day_end
+        if not due:
+            return 0
+
+        semaphore = asyncio.Semaphore(_MAX_CONCURRENCY)
+
+        async def materialize_one(day_start: datetime) -> int | None:
+            async with semaphore:
+                try:
+                    return await state_history_db.materialize_status_day(
+                        day_start, now=now
+                    )
+                except Exception:
+                    logger.exception(
+                        "Status daily rollup failed for %s", day_start.isoformat()
+                    )
+                    return None
+
+        results = await asyncio.gather(
+            *(materialize_one(day_start) for day_start in due)
+        )
+        succeeded = [rows for rows in results if rows is not None]
+        logger.info(
+            "Status daily rollup materialized %d/%d days (%d rows)",
+            len(succeeded),
+            len(due),
+            sum(succeeded),
+        )
+        return len(succeeded)
+
+
+status_rollup = StatusRollup()
