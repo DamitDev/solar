@@ -289,6 +289,38 @@ class InstanceStateHistoryRow(Base):
     )
 
 
+class InstanceStateDailyRollupRow(Base):
+    """One materialized UTC day of uptime ticks per alias and instance.
+
+    Closed days are aggregated from ``instance_state_history`` with the same
+    per-tick ``bool_or`` collapse as the live status query, so the status build
+    reads a few thousand rows instead of scanning 90 days of raw samples.
+    """
+
+    __tablename__ = "instance_state_daily_rollup"
+
+    bucket_start: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), primary_key=True
+    )
+    alias: Mapped[str] = mapped_column(Text, primary_key=True)
+    instance_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    ticks: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    ticks_up: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+class InstanceStateDailyRollupDayRow(Base):
+    """Marker that a closed UTC day has been materialized (even when empty)."""
+
+    __tablename__ = "instance_state_daily_rollup_days"
+
+    bucket_start: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), primary_key=True
+    )
+    materialized_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
 class StatusMessageRow(Base):
     """A maintainer-written status message shown on the public status page."""
 

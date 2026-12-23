@@ -1,0 +1,780 @@
+"""Tests for the status-page daily rollup data layer and materializer."""
+
+import asyncio
+import importlib.util
+import os
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+import pytest
+import sqlalchemy as sa
+from sqlalchemy.dialects import postgresql
+
+from app.database.state_history import (
+    DAY_SECONDS,
+    StateHistoryDB,
+    _merge_windows,
+    utc_day_start,
+)
+from app.database.tables import Base
+from app.services import status_rollup as rollup_module
+from app.services.status_rollup import StatusRollup
+from app.services.status_summary import WINDOW_DAYS as STATUS_WINDOW_DAYS
+
+NOW = datetime(2026, 10, 10, 12, 0, tzinfo=timezone.utc)
+TODAY = datetime(2026, 10, 10, tzinfo=timezone.utc)
+DAY = timedelta(seconds=DAY_SECONDS)
+
+
+class _Result:
+    def __init__(self, rows=(), rowcount=0):
+        self._rows = list(rows)
+        self.rowcount = rowcount
+
+    def all(self):
+        return list(self._rows)
+
+    def scalars(self):
+        return iter(self._rows)
+
+
+class _FakeSession:
+    def __init__(self, responses=()):
+        self.responses = list(responses)
+        self.statements = []
+        self.params = []
+        self.commits = 0
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def execute(self, stmt, params=None):
+        self.statements.append(stmt)
+        self.params.append(params)
+        if self.responses:
+            response = self.responses.pop(0)
+            return response if isinstance(response, _Result) else _Result(response)
+        return _Result(rowcount=0)
+
+    async def commit(self):
+        self.commits += 1
+
+
+def _patched(session):
+    return patch(
+        "app.database.state_history.get_session_factory",
+        lambda: lambda: session,
+    )
+
+
+def _sql(stmt, *, literal=False) -> str:
+    kwargs = {"literal_binds": True} if literal else {}
+    return str(stmt.compile(dialect=postgresql.dialect(), compile_kwargs=kwargs))
+
+
+def _day(days_ago: int) -> datetime:
+    return TODAY - timedelta(days=days_ago)
+
+
+def test_rollup_tables_have_expected_columns_and_keys():
+    rollup = Base.metadata.tables["instance_state_daily_rollup"]
+    assert {c.name for c in rollup.columns} == {
+        "bucket_start",
+        "alias",
+        "instance_id",
+        "ticks",
+        "ticks_up",
+    }
+    assert [c.name for c in rollup.primary_key.columns] == [
+        "bucket_start",
+        "alias",
+        "instance_id",
+    ]
+    marker = Base.metadata.tables["instance_state_daily_rollup_days"]
+    assert {c.name for c in marker.columns} == {"bucket_start", "materialized_at"}
+    assert [c.name for c in marker.primary_key.columns] == ["bucket_start"]
+
+
+def _load_migration(module_name: str):
+    versions = (
+        Path(__file__).resolve().parents[1]
+        / "app"
+        / "database"
+        / "migrations"
+        / "versions"
+    )
+    spec = importlib.util.spec_from_file_location(
+        module_name, versions / f"{module_name}.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class _FakeConn:
+    def __init__(self, tables=()):
+        self.tables = set(tables)
+
+    def execute(self, statement, params=None):
+        sql = str(statement)
+        name = (params or {}).get("name")
+        return SimpleNamespace(scalar=lambda: name in self.tables and "tables" in sql)
+
+
+def _table_spec(create_table_call):
+    columns = {
+        c.name: c for c in create_table_call.args[1:] if isinstance(c, sa.Column)
+    }
+    pk = next(
+        c for c in create_table_call.args[1:] if isinstance(c, sa.PrimaryKeyConstraint)
+    )
+    return columns, pk
+
+
+def test_migration_creates_both_tables_only_when_missing():
+    module = _load_migration("0015_add_instance_state_daily_rollup")
+    assert module.revision == "0015"
+    assert module.down_revision == "0013"
+    with (
+        patch("alembic.op.get_bind", return_value=_FakeConn()),
+        patch("alembic.op.create_table") as create_table,
+    ):
+        module.upgrade()
+    assert [c.args[0] for c in create_table.call_args_list] == [
+        "instance_state_daily_rollup",
+        "instance_state_daily_rollup_days",
+    ]
+    rollup_columns, rollup_pk = _table_spec(create_table.call_args_list[0])
+    assert set(rollup_columns) == {
+        "bucket_start",
+        "alias",
+        "instance_id",
+        "ticks",
+        "ticks_up",
+    }
+    assert isinstance(rollup_columns["bucket_start"].type, sa.DateTime)
+    assert rollup_columns["bucket_start"].type.timezone is True
+    assert isinstance(rollup_columns["alias"].type, sa.Text)
+    assert isinstance(rollup_columns["instance_id"].type, sa.Text)
+    assert isinstance(rollup_columns["ticks"].type, sa.BigInteger)
+    assert isinstance(rollup_columns["ticks_up"].type, sa.BigInteger)
+    assert all(not column.nullable for column in rollup_columns.values())
+    assert list(getattr(rollup_pk, "_pending_colargs", [])) == [
+        "bucket_start",
+        "alias",
+        "instance_id",
+    ]
+    assert rollup_pk.name == "instance_state_daily_rollup_pkey"
+
+    marker_columns, marker_pk = _table_spec(create_table.call_args_list[1])
+    assert set(marker_columns) == {"bucket_start", "materialized_at"}
+    assert isinstance(marker_columns["bucket_start"].type, sa.DateTime)
+    assert marker_columns["bucket_start"].type.timezone is True
+    assert isinstance(marker_columns["materialized_at"].type, sa.DateTime)
+    assert marker_columns["materialized_at"].type.timezone is True
+    assert marker_columns["materialized_at"].server_default is not None
+    assert marker_columns["materialized_at"].nullable is False
+    assert list(getattr(marker_pk, "_pending_colargs", [])) == ["bucket_start"]
+    assert marker_pk.name == "instance_state_daily_rollup_days_pkey"
+
+    conn = _FakeConn(
+        tables={
+            "instance_state_daily_rollup",
+            "instance_state_daily_rollup_days",
+        }
+    )
+    with (
+        patch("alembic.op.get_bind", return_value=conn),
+        patch("alembic.op.create_table") as create_table,
+    ):
+        module.upgrade()
+    create_table.assert_not_called()
+
+
+def test_migration_downgrade_drops_only_existing_tables():
+    module = _load_migration("0015_add_instance_state_daily_rollup")
+
+    for tables, expected in [
+        (
+            {"instance_state_daily_rollup", "instance_state_daily_rollup_days"},
+            ["instance_state_daily_rollup_days", "instance_state_daily_rollup"],
+        ),
+        ({"instance_state_daily_rollup_days"}, ["instance_state_daily_rollup_days"]),
+        ({"instance_state_daily_rollup"}, ["instance_state_daily_rollup"]),
+        (set(), []),
+    ]:
+        conn = _FakeConn(tables=tables)
+        with (
+            patch("alembic.op.get_bind", return_value=conn),
+            patch("alembic.op.drop_table") as drop_table,
+        ):
+            module.downgrade()
+        assert [c.args[0] for c in drop_table.call_args_list] == expected
+
+
+def test_rollup_window_matches_status_summary_window():
+    assert rollup_module.ROLLUP_WINDOW_DAYS == STATUS_WINDOW_DAYS
+
+
+def test_utc_day_start_and_merge_windows(monkeypatch):
+    assert utc_day_start(NOW) == TODAY
+    # Naive datetimes are treated as UTC, not host-local time. Run the check
+    # under a positive UTC offset so reading a naive value as host-local time
+    # lands on the previous UTC day.
+    old_tz = os.environ.get("TZ")
+    try:
+        monkeypatch.setenv("TZ", "Asia/Tokyo")
+        if hasattr(time, "tzset"):
+            time.tzset()
+        assert utc_day_start(datetime(2026, 10, 10, 0, 30)) == TODAY  # noqa: DTZ001
+    finally:
+        if old_tz is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = old_tz
+        if hasattr(time, "tzset"):
+            time.tzset()
+    assert utc_day_start(
+        datetime(2026, 10, 10, 1, 0, tzinfo=timezone(timedelta(hours=2)))
+    ) == _day(1)
+    merged = _merge_windows(
+        [
+            (TODAY, TODAY + DAY),
+            (TODAY - DAY, TODAY),
+            (TODAY - 3 * DAY, TODAY - 2 * DAY),
+            (TODAY, TODAY + timedelta(hours=2)),
+        ]
+    )
+    assert merged == [
+        (TODAY - 3 * DAY, TODAY - 2 * DAY),
+        (TODAY - DAY, TODAY + DAY),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_materialize_status_day_skips_unclosed_day():
+    session = _FakeSession()
+    with _patched(session):
+        written = await StateHistoryDB().materialize_status_day(TODAY, now=NOW)
+    assert written == 0
+    assert session.statements == []
+
+
+@pytest.mark.asyncio
+async def test_materialize_status_day_respects_close_grace_window():
+    day = _day(1)
+    just_before = TODAY + timedelta(minutes=5) - timedelta(seconds=1)
+    session = _FakeSession()
+    with _patched(session):
+        written = await StateHistoryDB().materialize_status_day(day, now=just_before)
+    assert written == 0
+    assert session.statements == []
+
+    at_boundary = TODAY + timedelta(minutes=5)
+    session = _FakeSession([_Result(), _Result([])])
+    with _patched(session):
+        written = await StateHistoryDB().materialize_status_day(day, now=at_boundary)
+    assert written == 0
+    assert len(session.statements) == 4
+
+
+@pytest.mark.asyncio
+async def test_materialize_status_day_replaces_day_and_marks_it():
+    day = _day(1)
+    raw_row = SimpleNamespace(alias="core", instance_id="i1", ticks=4, ticks_up=3)
+    session = _FakeSession([_Result(), _Result([raw_row])])
+    with _patched(session):
+        written = await StateHistoryDB().materialize_status_day(day, now=NOW)
+
+    assert written == 1
+    assert len(session.statements) == 5
+    lock_sql = _sql(session.statements[0])
+    assert "pg_advisory_xact_lock" in lock_sql
+    assert "instance_state_daily_rollup" in lock_sql
+    assert session.params[0] == {"day": day.isoformat()}
+    raw_sql = _sql(session.statements[1])
+    assert "bool_or" in raw_sql
+    assert (
+        "GROUP BY instance_state_history.alias, instance_state_history.instance_id, "
+        "instance_state_history.sampled_at" in raw_sql
+    )
+    assert _sql(session.statements[2]).startswith(
+        "DELETE FROM instance_state_daily_rollup"
+    )
+    assert session.params[3] == [
+        {
+            "bucket_start": day,
+            "alias": "core",
+            "instance_id": "i1",
+            "ticks": 4,
+            "ticks_up": 3,
+        }
+    ]
+    marker_sql = _sql(session.statements[4])
+    assert "INSERT INTO instance_state_daily_rollup_days" in marker_sql
+    assert "ON CONFLICT (bucket_start) DO UPDATE" in marker_sql
+    assert session.commits == 1
+
+
+@pytest.mark.asyncio
+async def test_materialize_empty_day_still_records_marker_without_rollup_inserts():
+    session = _FakeSession([_Result(), _Result([])])
+    with _patched(session):
+        written = await StateHistoryDB().materialize_status_day(_day(1), now=NOW)
+
+    assert written == 0
+    assert len(session.statements) == 4
+    sqls = [_sql(stmt) for stmt in session.statements]
+    assert "pg_advisory_xact_lock" in sqls[0]
+    assert "bool_or" in sqls[1]
+    assert sqls[2].startswith("DELETE FROM instance_state_daily_rollup")
+    assert "INSERT INTO instance_state_daily_rollup_days" in sqls[3]
+    assert not any(
+        isinstance(stmt, sa.sql.dml.Insert)
+        and stmt.table.name == "instance_state_daily_rollup"
+        for stmt in session.statements
+    )
+
+
+@pytest.mark.asyncio
+async def test_raw_buckets_collapse_ticks_and_sum_instances_into_aliases():
+    rows = [
+        SimpleNamespace(
+            alias="core", instance_id="i1", bucket=1000.0, ticks=2, ticks_up=1
+        ),
+        SimpleNamespace(
+            alias="core", instance_id="i2", bucket=1000.0, ticks=3, ticks_up=3
+        ),
+        SimpleNamespace(
+            alias="wind", instance_id="i1", bucket=1000.0, ticks=4, ticks_up=4
+        ),
+    ]
+    session = _FakeSession([_Result(rows)])
+    windows = [(TODAY - DAY, TODAY), (TODAY - DAY, TODAY), (TODAY, NOW)]
+    by_alias, by_instance = await StateHistoryDB()._raw_buckets_in_session(
+        session, windows
+    )
+
+    assert by_alias == {"core": {1000: (5, 4)}, "wind": {1000: (4, 4)}}
+    assert by_instance == {"i1": {1000: (6, 5)}, "i2": {1000: (3, 3)}}
+    sql = _sql(session.statements[0], literal=True)
+    assert "bool_or" in sql
+    assert (
+        "GROUP BY instance_state_history.alias, instance_state_history.instance_id, instance_state_history.sampled_at"
+        in sql
+    )
+    assert sql.count("sampled_at >=") == 1
+
+
+@pytest.mark.asyncio
+async def test_status_buckets_reads_rollup_and_raw_only_for_current_day():
+    day1 = _day(2)
+    day2 = _day(1)
+    epoch1 = int(day1.timestamp())
+    epoch2 = int(day2.timestamp())
+    today_epoch = int(TODAY.timestamp())
+    rollup_rows = [
+        SimpleNamespace(
+            bucket_start=day1,
+            alias="core",
+            instance_id="i1",
+            ticks=10,
+            ticks_up=9,
+        ),
+        SimpleNamespace(
+            bucket_start=day2,
+            alias="core",
+            instance_id="i1",
+            ticks=10,
+            ticks_up=10,
+        ),
+    ]
+    raw_rows = [
+        SimpleNamespace(
+            alias="core",
+            instance_id="i1",
+            bucket=today_epoch,
+            ticks=5,
+            ticks_up=5,
+        )
+    ]
+    session = _FakeSession(
+        [
+            _Result([day1, day2]),
+            _Result(rollup_rows),
+            _Result(raw_rows),
+        ]
+    )
+    with _patched(session):
+        by_alias, by_instance = await StateHistoryDB().status_buckets(
+            day1, NOW, now=NOW
+        )
+
+    expected = {epoch1: (10, 9), epoch2: (10, 10), today_epoch: (5, 5)}
+    assert by_alias == {"core": expected}
+    assert by_instance == {"i1": expected}
+    raw_sql = _sql(session.statements[2], literal=True)
+    assert "2026-10-10" in raw_sql
+    assert "2026-10-08" not in raw_sql
+    assert "2026-10-09" not in raw_sql
+
+
+@pytest.mark.asyncio
+async def test_status_buckets_falls_back_to_raw_for_missing_marker_day():
+    day1 = _day(2)
+    day2 = _day(1)
+    rollup_rows = [
+        SimpleNamespace(
+            bucket_start=day1,
+            alias="core",
+            instance_id="i1",
+            ticks=10,
+            ticks_up=9,
+        )
+    ]
+    raw_rows = [
+        SimpleNamespace(
+            alias="core",
+            instance_id="i1",
+            bucket=int(day2.timestamp()),
+            ticks=8,
+            ticks_up=8,
+        ),
+        SimpleNamespace(
+            alias="core",
+            instance_id="i1",
+            bucket=int(TODAY.timestamp()),
+            ticks=2,
+            ticks_up=2,
+        ),
+    ]
+    session = _FakeSession(
+        [
+            _Result([day1]),
+            _Result(rollup_rows),
+            _Result(raw_rows),
+        ]
+    )
+    with _patched(session):
+        by_alias, _ = await StateHistoryDB().status_buckets(day1, NOW, now=NOW)
+
+    assert by_alias == {
+        "core": {
+            int(day1.timestamp()): (10, 9),
+            int(day2.timestamp()): (8, 8),
+            int(TODAY.timestamp()): (2, 2),
+        }
+    }
+    raw_sql = _sql(session.statements[2], literal=True)
+    assert "2026-10-09" in raw_sql
+    assert "2026-10-10" in raw_sql
+    assert "2026-10-08" not in raw_sql
+
+
+@pytest.mark.asyncio
+async def test_status_buckets_filters_rollup_and_raw_to_requested_components():
+    day = _day(1)
+    session = _FakeSession(
+        [
+            _Result([day]),
+            _Result([]),
+            _Result([]),
+        ]
+    )
+    with _patched(session):
+        result = await StateHistoryDB().status_buckets(
+            day,
+            NOW,
+            now=NOW,
+            aliases=["wind", "core", "wind"],
+            instance_ids=["i2", "i1", "i2"],
+        )
+    assert result == ({}, {})
+    rollup_sql = _sql(session.statements[1], literal=True)
+    raw_sql = _sql(session.statements[2], literal=True)
+    assert "instance_state_daily_rollup.alias IN ('core', 'wind')" in rollup_sql
+    assert "instance_state_daily_rollup.instance_id IN ('i1', 'i2')" in rollup_sql
+    assert "instance_state_history.alias IN ('core', 'wind')" in raw_sql
+    assert "instance_state_history.instance_id IN ('i1', 'i2')" in raw_sql
+
+
+@pytest.mark.asyncio
+async def test_status_buckets_partial_day_uses_clipped_raw_window():
+    day = _day(2)
+    start = day + timedelta(hours=6)
+    end = day + timedelta(hours=18)
+    raw_rows = [
+        SimpleNamespace(
+            alias="core",
+            instance_id="i1",
+            bucket=int(day.timestamp()),
+            ticks=2,
+            ticks_up=1,
+        )
+    ]
+    session = _FakeSession([_Result(raw_rows)])
+    with _patched(session):
+        by_alias, by_instance = await StateHistoryDB().status_buckets(
+            start, end, now=NOW
+        )
+
+    assert len(session.statements) == 1
+    assert by_alias == {"core": {int(day.timestamp()): (2, 1)}}
+    assert by_instance == {"i1": {int(day.timestamp()): (2, 1)}}
+    raw_sql = _sql(session.statements[0], literal=True)
+    assert "2026-10-08 06:00:00" in raw_sql
+    assert "2026-10-08 18:00:00" in raw_sql
+    assert "2026-10-08 00:00:00" not in raw_sql
+
+
+@pytest.mark.asyncio
+async def test_status_buckets_empty_for_inverted_window():
+    session = _FakeSession()
+    with _patched(session):
+        result = await StateHistoryDB().status_buckets(NOW, TODAY, now=NOW)
+    assert result == ({}, {})
+    assert session.statements == []
+
+
+@pytest.mark.asyncio
+async def test_delete_rollup_older_than_deletes_rows_and_markers():
+    cutoff = NOW - timedelta(days=5)
+    session = _FakeSession([_Result(rowcount=5), _Result(rowcount=2)])
+    with _patched(session):
+        deleted = await StateHistoryDB().delete_rollup_older_than(cutoff)
+    assert deleted == (5, 2)
+    rollup_sql = _sql(session.statements[0], literal=True)
+    marker_sql = _sql(session.statements[1], literal=True)
+    assert "DELETE FROM instance_state_daily_rollup " in rollup_sql
+    assert "DELETE FROM instance_state_daily_rollup_days " in marker_sql
+    assert "bucket_start <" in rollup_sql and "bucket_start <=" not in rollup_sql
+    assert "bucket_start <" in marker_sql and "bucket_start <=" not in marker_sql
+    assert session.commits == 1
+
+
+@pytest.mark.asyncio
+async def test_rollup_day_markers_normalizes_days():
+    non_midnight = _day(2) + timedelta(hours=5)
+    offset_day = datetime(2026, 10, 9, 23, 0, tzinfo=timezone(timedelta(hours=2)))
+    session = _FakeSession([_Result([non_midnight, offset_day])])
+    with _patched(session):
+        markers = await StateHistoryDB().rollup_day_markers(_day(3), TODAY)
+    assert markers == {_day(2), _day(1)}
+
+
+@pytest.mark.asyncio
+async def test_rollup_rows_normalize_bucket_epochs():
+    row = SimpleNamespace(
+        bucket_start=_day(1) + timedelta(hours=5),
+        alias="core",
+        instance_id="i1",
+        ticks=4,
+        ticks_up=3,
+    )
+    session = _FakeSession([_Result([row])])
+    rows = await StateHistoryDB()._rollup_rows_in_session(session, [_day(1)])
+    assert rows == [("core", "i1", int(_day(1).timestamp()), 4, 3)]
+
+
+class _FakeDB:
+    def __init__(self, markers=(), rows=None, fail_days=()):
+        self.markers = set(markers)
+        self.rows = rows or {}
+        self.fail_days = set(fail_days)
+        self.marker_calls = []
+        self.calls = []
+
+    async def rollup_day_markers(self, start, end):
+        self.marker_calls.append((start, end))
+        return set(self.markers)
+
+    async def materialize_status_day(self, day, *, now=None):
+        self.calls.append((day, now))
+        if day in self.fail_days:
+            raise RuntimeError("boom")
+        return self.rows.get(day, 1)
+
+
+@pytest.mark.asyncio
+async def test_run_once_materializes_only_due_missing_days(monkeypatch):
+    monkeypatch.setattr(rollup_module, "ROLLUP_WINDOW_DAYS", 4)
+    fake = _FakeDB(markers={_day(3)})
+    with patch.object(rollup_module, "state_history_db", fake):
+        processed = await StatusRollup().run_once(NOW)
+
+    # Window covers closed days -3, -2, -1; -3 is already marked.
+    assert processed == 2
+    assert fake.marker_calls == [(_day(3), TODAY)]
+    assert [call[0] for call in fake.calls] == [_day(2), _day(1)]
+    assert all(call[1] == NOW for call in fake.calls)
+
+
+@pytest.mark.asyncio
+async def test_run_once_respects_midnight_grace_window(monkeypatch):
+    monkeypatch.setattr(rollup_module, "ROLLUP_WINDOW_DAYS", 3)
+    just_before = TODAY + timedelta(minutes=5) - timedelta(seconds=1)
+    fake_before = _FakeDB()
+    with patch.object(rollup_module, "state_history_db", fake_before):
+        processed_before = await StatusRollup().run_once(just_before)
+
+    # Yesterday (Oct 9) is not due until 00:05 UTC; Oct 8 is due.
+    assert processed_before == 1
+    assert [call[0] for call in fake_before.calls] == [_day(2)]
+
+    at_boundary = TODAY + timedelta(minutes=5)
+    fake_after = _FakeDB()
+    with patch.object(rollup_module, "state_history_db", fake_after):
+        processed_after = await StatusRollup().run_once(at_boundary)
+
+    assert processed_after == 2
+    assert [call[0] for call in fake_after.calls] == [_day(2), _day(1)]
+
+
+@pytest.mark.asyncio
+async def test_run_once_never_materializes_current_day(monkeypatch):
+    monkeypatch.setattr(rollup_module, "ROLLUP_WINDOW_DAYS", 2)
+    fake = _FakeDB()
+    with patch.object(rollup_module, "state_history_db", fake):
+        await StatusRollup().run_once(NOW)
+    assert all(call[0] < TODAY for call in fake.calls)
+    assert len(fake.calls) == 1
+    assert fake.calls[0][0] == _day(1)
+
+
+@pytest.mark.asyncio
+async def test_run_once_skips_when_all_days_are_marked(monkeypatch):
+    monkeypatch.setattr(rollup_module, "ROLLUP_WINDOW_DAYS", 4)
+    fake = _FakeDB(markers={_day(3), _day(2), _day(1)})
+    with patch.object(rollup_module, "state_history_db", fake):
+        processed = await StatusRollup().run_once(NOW)
+    assert processed == 0
+    assert fake.calls == []
+
+
+@pytest.mark.asyncio
+async def test_run_once_continues_after_one_day_fails(monkeypatch):
+    monkeypatch.setattr(rollup_module, "ROLLUP_WINDOW_DAYS", 4)
+    fake = _FakeDB(markers={_day(3)}, fail_days={_day(2)})
+    with patch.object(rollup_module, "state_history_db", fake):
+        processed = await StatusRollup().run_once(NOW)
+    assert processed == 1
+    assert [call[0] for call in fake.calls] == [_day(2), _day(1)]
+
+
+@pytest.mark.asyncio
+async def test_tick_skips_when_another_replica_holds_the_lock():
+    redis = AsyncMock()
+    redis.set.return_value = None
+    job = StatusRollup()
+    with (
+        patch("app.services.status_rollup.redis_client", return_value=redis),
+        patch.object(job, "run_once", AsyncMock(return_value=2)) as run_once,
+    ):
+        assert await job._tick(NOW) == 0
+    run_once.assert_not_awaited()
+    redis.eval.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_tick_runs_when_lock_acquired_and_releases_it():
+    redis = AsyncMock()
+    redis.set.return_value = True
+    job = StatusRollup()
+    with (
+        patch("app.services.status_rollup.redis_client", return_value=redis),
+        patch.object(job, "run_once", AsyncMock(return_value=3)) as run_once,
+    ):
+        assert await job._tick(NOW) == 3
+    run_once.assert_awaited_once_with(NOW)
+    assert redis.set.await_args.args[0] == rollup_module._LOCK_KEY
+    token = redis.set.await_args.args[1]
+    assert isinstance(token, str) and len(token) == 32
+    assert redis.set.await_args.kwargs["nx"] is True
+    assert redis.set.await_args.kwargs["px"] == 600_000
+    assert rollup_module._LOCK_TTL_SECONDS < rollup_module._CHECK_INTERVAL_SECONDS
+    redis.eval.assert_awaited_once()
+    release_args = redis.eval.await_args.args
+    assert release_args[0] == rollup_module._RELEASE_LOCK_SCRIPT
+    assert release_args[1] == 1
+    assert release_args[2] == rollup_module._LOCK_KEY
+    assert release_args[3] == token
+    assert "redis.call('get', KEYS[1]) == ARGV[1]" in release_args[0]
+    assert "redis.call('del', KEYS[1])" in release_args[0]
+
+
+@pytest.mark.asyncio
+async def test_tick_releases_lock_when_run_once_raises():
+    redis = AsyncMock()
+    redis.set.return_value = True
+    job = StatusRollup()
+    with (
+        patch("app.services.status_rollup.redis_client", return_value=redis),
+        patch.object(job, "run_once", AsyncMock(side_effect=RuntimeError("boom"))),
+        pytest.raises(RuntimeError, match="boom"),
+    ):
+        await job._tick(NOW)
+    token = redis.set.await_args.args[1]
+    assert redis.eval.await_args.args[3] == token
+
+
+@pytest.mark.asyncio
+async def test_tick_runs_without_lease_when_redis_set_fails(caplog):
+    redis = AsyncMock()
+    redis.set.side_effect = ConnectionError("redis down")
+    job = StatusRollup()
+    with (
+        caplog.at_level("WARNING", logger="app.services.status_rollup"),
+        patch("app.services.status_rollup.redis_client", return_value=redis),
+        patch.object(job, "run_once", AsyncMock(return_value=4)) as run_once,
+    ):
+        assert await job._tick(NOW) == 4
+    run_once.assert_awaited_once_with(NOW)
+    redis.eval.assert_not_awaited()
+    assert "lock unavailable" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_tick_swallows_release_failure(caplog):
+    redis = AsyncMock()
+    redis.set.return_value = True
+    redis.eval.side_effect = ConnectionError("redis down")
+    job = StatusRollup()
+    with (
+        caplog.at_level("WARNING", logger="app.services.status_rollup"),
+        patch("app.services.status_rollup.redis_client", return_value=redis),
+        patch.object(job, "run_once", AsyncMock(return_value=2)),
+    ):
+        assert await job._tick(NOW) == 2
+    assert "lock release failed" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_loop_survives_failing_tick_and_stops_cleanly():
+    job = StatusRollup()
+    calls = 0
+    two_calls = asyncio.Event()
+
+    async def _tick():
+        nonlocal calls
+        calls += 1
+        if calls >= 2:
+            two_calls.set()
+        raise RuntimeError("boom")
+
+    with (
+        patch.object(job, "_tick", _tick),
+        patch.object(rollup_module, "_CHECK_INTERVAL_SECONDS", 0.01),
+    ):
+        await job.start()
+        await asyncio.wait_for(two_calls.wait(), timeout=2)
+        await job.stop()
+
+    assert calls >= 2
+    assert job._task is None
+    assert not job._running
