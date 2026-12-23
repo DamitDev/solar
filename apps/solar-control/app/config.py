@@ -201,15 +201,12 @@ class Settings(BaseSettings):
 
     # Full status response cache (seconds): the whole payload is rebuilt on
     # every request otherwise, and a flood of unauthenticated reads would pay
-    # that cost each time. A status-message write invalidates the writer
-    # replica explicitly; the other replicas serve the old payload for at most
-    # this TTL.
+    # that cost each time. This is the freshness window after a build; after
+    # it expires, readers get the previous payload while one background refresh
+    # rebuilds it (there is no maximum stale age while refreshes fail). A
+    # status-message write invalidates the writer replica explicitly; the other
+    # replicas serve the old payload until their next successful refresh.
     status_response_cache_ttl_s: float = 10.0
-
-    # How long an unauthenticated /api/status reader waits for the single-flight
-    # build lock before it builds its own response; a stuck build must not park
-    # every reader behind it.
-    status_cache_wait_timeout_s: float = 5.0
 
     # Cursor proxy (/cursor/v1, S-059)
     # Self-HTTP target: solar-control's own /v1 gateway on the pod port.

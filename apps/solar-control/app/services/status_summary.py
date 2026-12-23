@@ -162,7 +162,11 @@ class StatusSummaryService:
         self._cache: dict[Any, tuple[float, Any]] = {}
         self._response: StatusSummary | None = None
         self._response_expires_at = 0.0
-        self._build_lock = asyncio.Lock()
+        self._refresh_task: asyncio.Task[StatusSummary] | None = None
+        # Strong references to tasks detached by clear_cache(); asyncio only
+        # keeps weak task references, so an in-flight detached refresh must be
+        # held here until its done callback runs.
+        self._detached_tasks: set[asyncio.Task[StatusSummary]] = set()
         self._generation = 0
 
     def clear_cache(self) -> None:
@@ -170,43 +174,71 @@ class StatusSummaryService:
         self._response = None
         self._response_expires_at = 0.0
         # A build already in flight must not store the pre-write payload
-        # with a fresh deadline after this invalidation.
+        # with a fresh deadline after this invalidation. Detaching the task
+        # lets the next reader start a fresh build; the old task is kept in a
+        # strong-reference set until it finishes, and its generation snapshot
+        # makes it discard the result.
         self._generation += 1
+        task = self._refresh_task
+        self._refresh_task = None
+        if task is not None and not task.done():
+            self._detached_tasks.add(task)
+
+    def _ensure_refresh(self) -> asyncio.Task[StatusSummary]:
+        task = self._refresh_task
+        if task is None or task.done():
+            generation = self._generation
+            task = asyncio.create_task(self._refresh(generation))
+            self._refresh_task = task
+            task.add_done_callback(self._refresh_done)
+        return task
+
+    def _refresh_done(self, task: asyncio.Task[StatusSummary]) -> None:
+        self._detached_tasks.discard(task)
+        if self._refresh_task is task:
+            self._refresh_task = None
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.warning(
+                "Status summary: refresh failed",
+                exc_info=(type(exc), exc, exc.__traceback__),
+            )
+
+    async def _refresh(self, generation: int) -> StatusSummary:
+        """Build one shared response and store it if still current."""
+        now = time.monotonic()
+        if self._response is not None and now < self._response_expires_at:
+            return self._response
+        result = self._restamp(await self._build())
+        if generation == self._generation:
+            self._response = result
+            self._response_expires_at = (
+                time.monotonic() + settings.status_response_cache_ttl_s
+            )
+        return result
 
     async def build(self) -> StatusSummary:
         """Reuse the whole response for ``status_response_cache_ttl_s``.
 
-        A single-flight lock makes a burst of misses trigger one build; the
-        deadline starts after the build, and a build that raced an invalidation
-        is returned but not stored. ``generated_at`` is re-stamped on every
-        response because the status page compares message start times against it.
-        The lock wait is bounded: a stuck build must not queue every
-        unauthenticated reader behind it.
+        A burst of misses shares one refresh task. Cold readers await that
+        task through ``asyncio.shield`` so a request cancellation does not
+        cancel the shared build. Once any response exists, an expired one is
+        served immediately with a fresh ``generated_at`` while one background
+        refresh rebuilds it; a slow rebuild never blocks a reader. A build that
+        raced an invalidation is returned but not stored. ``generated_at`` is
+        re-stamped on every response because the status page compares message
+        start times against it.
         """
         now = time.monotonic()
         if self._response is not None and now < self._response_expires_at:
             return self._restamp(self._response)
-        try:
-            await asyncio.wait_for(
-                self._build_lock.acquire(),
-                timeout=settings.status_cache_wait_timeout_s,
-            )
-        except TimeoutError:
-            return self._restamp(await self._build())
-        try:
-            now = time.monotonic()
-            if self._response is not None and now < self._response_expires_at:
-                return self._restamp(self._response)
-            generation = self._generation
-            result = self._restamp(await self._build())
-            if generation == self._generation:
-                self._response = result
-                self._response_expires_at = (
-                    time.monotonic() + settings.status_response_cache_ttl_s
-                )
-            return result
-        finally:
-            self._build_lock.release()
+        if self._response is not None:
+            self._ensure_refresh()
+            return self._restamp(self._response)
+        task = self._ensure_refresh()
+        return self._restamp(await asyncio.shield(task))
 
     @staticmethod
     def _restamp(summary: StatusSummary) -> StatusSummary:
