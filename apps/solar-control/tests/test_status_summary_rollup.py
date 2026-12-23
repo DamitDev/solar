@@ -1,5 +1,6 @@
 """Tests for the status summary's single rollup-backed history read."""
 
+import asyncio
 import copy
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -155,6 +156,16 @@ def _sources(
         )
 
 
+async def _build_after_expiry(svc: StatusSummaryService):
+    """Trigger the stale-served background refresh, await it, return fresh."""
+    await svc.build()
+    task = svc._refresh_task
+    assert task is not None
+    await task
+    await asyncio.sleep(0)
+    return await svc.build()
+
+
 @pytest.mark.anyio
 async def test_cold_build_issues_one_history_query_and_reuses_cache(monkeypatch):
     clock = [100.0]
@@ -205,12 +216,12 @@ async def test_cold_build_issues_one_history_query_and_reuses_cache(monkeypatch)
 
         # Response TTL expired, history TTL still valid: rebuild, reuse history.
         clock[0] += 11
-        await svc.build()
+        await _build_after_expiry(svc)
         assert mocks.buckets.await_count == 1
 
         # History TTL expired: one new loader call.
         clock[0] += 50
-        await svc.build()
+        await _build_after_expiry(svc)
         assert mocks.buckets.await_count == 2
 
 
@@ -240,7 +251,7 @@ async def test_new_alias_changes_cache_key_and_keeps_old_components(monkeypatch)
         live.append(_sample("wind", "i2"))
         intents.append(_intent("wind"))
         by_alias["wind"] = {today: (10, 4)}
-        second = await svc.build()
+        second = await _build_after_expiry(svc)
 
         assert mocks.buckets.await_count == 2
         assert [alias.alias for alias in second.aliases] == ["core", "wind"]
@@ -255,7 +266,7 @@ async def test_new_alias_changes_cache_key_and_keeps_old_components(monkeypatch)
         registry.pop("core")
         live[:] = [sample for sample in live if sample.alias != "core"]
         intents[:] = [intent for intent in intents if intent.alias != "core"]
-        third = await svc.build()
+        third = await _build_after_expiry(svc)
 
         assert mocks.buckets.await_count == 3
         assert [alias.alias for alias in third.aliases] == ["wind"]
@@ -279,7 +290,7 @@ async def test_new_unmanaged_instance_changes_cache_key(monkeypatch):
         clock[0] += 11
         live.append(_sample("adhoc", "i3"))
         by_instance["i3"] = {today: (10, 10)}
-        second = await svc.build()
+        second = await _build_after_expiry(svc)
 
         assert mocks.buckets.await_count == 2
         assert [item.instance_id for item in second.instances] == ["i2", "i3"]
@@ -292,7 +303,7 @@ async def test_new_unmanaged_instance_changes_cache_key(monkeypatch):
         # Removing a different instance yields a never-seen key and drops it.
         clock[0] += 11
         live[:] = [sample for sample in live if sample.instance_id != "i2"]
-        third = await svc.build()
+        third = await _build_after_expiry(svc)
 
         assert mocks.buckets.await_count == 3
         assert [item.instance_id for item in third.instances] == ["i3"]
@@ -362,7 +373,7 @@ async def test_payload_parity_messages_and_current_day_refresh(monkeypatch):
 
         clock[0] += 61
         by_alias["core"][today] = (10, 0)
-        refreshed = await svc.build()
+        refreshed = await _build_after_expiry(svc)
 
         rows = {alias.alias: alias for alias in refreshed.aliases}
         assert rows["core"].history[-1].uptime == 0.0
@@ -449,7 +460,7 @@ async def test_failed_history_read_is_not_cached_and_retries(monkeypatch):
         assert mocks.buckets.await_count == 1
 
         clock[0] += 11
-        second = await svc.build()
+        second = await _build_after_expiry(svc)
         assert mocks.buckets.await_count == 2
         assert second.aliases[0].history[-1].uptime == 1.0
 
@@ -490,7 +501,7 @@ async def test_utc_midnight_changes_cache_key_and_reloads_history(monkeypatch):
         clock[0] += 11
         _MidnightDatetime.current = datetime(2026, 10, 10, 0, 1, tzinfo=timezone.utc)
         by_alias["core"][day2_start] = (10, 8)
-        second = await svc.build()
+        second = await _build_after_expiry(svc)
 
         assert mocks.buckets.await_count == 2
         second_start = mocks.buckets.await_args.args[0]
