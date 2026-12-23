@@ -9,9 +9,15 @@ the status read, so a pending catch-up never makes the page wrong.
 
 import asyncio
 import logging
+import uuid
 from datetime import datetime, timedelta, timezone
 
-from app.database.state_history import DAY_SECONDS, state_history_db, utc_day_start
+from app.database.state_history import (
+    CLOSE_GRACE_SECONDS,
+    DAY_SECONDS,
+    state_history_db,
+    utc_day_start,
+)
 from app.redis_state.connection import redis_client
 from app.services.status_summary import WINDOW_DAYS as ROLLUP_WINDOW_DAYS
 
@@ -20,14 +26,21 @@ logger = logging.getLogger(__name__)
 # Rollup coverage matches the status page's 90-day UTC bucket window
 # (today plus the previous 89 closed days).
 # Let a tick written just before midnight land before closing the day.
-_CLOSE_GRACE_SECONDS = 300.0
+_CLOSE_GRACE_SECONDS = CLOSE_GRACE_SECONDS
 # Hourly check; cheap once every closed day has a marker.
 _CHECK_INTERVAL_SECONDS = 3600.0
 _LOCK_KEY = "solar:status_rollup:lock"
-# Sized to cover a full 89-day catch-up plus margin; per-day advisory locks in
-# materialize_status_day keep overlapping passes safe if this ever expires.
-_LOCK_TTL_SECONDS = 3600.0
+# Held only for one pass and released in finally; a short TTL bounds recovery
+# if a replica dies mid-pass. Per-day advisory locks in materialize_status_day
+# keep overlapping passes safe if a very large catch-up outlives the lease.
+_LOCK_TTL_SECONDS = 600.0
 _MAX_CONCURRENCY = 4
+_RELEASE_LOCK_SCRIPT = """
+if redis.call('get', KEYS[1]) == ARGV[1] then
+    return redis.call('del', KEYS[1])
+end
+return 0
+"""
 
 
 class StatusRollup:
@@ -80,16 +93,37 @@ class StatusRollup:
                 pass
 
     async def _tick(self, now: datetime | None = None) -> int:
-        """Run a catch-up pass unless another replica holds the lock."""
-        acquired = await redis_client().set(
-            _LOCK_KEY,
-            "1",
-            nx=True,
-            px=int(_LOCK_TTL_SECONDS * 1000),
-        )
+        """Run a catch-up pass unless another replica holds the lock.
+
+        The Redis lease is advisory: when Redis is unreachable the pass still
+        runs because materialize_status_day serializes overlapping days with
+        Postgres advisory locks. The lease is released in a finally block with
+        a compare-and-delete so a pass that overran its TTL cannot drop a
+        successor's lease.
+        """
+        token = uuid.uuid4().hex
+        try:
+            acquired = await redis_client().set(
+                _LOCK_KEY,
+                token,
+                nx=True,
+                px=int(_LOCK_TTL_SECONDS * 1000),
+            )
+        except Exception:
+            logger.warning(
+                "Status daily rollup lock unavailable; running without lease",
+                exc_info=True,
+            )
+            return await self.run_once(now)
         if not acquired:
             return 0
-        return await self.run_once(now)
+        try:
+            return await self.run_once(now)
+        finally:
+            try:
+                await redis_client().eval(_RELEASE_LOCK_SCRIPT, 1, _LOCK_KEY, token)
+            except Exception:
+                logger.warning("Status daily rollup lock release failed", exc_info=True)
 
     async def run_once(self, now: datetime | None = None) -> int:
         """Materialize every due closed day missing a marker.

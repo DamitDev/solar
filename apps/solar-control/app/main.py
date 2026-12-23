@@ -164,6 +164,13 @@ async def lifespan(app: FastAPI):
     except Exception as e:  # noqa: BLE001
         logger.error("Error stopping status daily rollup: %s", e)
 
+    try:
+        from app.services.status_summary import status_summary_service
+
+        await status_summary_service.stop()
+    except Exception as e:  # noqa: BLE001
+        logger.error("Error stopping status summary refresh: %s", e)
+
     await close_redis()
     await close_db()
     logger.info("Solar Control shut down")

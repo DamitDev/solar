@@ -235,6 +235,91 @@ async def test_failed_background_refresh_keeps_stale_and_retries(monkeypatch, ca
 
 
 @pytest.mark.anyio
+async def test_cold_waiters_share_one_failed_refresh_and_retry_later():
+    svc = StatusSummaryService()
+    gate = asyncio.Event()
+    started = asyncio.Event()
+    calls = 0
+
+    async def failing() -> _Payload:
+        nonlocal calls
+        calls += 1
+        started.set()
+        await gate.wait()
+        raise RuntimeError("cold build failed")
+
+    with patch.object(svc, "_build", side_effect=failing):
+        first = asyncio.create_task(svc.build())
+        await started.wait()
+        second = asyncio.create_task(svc.build())
+        await asyncio.sleep(0)
+        gate.set()
+        results = await asyncio.gather(first, second, return_exceptions=True)
+
+    await asyncio.sleep(0)
+    assert calls == 1
+    assert all(isinstance(result, RuntimeError) for result in results)
+    assert svc._response is None
+    assert svc._refresh_task is None
+
+    retry = AsyncMock(return_value=_Payload("recovered"))
+    with patch.object(svc, "_build", retry):
+        fresh = await svc.build()
+    assert fresh.value == "recovered"
+    assert retry.await_count == 1
+    assert svc._response is not None
+
+
+@pytest.mark.anyio
+async def test_stop_cancels_current_and_detached_refresh_tasks():
+    svc = StatusSummaryService()
+    first_started = asyncio.Event()
+    first_gate = asyncio.Event()
+
+    async def first_slow() -> _Payload:
+        first_started.set()
+        await first_gate.wait()
+        return _Payload("first")
+
+    with patch.object(svc, "_build", side_effect=first_slow):
+        first_reader = asyncio.create_task(svc.build())
+        await first_started.wait()
+        current = svc._refresh_task
+        assert current is not None
+        svc.clear_cache()
+        assert current in svc._detached_tasks
+        assert svc._refresh_task is None
+
+        second_started = asyncio.Event()
+        second_gate = asyncio.Event()
+
+        async def second_slow() -> _Payload:
+            second_started.set()
+            await second_gate.wait()
+            return _Payload("second")
+
+        with patch.object(svc, "_build", side_effect=second_slow):
+            second_reader = asyncio.create_task(svc.build())
+            await second_started.wait()
+            current_second = svc._refresh_task
+            assert current_second is not None
+            assert current_second is not current
+
+            await svc.stop()
+            assert svc._refresh_task is None
+            assert svc._detached_tasks == set()
+            assert current.cancelled()
+            assert current_second.cancelled()
+
+            for reader in (first_reader, second_reader):
+                with pytest.raises(asyncio.CancelledError):
+                    await reader
+
+    # Idempotent when nothing is in flight.
+    await svc.stop()
+
+
+@pytest.mark.anyio
 async def test_clear_cache_before_pending_refresh_starts_does_not_store(monkeypatch):
     clock = [100.0]
     monkeypatch.setattr("app.services.status_summary.time.monotonic", lambda: clock[0])

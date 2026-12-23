@@ -1,9 +1,20 @@
 """PostgreSQL-backed instance state history (batch insert + windowed reads)."""
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import and_, delete, func, insert, literal_column, or_, select, text
+from sqlalchemy import (
+    and_,
+    delete,
+    false,
+    func,
+    insert,
+    literal_column,
+    or_,
+    select,
+    text,
+)
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from .connection import get_session_factory, isolated_db_op
@@ -16,6 +27,8 @@ from .tables import (
 STATE_RUNNING = "running"
 STATE_OFFLINE = "offline"
 DAY_SECONDS = 86400
+# Let a tick written just before UTC midnight land before closing the day.
+CLOSE_GRACE_SECONDS = 300.0
 
 Buckets = dict[int, tuple[int, int]]
 
@@ -78,6 +91,31 @@ def _merge_into(destination: dict[str, Buckets], source: dict[str, Buckets]) -> 
         target = destination.setdefault(key, {})
         for epoch, (ticks, ticks_up) in buckets.items():
             _add_bucket(target, epoch, ticks, ticks_up)
+
+
+def _component_clause(
+    alias_col,
+    instance_col,
+    aliases: Iterable[str] | None,
+    instance_ids: Iterable[str] | None,
+):
+    """Filter rollup/raw rows to the requested alias or instance components.
+
+    ``None`` for both arguments means no filter (fleet-wide read). Passing
+    empty collections for both means no component matches.
+    """
+    if aliases is None and instance_ids is None:
+        return None
+    clauses = []
+    if aliases:
+        clauses.append(alias_col.in_(sorted(set(aliases))))
+    if instance_ids:
+        clauses.append(instance_col.in_(sorted(set(instance_ids))))
+    if not clauses:
+        return false()
+    if len(clauses) == 1:
+        return clauses[0]
+    return or_(*clauses)
 
 
 @dataclass(frozen=True)
@@ -233,14 +271,17 @@ class StateHistoryDB:
     ) -> int:
         """Recompute one closed UTC day's rollup from raw history.
 
-        Returns the number of rollup rows written. A day that has not ended yet
-        is skipped (returns 0). Existing rows and the day marker are replaced
-        atomically, so repeated runs are idempotent.
+        Returns the number of rollup rows written. A day that has not ended
+        yet, or is still inside ``CLOSE_GRACE_SECONDS`` after UTC midnight of
+        the following day, is skipped (returns 0). Existing rows and the day
+        marker are replaced atomically, so repeated runs are idempotent. Once
+        a day is materialized it is frozen: rows arriving after the grace
+        window are not replayed automatically.
         """
         day_start = utc_day_start(day)
         day_end = day_start + timedelta(seconds=DAY_SECONDS)
         now = now or datetime.now(timezone.utc)
-        if day_end > now:
+        if day_end + timedelta(seconds=CLOSE_GRACE_SECONDS) > now:
             return 0
         table = InstanceStateHistoryRow
         rollup = InstanceStateDailyRollupRow
@@ -311,7 +352,12 @@ class StateHistoryDB:
         return {utc_day_start(value) for value in result.scalars()}
 
     async def _rollup_rows_in_session(
-        self, session, days: list[datetime]
+        self,
+        session,
+        days: list[datetime],
+        *,
+        aliases: Iterable[str] | None = None,
+        instance_ids: Iterable[str] | None = None,
     ) -> list[tuple[str, str, int, int, int]]:
         rollup = InstanceStateDailyRollupRow
         stmt = select(
@@ -321,6 +367,11 @@ class StateHistoryDB:
             rollup.ticks,
             rollup.ticks_up,
         ).where(rollup.bucket_start.in_(days))
+        component_clause = _component_clause(
+            rollup.alias, rollup.instance_id, aliases, instance_ids
+        )
+        if component_clause is not None:
+            stmt = stmt.where(component_clause)
         result = await session.execute(stmt)
         return [
             (
@@ -337,6 +388,9 @@ class StateHistoryDB:
         self,
         session,
         windows: list[tuple[datetime, datetime]],
+        *,
+        aliases: Iterable[str] | None = None,
+        instance_ids: Iterable[str] | None = None,
     ) -> tuple[dict[str, Buckets], dict[str, Buckets]]:
         spans = _merge_windows(windows)
         if not spans:
@@ -347,6 +401,11 @@ class StateHistoryDB:
             for start, end in spans
         ]
         where = predicates[0] if len(predicates) == 1 else or_(*predicates)
+        component_clause = _component_clause(
+            table.alias, table.instance_id, aliases, instance_ids
+        )
+        if component_clause is not None:
+            where = and_(where, component_clause)
         ticks = (
             select(
                 table.alias.label("alias"),
@@ -384,7 +443,13 @@ class StateHistoryDB:
 
     @isolated_db_op
     async def status_buckets(
-        self, start: datetime, end: datetime, *, now: datetime | None = None
+        self,
+        start: datetime,
+        end: datetime,
+        *,
+        now: datetime | None = None,
+        aliases: Iterable[str] | None = None,
+        instance_ids: Iterable[str] | None = None,
     ) -> tuple[dict[str, Buckets], dict[str, Buckets]]:
         """Combined per-alias and per-instance daily buckets for the status page.
 
@@ -392,6 +457,11 @@ class StateHistoryDB:
         and the still-open current UTC day are computed exactly from raw history
         with the same per-tick collapse. Returns sparse
         ``(by_alias, by_instance)`` maps keyed by bucket epoch seconds.
+
+        ``aliases`` and ``instance_ids`` optionally restrict both the rollup and
+        raw reads to the requested components (passing neither keeps the
+        fleet-wide read). The filter is a union: rows matching a requested
+        alias or a requested instance id are included.
 
         Ticks are accumulated per alias: a same-timestamp duplicate row for one
         instance under a different alias counts once for each alias in both
@@ -401,6 +471,10 @@ class StateHistoryDB:
         now = now or datetime.now(timezone.utc)
         if end <= start:
             return {}, {}
+        alias_filter = sorted(set(aliases)) if aliases is not None else None
+        instance_filter = (
+            sorted(set(instance_ids)) if instance_ids is not None else None
+        )
         today_start = utc_day_start(now)
         closed_end = min(end, today_start)
         by_alias: dict[str, Buckets] = {}
@@ -424,13 +498,21 @@ class StateHistoryDB:
             materialized = [day for day in closed_days if day in markers]
             missing = [day for day in closed_days if day not in markers]
             if materialized:
+                rollup_kwargs = {}
+                if alias_filter is not None:
+                    rollup_kwargs["aliases"] = alias_filter
+                if instance_filter is not None:
+                    rollup_kwargs["instance_ids"] = instance_filter
+                rollup_rows = await self._rollup_rows_in_session(
+                    session, materialized, **rollup_kwargs
+                )
                 for (
                     alias,
                     instance_id,
                     epoch,
                     ticks,
                     ticks_up,
-                ) in await self._rollup_rows_in_session(session, materialized):
+                ) in rollup_rows:
                     _add_component_row(
                         by_alias,
                         by_instance,
@@ -446,8 +528,13 @@ class StateHistoryDB:
             if end > today_start:
                 raw_windows.append((max(today_start, start), end))
             if raw_windows:
+                raw_kwargs = {}
+                if alias_filter is not None:
+                    raw_kwargs["aliases"] = alias_filter
+                if instance_filter is not None:
+                    raw_kwargs["instance_ids"] = instance_filter
                 raw_alias, raw_instance = await self._raw_buckets_in_session(
-                    session, raw_windows
+                    session, raw_windows, **raw_kwargs
                 )
                 _merge_into(by_alias, raw_alias)
                 _merge_into(by_instance, raw_instance)

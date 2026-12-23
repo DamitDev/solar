@@ -210,6 +210,44 @@ async def _materialize_closed_days(now: datetime = NOW) -> None:
 
 
 @pytest.mark.asyncio
+async def test_status_buckets_filters_requested_components(rollup_db):
+    await _seed(rollup_db)
+    await _materialize_closed_days()
+
+    db = StateHistoryDB()
+    by_alias, by_instance = await db.status_buckets(
+        WINDOW_START, NOW, now=NOW, aliases=["core"], instance_ids=[]
+    )
+    assert set(by_alias) == {"core"}
+    assert set(by_instance) == {"core-1", "core-2"}
+    old_alias, old_instance = await _old_maps(rollup_db, ["core"], ["core-1", "core-2"])
+    assert by_alias["core"] == old_alias["core"]
+    assert by_instance["core-1"] == old_instance["core-1"]
+    assert by_instance["core-2"] == old_instance["core-2"]
+
+    # An empty component filter matches nothing rather than falling back to
+    # the fleet-wide read.
+    empty_alias, empty_instance = await db.status_buckets(
+        WINDOW_START, NOW, now=NOW, aliases=[], instance_ids=[]
+    )
+    assert empty_alias == {} and empty_instance == {}
+
+    # Both dimensions together are a union, not an intersection: core rows
+    # match by alias while wind-1 rows match by instance id (including its
+    # mid-day alias-change tick under "other").
+    mixed_alias, mixed_instance = await db.status_buckets(
+        WINDOW_START, NOW, now=NOW, aliases=["core"], instance_ids=["wind-1"]
+    )
+    assert set(mixed_alias) == {"core", "wind", "other"}
+    assert set(mixed_instance) == {"core-1", "core-2", "wind-1"}
+    assert mixed_alias["core"] == old_alias["core"]
+    old_wind1 = await db.availability_buckets(
+        WINDOW_START, NOW, DAY_SECONDS, instance_id="wind-1"
+    )
+    assert mixed_instance["wind-1"] == old_wind1
+
+
+@pytest.mark.asyncio
 async def test_materialize_matches_old_queries_and_marks_empty_day(rollup_db):
     await _seed(rollup_db)
     await _materialize_closed_days()
@@ -595,8 +633,12 @@ async def test_materialize_is_idempotent_and_replaces_day(rollup_db):
 @pytest.mark.asyncio
 async def test_utc_midnight_moves_day_from_current_to_closed(rollup_db):
     await _seed(rollup_db)
-    await _materialize_closed_days(now=TODAY)
+    # Materialize after the 5-minute grace so Oct 9 is rollup-backed rather than
+    # silently served through the raw missing-marker fallback.
+    await _materialize_closed_days(now=TODAY + timedelta(minutes=5))
     db = StateHistoryDB()
+    markers = await db.rollup_day_markers(WINDOW_START, TODAY)
+    assert TODAY - timedelta(days=1) in markers
     # At exactly Oct 10 00:00, today has no rows yet and Oct 9 is closed rollup.
     by_alias, _ = await db.status_buckets(WINDOW_START, TODAY, now=TODAY)
     assert int(TODAY.timestamp()) not in by_alias["core"]
@@ -631,3 +673,5 @@ async def test_delete_rollup_older_than_removes_rows_and_markers(rollup_db):
     assert all(row.bucket_start >= cutoff for row in remaining_rows)
     assert remaining_markers
     assert all(row.bucket_start >= cutoff for row in remaining_markers)
+    # The boundary day survives because deletion is strictly older-than.
+    assert any(row.bucket_start == cutoff for row in remaining_markers)
