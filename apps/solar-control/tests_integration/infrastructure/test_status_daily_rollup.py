@@ -11,7 +11,8 @@ import asyncio
 import importlib.util
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 import pytest
 import pytest_asyncio
@@ -23,6 +24,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.database.state_history import (
     DAY_SECONDS,
     StateHistoryDB,
+    StateSample,
     utc_day_start,
 )
 from app.database.tables import (
@@ -31,6 +33,15 @@ from app.database.tables import (
     InstanceStateDailyRollupRow,
     InstanceStateHistoryRow,
 )
+from app.models.gateway import RegistryEntry
+from app.models.intent import IntentPhase
+from app.models.virtual_model import VirtualModelContract, VirtualModelResponse
+from app.services.status_summary import (
+    StatusSummaryService,
+    uptime_series,
+    window_start,
+)
+from app.services.virtual_model_cache import virtual_model_cache
 
 NOW = datetime(2026, 10, 10, 12, 0, tzinfo=timezone.utc)
 TODAY = datetime(2026, 10, 10, tzinfo=timezone.utc)
@@ -224,6 +235,159 @@ async def test_materialize_matches_old_queries_and_marks_empty_day(rollup_db):
     assert by_alias["core"][d1_epoch] == (8, 7)
     core1 = by_instance["core-1"][d1_epoch]
     assert core1 == (4, 4)
+
+
+@pytest.mark.asyncio
+async def test_cross_alias_duplicate_tick_accumulates_per_alias(rollup_db):
+    """Documented rollup semantics for conflicting same-timestamp aliases.
+
+    Per-alias history still matches the legacy per-alias queries, but the
+    per-alias rollup cannot reproduce the legacy instance-wide bool_or collapse
+    across two aliases: by_instance (and VM target sums) count the tick once
+    per alias.
+    """
+    rows = _seed_rows()
+    other_day = TODAY - timedelta(days=1)
+    rows.append(_row("other", "wind-1", "h4", "offline", _tick(other_day, 18)))
+    async with rollup_db() as session:
+        await session.execute(insert(InstanceStateHistoryRow), rows)
+        await session.commit()
+    await _materialize_closed_days()
+    db = StateHistoryDB()
+    by_alias, by_instance = await db.status_buckets(WINDOW_START, NOW, now=NOW)
+    d1_epoch = int(other_day.timestamp())
+    old_wind = await db.availability_buckets(
+        WINDOW_START, NOW, DAY_SECONDS, aliases=["wind"]
+    )
+    old_other = await db.availability_buckets(
+        WINDOW_START, NOW, DAY_SECONDS, aliases=["other"]
+    )
+    assert by_alias["wind"] == old_wind
+    assert by_alias["other"] == old_other
+    assert by_alias["wind"][d1_epoch] == (3, 3)
+    assert by_alias["other"][d1_epoch] == (2, 1)
+    assert by_instance["wind-1"][d1_epoch] == (5, 4)
+    old_instance = await db.availability_buckets(
+        WINDOW_START, NOW, DAY_SECONDS, instance_id="wind-1"
+    )
+    assert old_instance[d1_epoch] == (4, 4)
+
+
+class _FixedDatetime(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return NOW
+
+
+@pytest.mark.asyncio
+async def test_status_summary_payload_matches_old_per_component_queries(rollup_db):
+    await _seed(rollup_db)
+    await _materialize_closed_days()
+    registry = {
+        "core": [
+            RegistryEntry(
+                host_id="h1",
+                instance_id="core-1",
+                url="http://h1",
+                api_key="k",
+                model_alias="core",
+            ),
+            RegistryEntry(
+                host_id="h2",
+                instance_id="core-2",
+                url="http://h2",
+                api_key="k",
+                model_alias="core",
+            ),
+        ],
+        "wind": [
+            RegistryEntry(
+                host_id="h3",
+                instance_id="wind-1",
+                url="http://h3",
+                api_key="k",
+                model_alias="wind",
+            ),
+        ],
+    }
+    live_samples = [
+        StateSample("core", "core-1", "h1", "running", NOW),
+        StateSample("core", "core-2", "h2", "offline", NOW),
+        StateSample("wind", "wind-1", "h3", "running", NOW),
+    ]
+    vms = [
+        VirtualModelResponse(
+            id="00000000-0000-0000-0000-000000000000",
+            name="team-chat",
+            targets=["core", "wind"],
+            contract=VirtualModelContract(),
+        )
+    ]
+    intents = [
+        SimpleNamespace(alias="other", status=SimpleNamespace(phase=IntentPhase.READY))
+    ]
+
+    with (
+        patch(
+            "app.services.status_summary.datetime",
+            _FixedDatetime,
+        ),
+        patch(
+            "app.services.status_summary.registry_store.get_registry",
+            AsyncMock(return_value=registry),
+        ),
+        patch(
+            "app.services.status_summary.state_sampler.observe",
+            AsyncMock(return_value=live_samples),
+        ),
+        patch(
+            "app.services.status_summary.intent_db.list_intents",
+            AsyncMock(return_value=intents),
+        ),
+        patch(
+            "app.services.status_summary.virtual_model_db.list_all",
+            AsyncMock(return_value=vms),
+        ),
+        patch.object(virtual_model_cache, "get_all", return_value=None),
+        patch.object(virtual_model_cache, "set_all"),
+        patch(
+            "app.services.status_summary.status_message_db.list_not_ended",
+            AsyncMock(return_value=[]),
+        ),
+    ):
+        summary = await StatusSummaryService().build()
+
+    start = window_start(NOW)
+    db = StateHistoryDB()
+    old_alias = {
+        alias: await db.availability_buckets(start, NOW, DAY_SECONDS, aliases=[alias])
+        for alias in ("core", "wind", "other")
+    }
+    old_vm = await db.availability_buckets(
+        start, NOW, DAY_SECONDS, aliases=["core", "wind"]
+    )
+    old_instances = {
+        instance_id: await db.availability_buckets(
+            start, NOW, DAY_SECONDS, instance_id=instance_id
+        )
+        for instance_id in ("core-1", "core-2", "wind-1")
+    }
+
+    rows = {alias.alias: alias for alias in summary.aliases}
+    assert set(rows) == {"core", "wind", "other"}
+    for alias, buckets in old_alias.items():
+        expected_points, expected_pct = uptime_series(start, NOW, buckets)
+        assert rows[alias].history == expected_points
+        assert rows[alias].uptime_pct == expected_pct
+    expected_points, expected_pct = uptime_series(start, NOW, old_vm)
+    assert summary.virtual_models[0].history == expected_points
+    assert summary.virtual_models[0].uptime_pct == expected_pct
+    instances = {item.instance_id: item for item in summary.instances}
+    assert set(instances) == set(old_instances)
+    for instance_id, buckets in old_instances.items():
+        expected_points, expected_pct = uptime_series(start, NOW, buckets)
+        assert instances[instance_id].history == expected_points
+        assert instances[instance_id].uptime_pct == expected_pct
 
 
 @pytest.mark.asyncio

@@ -127,6 +127,20 @@ async def test_cached_rebuilds_after_its_ttl(monkeypatch):
 
 
 @pytest.mark.anyio
+async def test_cached_prunes_expired_entries(monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr("app.services.status_summary.time.monotonic", lambda: clock[0])
+    svc = StatusSummaryService()
+    await svc._cached("a", AsyncMock(return_value="a"))
+    clock[0] += 11
+    await svc._cached("b", AsyncMock(return_value="b"))
+    assert set(svc._cache) == {"a", "b"}
+    clock[0] += 50  # a expired at 160, b still valid until 171
+    await svc._cached("c", AsyncMock(return_value="c"))
+    assert set(svc._cache) == {"b", "c"}
+
+
+@pytest.mark.anyio
 async def test_cached_keys_own_their_deadline(monkeypatch):
     clock = [100.0]
     monkeypatch.setattr("app.services.status_summary.time.monotonic", lambda: clock[0])
