@@ -24,7 +24,7 @@ an unreadable registry, history or message table yields empty data and an
 import asyncio
 import logging
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from datetime import datetime, timezone
 from typing import Any
 
@@ -222,8 +222,16 @@ class StatusSummaryService:
         of the aggregations already cached.
         """
         now = time.monotonic()
+        # Prune expired entries so superseded component-set snapshots do not
+        # retain whole-window maps for the lifetime of the process.
+        for stale_key in [
+            cached_key
+            for cached_key, (expires_at, _) in self._cache.items()
+            if expires_at <= now
+        ]:
+            del self._cache[stale_key]
         entry = self._cache.get(key)
-        if entry is not None and now < entry[0]:
+        if entry is not None:
             return entry[1]
         value = await loader()
         self._cache[key] = (
@@ -232,48 +240,35 @@ class StatusSummaryService:
         )
         return value
 
-    async def _buckets(
+    async def _history_buckets(
         self,
         start: datetime,
         end: datetime,
         *,
-        aliases: list[str] | None = None,
-        instance_id: str | None = None,
-    ) -> Buckets | None:
-        """Cached per-component buckets, ``None`` when history is unreadable."""
-        bucket_s = TIMESERIES_BUCKETS[resolve_bucket(start, end, BUCKET)]
+        aliases: list[str],
+        instance_ids: list[str],
+    ) -> tuple[dict[str, Buckets], dict[str, Buckets]] | None:
+        """One cached rollup + current-day raw read for the status components.
+
+        The cache key carries the alias and unmanaged instance set, so a change
+        in the component set misses and reloads the whole window once; closed
+        days stay cheap because they come from the materialized rollup table,
+        not from cross-key cache reuse. ``None`` when history is unreadable.
+        """
         key = (
-            "buckets",
+            "status_buckets",
             start,
-            tuple(aliases) if aliases is not None else None,
-            instance_id,
+            tuple(sorted(aliases)),
+            tuple(sorted(instance_ids)),
         )
         try:
             return await self._cached(
                 key,
-                lambda: state_history_db.availability_buckets(
-                    start, end, bucket_s, aliases=aliases, instance_id=instance_id
-                ),
+                lambda: state_history_db.status_buckets(start, end, now=end),
             )
         except Exception:
             logger.warning("Status summary: uptime history read failed", exc_info=True)
             return None
-
-    async def _uptime(
-        self,
-        start: datetime,
-        end: datetime,
-        *,
-        aliases: list[str] | None = None,
-        instance_id: str | None = None,
-    ) -> tuple[list[UptimePoint], float | None] | None:
-        """Uptime series for one component, ``None`` when unreadable."""
-        buckets = await self._buckets(
-            start, end, aliases=aliases, instance_id=instance_id
-        )
-        if buckets is None:
-            return None
-        return uptime_series(start, end, buckets)
 
     async def _registry(self) -> dict[str, list[RegistryEntry]] | None:
         """Live registry, ``None`` when Redis cannot be read."""
@@ -349,19 +344,8 @@ class StatusSummaryService:
         intent_phase = await self._intent_phase()
 
         running_by_alias, total_by_alias = _count_by_alias(live or [])
-
-        virtual_models = [
-            await self._virtual_model(
-                vm,
-                registry,
-                running_by_alias,
-                total_by_alias,
-                live is not None,
-                start,
-                now,
-            )
-            for vm in await self._virtual_models()
-        ]
+        virtual_model_entries = await self._virtual_models()
+        managed_aliases = set(intent_phase)
 
         # Every intent-managed alias is published even when neither the registry
         # nor the history knows it: an intent whose instances all failed to
@@ -373,7 +357,7 @@ class StatusSummaryService:
         # a deleted instance would otherwise linger as a "down" row for the whole
         # window. When the live source is unreadable, keep the history aliases
         # instead of hiding components we cannot verify.
-        alias_names = set(registry or {}) | set(intent_phase)
+        alias_names = set(registry or {}) | managed_aliases
         if live is not None:
             alias_names |= {sample.alias for sample in live}
         else:
@@ -381,12 +365,51 @@ class StatusSummaryService:
             # discard the query.
             alias_names |= set(await self._components(start, now) or [])
         alias_names = sorted(alias_names)
+        live_by_id: dict[str, StateSample] = {
+            sample.instance_id: sample for sample in live or []
+        }
+        instance_ids = sorted(
+            instance_id
+            for instance_id, sample in live_by_id.items()
+            if sample.alias not in managed_aliases
+        )
+        history_aliases = set(alias_names)
+        for vm in virtual_model_entries:
+            history_aliases.update(vm.targets)
+        if history_aliases or instance_ids:
+            history = await self._history_buckets(
+                start,
+                now,
+                aliases=sorted(history_aliases),
+                instance_ids=instance_ids,
+            )
+        else:
+            # Nothing to render from history; skip the full-window query.
+            history = ({}, {})
+
+        virtual_models = [
+            self._virtual_model(
+                vm,
+                registry,
+                running_by_alias,
+                total_by_alias,
+                live is not None,
+                start,
+                now,
+                _combine_target_buckets(history, vm.targets),
+            )
+            for vm in virtual_model_entries
+        ]
+
         aliases = []
+        by_alias_buckets = history[0] if history is not None else None
         for name in alias_names:
             running = running_by_alias.get(name, 0)
             total = total_by_alias.get(name, 0)
-            uptime = await self._uptime(start, now, aliases=[name])
-            points, pct = uptime if uptime is not None else ([], None)
+            buckets = (
+                by_alias_buckets.get(name, {}) if by_alias_buckets is not None else None
+            )
+            points, pct = _series_from_buckets(start, now, buckets)
             aliases.append(
                 AliasStatus(
                     alias=name,
@@ -400,8 +423,12 @@ class StatusSummaryService:
                 )
             )
 
-        instances = await self._instances(
-            live, managed_aliases=set(intent_phase), start=start, end=now
+        instances = self._instances(
+            live_by_id.values(),
+            managed_aliases=managed_aliases,
+            start=start,
+            end=now,
+            history=history,
         )
 
         messages = await self._messages(now)
@@ -416,7 +443,7 @@ class StatusSummaryService:
             messages=messages,
         )
 
-    async def _virtual_model(
+    def _virtual_model(
         self,
         vm: VirtualModelResponse,
         registry: dict[str, list[RegistryEntry]] | None,
@@ -425,6 +452,7 @@ class StatusSummaryService:
         live_ok: bool,
         start: datetime,
         end: datetime,
+        buckets: Buckets | None,
     ) -> VirtualModelStatus:
         # An unreadable registry has no per-target verdicts: "missing" would
         # contradict the "unknown" availability below.
@@ -449,8 +477,7 @@ class StatusSummaryService:
         availability = availability_of(fully_serving, len(vm.targets))
         if partially_serving and availability == "down":
             availability = "degraded"
-        uptime = await self._uptime(start, end, aliases=list(vm.targets))
-        points, pct = uptime if uptime is not None else ([], None)
+        points, pct = _series_from_buckets(start, end, buckets)
         return VirtualModelStatus(
             name=vm.name,
             description=vm.description,
@@ -461,34 +488,38 @@ class StatusSummaryService:
             history=points,
         )
 
-    async def _instances(
+    def _instances(
         self,
-        live: list[StateSample] | None,
+        live_samples: Iterable[StateSample],
         *,
         managed_aliases: set[str],
         start: datetime,
         end: datetime,
+        history: tuple[dict[str, Buckets], dict[str, Buckets]] | None,
     ) -> list[InstanceStatus]:
         """Instances the live observation knows and no intent manages.
 
         The history only supplies each instance's uptime series: an instance that
         survives there alone was deleted or decommissioned, gone from both the
         registry and the host instance cache, so it must not linger as a "down"
-        row for the whole window.
+        row for the whole window. The series is the per-alias rollup sum, so a
+        duplicate instance tick under two aliases counts once per alias (see
+        ``_combine_target_buckets``).
         """
-        live_by_id: dict[str, StateSample] = {
-            sample.instance_id: sample for sample in live or []
-        }
+        api_by_instance = history[1] if history is not None else None
         result = []
-        for instance_id in sorted(live_by_id):
-            sample = live_by_id[instance_id]
+        for sample in sorted(live_samples, key=lambda item: item.instance_id):
             if sample.alias in managed_aliases:
                 continue
-            uptime = await self._uptime(start, end, instance_id=instance_id)
-            points, pct = uptime if uptime is not None else ([], None)
+            buckets = (
+                api_by_instance.get(sample.instance_id, {})
+                if api_by_instance is not None
+                else None
+            )
+            points, pct = _series_from_buckets(start, end, buckets)
             result.append(
                 InstanceStatus(
-                    instance_id=instance_id,
+                    instance_id=sample.instance_id,
                     alias=sample.alias,
                     availability=(
                         "operational" if sample.state == STATE_RUNNING else "down"
@@ -498,6 +529,45 @@ class StatusSummaryService:
                 )
             )
         return result
+
+
+def _series_from_buckets(
+    start: datetime, end: datetime, buckets: Buckets | None
+) -> tuple[list[UptimePoint], float | None]:
+    """Uptime series for one component, empty when history is unreadable."""
+    if buckets is None:
+        return [], None
+    return uptime_series(start, end, buckets)
+
+
+def _combine_target_buckets(
+    history: tuple[dict[str, Buckets], dict[str, Buckets]] | None,
+    targets: list[str],
+) -> Buckets | None:
+    """Sum alias buckets across a virtual model's targets per day.
+
+    ``None`` when history is unreadable; duplicate targets collapse like the
+    old ``alias IN (...)`` query so a model cannot double-count a target.
+    Ticks are accumulated per alias. If the same instance has conflicting rows
+    under two distinct target aliases at the same sample time, each alias
+    contributes its own tick; the per-alias daily rollup cannot recover the
+    legacy ``bool_or`` collapse across aliases.
+    """
+    if history is None:
+        return None
+    by_alias = history[0]
+    combined: Buckets = {}
+    for target in dict.fromkeys(targets):
+        for epoch, (ticks, ticks_up) in by_alias.get(target, {}).items():
+            previous = combined.get(epoch)
+            if previous is None:
+                combined[epoch] = (ticks, ticks_up)
+            else:
+                combined[epoch] = (
+                    previous[0] + ticks,
+                    previous[1] + ticks_up,
+                )
+    return combined
 
 
 def _availability(running: int, total: int, *, known: bool) -> Availability:

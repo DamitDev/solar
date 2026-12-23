@@ -392,6 +392,11 @@ class StateHistoryDB:
         and the still-open current UTC day are computed exactly from raw history
         with the same per-tick collapse. Returns sparse
         ``(by_alias, by_instance)`` maps keyed by bucket epoch seconds.
+
+        Ticks are accumulated per alias: a same-timestamp duplicate row for one
+        instance under a different alias counts once for each alias in both
+        maps. The per-alias rollup cannot reproduce the legacy instance-wide
+        ``bool_or`` collapse across conflicting aliases.
         """
         now = now or datetime.now(timezone.utc)
         if end <= start:
