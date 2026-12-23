@@ -219,17 +219,32 @@ class StatusSummaryService:
             )
         return result
 
+    async def stop(self) -> None:
+        """Cancel any in-flight refresh tasks before clients shut down."""
+        self._generation += 1
+        tasks: set[asyncio.Task[StatusSummary]] = set(self._detached_tasks)
+        if self._refresh_task is not None:
+            tasks.add(self._refresh_task)
+        self._refresh_task = None
+        self._detached_tasks.clear()
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
     async def build(self) -> StatusSummary:
         """Reuse the whole response for ``status_response_cache_ttl_s``.
 
-        A burst of misses shares one refresh task. Cold readers await that
-        task through ``asyncio.shield`` so a request cancellation does not
-        cancel the shared build. Once any response exists, an expired one is
-        served immediately with a fresh ``generated_at`` while one background
-        refresh rebuilds it; a slow rebuild never blocks a reader. A build that
-        raced an invalidation is returned but not stored. ``generated_at`` is
-        re-stamped on every response because the status page compares message
-        start times against it.
+        A burst of misses shares one refresh task (and one attempt: if that
+        build fails, every cold waiter observes the same failure and a later
+        request starts a new refresh). Cold readers await that task through
+        ``asyncio.shield`` so a request cancellation does not cancel the shared
+        build. Once any response exists, an expired one is served immediately
+        with a fresh ``generated_at`` while one background refresh rebuilds it;
+        a slow rebuild never blocks a reader. A build that raced an
+        invalidation is returned but not stored. ``generated_at`` is re-stamped
+        on every response because the status page compares message start times
+        against it.
         """
         now = time.monotonic()
         if self._response is not None and now < self._response_expires_at:
@@ -282,10 +297,14 @@ class StatusSummaryService:
     ) -> tuple[dict[str, Buckets], dict[str, Buckets]] | None:
         """One cached rollup + current-day raw read for the status components.
 
-        The cache key carries the alias and unmanaged instance set, so a change
-        in the component set misses and reloads the whole window once; closed
-        days stay cheap because they come from the materialized rollup table,
-        not from cross-key cache reuse. ``None`` when history is unreadable.
+        The read is filtered to the requested aliases and unmanaged instance
+        ids, and the cache key carries that component set so a change misses
+        and reloads the window once; closed days stay cheap because they come
+        from the materialized rollup table, not from cross-key cache reuse.
+        History has one Postgres dependency, so a failed read blanks histories
+        and uptime percentages for every component while live availability
+        stays intact; the degraded response can be cached for its TTL like any
+        other payload. ``None`` when history is unreadable.
         """
         key = (
             "status_buckets",
@@ -296,7 +315,13 @@ class StatusSummaryService:
         try:
             return await self._cached(
                 key,
-                lambda: state_history_db.status_buckets(start, end, now=end),
+                lambda: state_history_db.status_buckets(
+                    start,
+                    end,
+                    now=end,
+                    aliases=aliases,
+                    instance_ids=instance_ids,
+                ),
             )
         except Exception:
             logger.warning("Status summary: uptime history read failed", exc_info=True)

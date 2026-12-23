@@ -197,6 +197,8 @@ async def test_cold_build_issues_one_history_query_and_reuses_cache(monkeypatch)
         call = mocks.buckets.await_args
         start_arg, end_arg = call.args
         assert call.kwargs["now"] == end_arg
+        assert call.kwargs["aliases"] == sorted([*aliases, "ghost"])
+        assert call.kwargs["instance_ids"] == []
         assert start_arg == window_start(end_arg)
         assert mocks.availability.await_count == 0
         assert mocks.components.await_count == 0
@@ -286,6 +288,8 @@ async def test_new_unmanaged_instance_changes_cache_key(monkeypatch):
         first = await svc.build()
         assert [item.instance_id for item in first.instances] == ["i2"]
         assert mocks.buckets.await_count == 1
+        assert mocks.buckets.await_args.kwargs["aliases"] == ["adhoc"]
+        assert mocks.buckets.await_args.kwargs["instance_ids"] == ["i2"]
 
         clock[0] += 11
         live.append(_sample("adhoc", "i3"))

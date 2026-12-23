@@ -2,6 +2,8 @@
 
 import asyncio
 import importlib.util
+import os
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -220,11 +222,24 @@ def test_rollup_window_matches_status_summary_window():
     assert rollup_module.ROLLUP_WINDOW_DAYS == STATUS_WINDOW_DAYS
 
 
-def test_utc_day_start_and_merge_windows():
+def test_utc_day_start_and_merge_windows(monkeypatch):
     assert utc_day_start(NOW) == TODAY
-    # Naive datetimes are treated as UTC, not host-local time. Near midnight
-    # local CET this is one day earlier if misread as host-local.
-    assert utc_day_start(datetime(2026, 10, 10, 0, 30)) == TODAY  # noqa: DTZ001
+    # Naive datetimes are treated as UTC, not host-local time. Run the check
+    # under a positive UTC offset so reading a naive value as host-local time
+    # lands on the previous UTC day.
+    old_tz = os.environ.get("TZ")
+    try:
+        monkeypatch.setenv("TZ", "Asia/Tokyo")
+        if hasattr(time, "tzset"):
+            time.tzset()
+        assert utc_day_start(datetime(2026, 10, 10, 0, 30)) == TODAY  # noqa: DTZ001
+    finally:
+        if old_tz is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = old_tz
+        if hasattr(time, "tzset"):
+            time.tzset()
     assert utc_day_start(
         datetime(2026, 10, 10, 1, 0, tzinfo=timezone(timedelta(hours=2)))
     ) == _day(1)
@@ -249,6 +264,24 @@ async def test_materialize_status_day_skips_unclosed_day():
         written = await StateHistoryDB().materialize_status_day(TODAY, now=NOW)
     assert written == 0
     assert session.statements == []
+
+
+@pytest.mark.asyncio
+async def test_materialize_status_day_respects_close_grace_window():
+    day = _day(1)
+    just_before = TODAY + timedelta(minutes=5) - timedelta(seconds=1)
+    session = _FakeSession()
+    with _patched(session):
+        written = await StateHistoryDB().materialize_status_day(day, now=just_before)
+    assert written == 0
+    assert session.statements == []
+
+    at_boundary = TODAY + timedelta(minutes=5)
+    session = _FakeSession([_Result(), _Result([])])
+    with _patched(session):
+        written = await StateHistoryDB().materialize_status_day(day, now=at_boundary)
+    assert written == 0
+    assert len(session.statements) == 4
 
 
 @pytest.mark.asyncio
@@ -445,6 +478,33 @@ async def test_status_buckets_falls_back_to_raw_for_missing_marker_day():
 
 
 @pytest.mark.asyncio
+async def test_status_buckets_filters_rollup_and_raw_to_requested_components():
+    day = _day(1)
+    session = _FakeSession(
+        [
+            _Result([day]),
+            _Result([]),
+            _Result([]),
+        ]
+    )
+    with _patched(session):
+        result = await StateHistoryDB().status_buckets(
+            day,
+            NOW,
+            now=NOW,
+            aliases=["wind", "core", "wind"],
+            instance_ids=["i2", "i1", "i2"],
+        )
+    assert result == ({}, {})
+    rollup_sql = _sql(session.statements[1], literal=True)
+    raw_sql = _sql(session.statements[2], literal=True)
+    assert "instance_state_daily_rollup.alias IN ('core', 'wind')" in rollup_sql
+    assert "instance_state_daily_rollup.instance_id IN ('i1', 'i2')" in rollup_sql
+    assert "instance_state_history.alias IN ('core', 'wind')" in raw_sql
+    assert "instance_state_history.instance_id IN ('i1', 'i2')" in raw_sql
+
+
+@pytest.mark.asyncio
 async def test_status_buckets_partial_day_uses_clipped_raw_window():
     day = _day(2)
     start = day + timedelta(hours=6)
@@ -494,6 +554,7 @@ async def test_delete_rollup_older_than_deletes_rows_and_markers():
     assert "DELETE FROM instance_state_daily_rollup " in rollup_sql
     assert "DELETE FROM instance_state_daily_rollup_days " in marker_sql
     assert "bucket_start <" in rollup_sql and "bucket_start <=" not in rollup_sql
+    assert "bucket_start <" in marker_sql and "bucket_start <=" not in marker_sql
     assert session.commits == 1
 
 
@@ -557,14 +618,22 @@ async def test_run_once_materializes_only_due_missing_days(monkeypatch):
 @pytest.mark.asyncio
 async def test_run_once_respects_midnight_grace_window(monkeypatch):
     monkeypatch.setattr(rollup_module, "ROLLUP_WINDOW_DAYS", 3)
-    just_after_midnight = TODAY + timedelta(minutes=3)
-    fake = _FakeDB()
-    with patch.object(rollup_module, "state_history_db", fake):
-        processed = await StatusRollup().run_once(just_after_midnight)
+    just_before = TODAY + timedelta(minutes=5) - timedelta(seconds=1)
+    fake_before = _FakeDB()
+    with patch.object(rollup_module, "state_history_db", fake_before):
+        processed_before = await StatusRollup().run_once(just_before)
 
     # Yesterday (Oct 9) is not due until 00:05 UTC; Oct 8 is due.
-    assert processed == 1
-    assert [call[0] for call in fake.calls] == [_day(2)]
+    assert processed_before == 1
+    assert [call[0] for call in fake_before.calls] == [_day(2)]
+
+    at_boundary = TODAY + timedelta(minutes=5)
+    fake_after = _FakeDB()
+    with patch.object(rollup_module, "state_history_db", fake_after):
+        processed_after = await StatusRollup().run_once(at_boundary)
+
+    assert processed_after == 2
+    assert [call[0] for call in fake_after.calls] == [_day(2), _day(1)]
 
 
 @pytest.mark.asyncio
@@ -609,10 +678,11 @@ async def test_tick_skips_when_another_replica_holds_the_lock():
     ):
         assert await job._tick(NOW) == 0
     run_once.assert_not_awaited()
+    redis.eval.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_tick_runs_when_lock_acquired():
+async def test_tick_runs_when_lock_acquired_and_releases_it():
     redis = AsyncMock()
     redis.set.return_value = True
     job = StatusRollup()
@@ -623,8 +693,65 @@ async def test_tick_runs_when_lock_acquired():
         assert await job._tick(NOW) == 3
     run_once.assert_awaited_once_with(NOW)
     assert redis.set.await_args.args[0] == rollup_module._LOCK_KEY
+    token = redis.set.await_args.args[1]
+    assert isinstance(token, str) and len(token) == 32
     assert redis.set.await_args.kwargs["nx"] is True
-    assert redis.set.await_args.kwargs["px"] == 3_600_000
+    assert redis.set.await_args.kwargs["px"] == 600_000
+    assert rollup_module._LOCK_TTL_SECONDS < rollup_module._CHECK_INTERVAL_SECONDS
+    redis.eval.assert_awaited_once()
+    release_args = redis.eval.await_args.args
+    assert release_args[0] == rollup_module._RELEASE_LOCK_SCRIPT
+    assert release_args[1] == 1
+    assert release_args[2] == rollup_module._LOCK_KEY
+    assert release_args[3] == token
+    assert "redis.call('get', KEYS[1]) == ARGV[1]" in release_args[0]
+    assert "redis.call('del', KEYS[1])" in release_args[0]
+
+
+@pytest.mark.asyncio
+async def test_tick_releases_lock_when_run_once_raises():
+    redis = AsyncMock()
+    redis.set.return_value = True
+    job = StatusRollup()
+    with (
+        patch("app.services.status_rollup.redis_client", return_value=redis),
+        patch.object(job, "run_once", AsyncMock(side_effect=RuntimeError("boom"))),
+        pytest.raises(RuntimeError, match="boom"),
+    ):
+        await job._tick(NOW)
+    token = redis.set.await_args.args[1]
+    assert redis.eval.await_args.args[3] == token
+
+
+@pytest.mark.asyncio
+async def test_tick_runs_without_lease_when_redis_set_fails(caplog):
+    redis = AsyncMock()
+    redis.set.side_effect = ConnectionError("redis down")
+    job = StatusRollup()
+    with (
+        caplog.at_level("WARNING", logger="app.services.status_rollup"),
+        patch("app.services.status_rollup.redis_client", return_value=redis),
+        patch.object(job, "run_once", AsyncMock(return_value=4)) as run_once,
+    ):
+        assert await job._tick(NOW) == 4
+    run_once.assert_awaited_once_with(NOW)
+    redis.eval.assert_not_awaited()
+    assert "lock unavailable" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_tick_swallows_release_failure(caplog):
+    redis = AsyncMock()
+    redis.set.return_value = True
+    redis.eval.side_effect = ConnectionError("redis down")
+    job = StatusRollup()
+    with (
+        caplog.at_level("WARNING", logger="app.services.status_rollup"),
+        patch("app.services.status_rollup.redis_client", return_value=redis),
+        patch.object(job, "run_once", AsyncMock(return_value=2)),
+    ):
+        assert await job._tick(NOW) == 2
+    assert "lock release failed" in caplog.text
 
 
 @pytest.mark.asyncio
