@@ -100,6 +100,17 @@ class StateHistoryRetention:
                 deleted,
                 cutoff.isoformat(),
             )
+        rollup_deleted, marker_deleted = (
+            await state_history_db.delete_rollup_older_than(cutoff)
+        )
+        if rollup_deleted or marker_deleted:
+            logger.info(
+                "Status daily rollup cleanup removed %d rows and %d day markers "
+                "older than %s",
+                rollup_deleted,
+                marker_deleted,
+                cutoff.isoformat(),
+            )
         return deleted
 
 
