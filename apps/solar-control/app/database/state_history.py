@@ -2,6 +2,7 @@
 
 import json
 from collections.abc import Iterable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Self
@@ -20,6 +21,8 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+from app.config import settings
 
 from .connection import get_session_factory, isolated_db_op
 from .tables import (
@@ -227,6 +230,25 @@ class StateHistoryDB:
     def _session(self):
         return get_session_factory()()
 
+    @asynccontextmanager
+    async def _status_read_session(self):
+        """Session for status history reads with a server-side statement timeout.
+
+        Status refresh deadlines cancel only the awaiting coroutine: these
+        reads are wrapped by ``@isolated_db_op`` (a shielded task), so a hung
+        SQL statement would keep running and holding its pool connection after
+        the refresh failed. The same ``status_refresh_timeout_s`` bound is set
+        as a transaction-local ``statement_timeout`` so Postgres cancels the
+        query itself and releases its connection.
+        """
+        timeout_ms = max(1, int(settings.status_refresh_timeout_s * 1000))
+        async with self._session() as session:
+            await session.execute(
+                text("SELECT set_config('statement_timeout', :timeout, true)"),
+                {"timeout": str(timeout_ms)},
+            )
+            yield session
+
     @isolated_db_op
     async def insert_batch(self, samples: list[StateSample]) -> int:
         """Insert all samples in one statement. Returns the number written."""
@@ -300,7 +322,7 @@ class StateHistoryDB:
             .distinct()
             .order_by(table.alias)
         )
-        async with self._session() as session:
+        async with self._status_read_session() as session:
             result = await session.execute(stmt)
             return list(result.scalars())
 
@@ -315,6 +337,10 @@ class StateHistoryDB:
         instance_id: str | None = None,
     ) -> dict[int, tuple[int, int]]:
         """Per-bucket ``(ticks, ticks_up)`` over ``start <= sampled_at < end``.
+
+        Test-only: production status reads use :meth:`status_buckets`; this
+        legacy per-component query is kept for the rollup parity tests, which
+        compare its output with the rollup-backed read.
 
         One sampler tick writes one row per instance, so rows are first collapsed
         per ``(sampled_at, instance_id)``: an instance counts as *up* for a tick
@@ -636,7 +662,7 @@ class StateHistoryDB:
         by_instance: dict[str, Buckets] = {}
         signatures: Signatures = {}
         raw_windows: list[tuple[datetime, datetime]] = []
-        async with self._session() as session:
+        async with self._status_read_session() as session:
             closed_days: list[datetime] = []
             cur = utc_day_start(start)
             while cur < closed_end:

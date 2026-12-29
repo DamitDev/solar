@@ -11,6 +11,7 @@ from unittest.mock import patch
 import pytest
 from sqlalchemy.dialects import postgresql
 
+from app.config import settings
 from app.database.state_history import StateHistoryDB, StateSample
 from app.database.tables import Base
 
@@ -124,7 +125,22 @@ async def test_list_components_selects_distinct_aliases_only():
         out = await StateHistoryDB().list_components(NOW - timedelta(days=90), NOW)
 
     assert out == ["core", "wind"]
-    sql = _sql(session.statements[0])
+    sql = _sql(session.statements[1])
     assert "SELECT DISTINCT instance_state_history.alias" in sql
     assert "instance_id" not in sql
     assert "ORDER BY instance_state_history.alias" in sql
+
+
+@pytest.mark.asyncio
+async def test_list_components_bounds_its_session_with_a_statement_timeout():
+    """The fallback status read is cancelled server-side by Postgres."""
+    session = _FakeSession(["core"])
+    with _patched(session):
+        await StateHistoryDB().list_components(NOW - timedelta(days=90), NOW)
+
+    assert str(session.statements[0]) == (
+        "SELECT set_config('statement_timeout', :timeout, true)"
+    )
+    assert session.params[0] == {
+        "timeout": str(int(settings.status_refresh_timeout_s * 1000))
+    }

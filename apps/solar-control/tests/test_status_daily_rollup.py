@@ -13,6 +13,7 @@ import pytest
 import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql
 
+from app.config import settings
 from app.database.state_history import (
     DAY_SECONDS,
     STATUS_WINDOW_DAYS,
@@ -538,6 +539,7 @@ async def test_status_buckets_reads_rollup_and_raw_only_for_current_day():
     ]
     session = _FakeSession(
         [
+            _Result(),
             _Result([day1, day2]),
             _Result(rollup_rows),
             _Result(signature_rows),
@@ -557,7 +559,7 @@ async def test_status_buckets_reads_rollup_and_raw_only_for_current_day():
         (epoch2, '{"core":true}'): 10,
         (today_epoch, '{"core":true}'): 5,
     }
-    raw_sql = _sql(session.statements[3], literal=True)
+    raw_sql = _sql(session.statements[4], literal=True)
     assert "2026-10-10" in raw_sql
     assert "2026-10-08" not in raw_sql
     assert "2026-10-09" not in raw_sql
@@ -606,6 +608,7 @@ async def test_status_buckets_falls_back_to_raw_for_missing_marker_day():
     ]
     session = _FakeSession(
         [
+            _Result(),
             _Result([day1]),
             _Result(rollup_rows),
             _Result(signature_rows),
@@ -622,7 +625,7 @@ async def test_status_buckets_falls_back_to_raw_for_missing_marker_day():
             int(TODAY.timestamp()): (2, 2),
         }
     }
-    raw_sql = _sql(session.statements[3], literal=True)
+    raw_sql = _sql(session.statements[4], literal=True)
     assert "2026-10-09" in raw_sql
     assert "2026-10-10" in raw_sql
     assert "2026-10-08" not in raw_sql
@@ -633,6 +636,7 @@ async def test_status_buckets_filters_rollup_and_raw_to_requested_components():
     day = _day(1)
     session = _FakeSession(
         [
+            _Result(),
             _Result([day]),
             _Result([]),
             _Result([]),
@@ -648,9 +652,9 @@ async def test_status_buckets_filters_rollup_and_raw_to_requested_components():
             instance_ids=["i2", "i1", "i2"],
         )
     assert result == ({}, {})
-    rollup_sql = _sql(session.statements[1], literal=True)
-    signature_sql = _sql(session.statements[2], literal=True)
-    raw_sql = _sql(session.statements[3], literal=True)
+    rollup_sql = _sql(session.statements[2], literal=True)
+    signature_sql = _sql(session.statements[3], literal=True)
+    raw_sql = _sql(session.statements[4], literal=True)
     assert "instance_state_daily_rollup.alias IN ('core', 'wind')" in rollup_sql
     assert "instance_state_daily_rollup.instance_id IN ('i1', 'i2')" in rollup_sql
     # The signature read carries the same component filter: it only needs the
@@ -685,16 +689,16 @@ async def test_status_buckets_partial_day_uses_clipped_raw_window():
             ticks=1,
         ),
     ]
-    session = _FakeSession([_Result(raw_rows)])
+    session = _FakeSession([_Result(), _Result(raw_rows)])
     with _patched(session):
         by_alias, by_instance = await StateHistoryDB().status_buckets(
             start, end, now=NOW
         )
 
-    assert len(session.statements) == 1
+    assert len(session.statements) == 2
     assert by_alias == {"core": {int(day.timestamp()): (2, 1)}}
     assert by_instance == {"i1": {int(day.timestamp()): (2, 1)}}
-    raw_sql = _sql(session.statements[0], literal=True)
+    raw_sql = _sql(session.statements[1], literal=True)
     assert "2026-10-08 06:00:00" in raw_sql
     assert "2026-10-08 18:00:00" in raw_sql
     assert "2026-10-08 00:00:00" not in raw_sql
@@ -707,6 +711,24 @@ async def test_status_buckets_empty_for_inverted_window():
         result = await StateHistoryDB().status_buckets(NOW, TODAY, now=NOW)
     assert result == ({}, {})
     assert session.statements == []
+
+
+@pytest.mark.asyncio
+async def test_status_buckets_bounds_its_session_with_a_statement_timeout():
+    """The shielded history read is cancelled server-side by Postgres."""
+    day = _day(1)
+    session = _FakeSession(
+        [_Result(), _Result([day]), _Result([]), _Result([]), _Result([])]
+    )
+    with _patched(session):
+        await StateHistoryDB().status_buckets(day, NOW, now=NOW)
+
+    assert str(session.statements[0]) == (
+        "SELECT set_config('statement_timeout', :timeout, true)"
+    )
+    assert session.params[0] == {
+        "timeout": str(int(settings.status_refresh_timeout_s * 1000))
+    }
 
 
 @pytest.mark.asyncio

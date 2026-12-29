@@ -218,10 +218,13 @@ class StatusSummaryService:
         """Build one shared response and store it if still current.
 
         The build is bounded by ``status_refresh_timeout_s``: a source that
-        hangs rather than raising (e.g. a DB call with no statement timeout)
-        times out and fails this refresh like any other error, so a stuck
-        build cannot pin the previous payload indefinitely; the next reader
-        retries.
+        hangs rather than raising times out and fails this refresh like any
+        other error, so a stuck build cannot pin the previous payload
+        indefinitely; the next reader retries. The deadline cancels the
+        awaiting coroutine; the status history read is shielded by
+        ``@isolated_db_op``, so its sessions also apply the same bound as a
+        Postgres ``statement_timeout`` and a hung query is cancelled
+        server-side instead of holding its pool connection.
         """
         now = time.monotonic()
         if self._response is not None and now < self._response_expires_at:
@@ -264,7 +267,7 @@ class StatusSummaryService:
         already in flight are served the previous response the same way; a
         cold reader has nothing to fall back to and waits for the rebuild. If
         the awaited rebuild fails – including a build that runs past
-        ``status_refresh_timeout_s`` and is cancelled – an existing response is
+        ``status_refresh_timeout_s`` and times out – an existing response is
         still served and logged rather than failing the status page, and the
         next reader retries. A build that raced an invalidation is returned
         but not stored. ``generated_at`` is re-stamped on every response
@@ -491,6 +494,11 @@ class StatusSummaryService:
             # Nothing to render from history; skip the full-window query.
             history = StatusBuckets({}, {}, {})
 
+        decoded_signatures = (
+            _signature_entries(history)
+            if history is not None and virtual_model_entries
+            else None
+        )
         virtual_models = [
             self._virtual_model(
                 vm,
@@ -500,7 +508,9 @@ class StatusSummaryService:
                 live is not None,
                 start,
                 now,
-                _combine_target_buckets(history, vm.targets),
+                _combine_target_buckets(
+                    history, vm.targets, decoded=decoded_signatures
+                ),
             )
             for vm in virtual_model_entries
         ]
@@ -643,9 +653,21 @@ def _series_from_buckets(
     return uptime_series(start, end, buckets)
 
 
+def _signature_entries(
+    history: StatusBuckets,
+) -> list[tuple[int, dict[str, bool], int]]:
+    """Decode every per-tick signature JSON once for the virtual models."""
+    return [
+        (epoch, json.loads(signature), ticks)
+        for (epoch, signature), ticks in history.signatures.items()
+    ]
+
+
 def _combine_target_buckets(
     history: StatusBuckets | None,
     targets: list[str],
+    *,
+    decoded: list[tuple[int, dict[str, bool], int]] | None = None,
 ) -> Buckets | None:
     """Sum the per-tick buckets of a virtual model's targets per day.
 
@@ -655,13 +677,17 @@ def _combine_target_buckets(
     ``alias IN (...)`` query; duplicate targets collapse the same way. The
     per-instance tick signatures are the only source: summing the per-alias
     buckets would double-count a same-timestamp cross-alias tick.
+
+    ``decoded`` is the list built once by :func:`_signature_entries`; the
+    status build passes it so each signature JSON is parsed once for all
+    virtual models instead of once per model.
     """
     if history is None:
         return None
+    entries = decoded if decoded is not None else _signature_entries(history)
     target_set = set(targets)
     combined: Buckets = {}
-    for (epoch, signature), ticks in history.signatures.items():
-        states = json.loads(signature)
+    for epoch, states, ticks in entries:
         matched = [up for alias, up in states.items() if alias in target_set]
         if not matched:
             continue

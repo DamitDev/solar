@@ -221,11 +221,13 @@ class Settings(BaseSettings):
     status_reader_wait_s: float = Field(default=5.0, gt=0)
 
     # Bound on one shared /api/status rebuild (seconds). A build that hangs
-    # rather than raises (e.g. a DB call with no statement timeout) is
-    # cancelled at this deadline and fails like any other refresh, so a stuck
-    # build cannot serve the previous payload forever; the next reader
-    # retries. Loose enough for a cold build, whose DB reads can queue up to
-    # the 30 s pool timeout.
+    # rather than raises fails at this deadline like any other refresh, so a
+    # stuck build cannot serve the previous payload forever; the next reader
+    # retries. The deadline cancels the awaiting coroutine; the status history
+    # reads run shielded under ``@isolated_db_op`` and apply this bound as a
+    # server-side ``statement_timeout``, so a hung query is cancelled by
+    # Postgres and releases its connection. Loose enough for a cold build,
+    # whose DB reads can queue up to the 30 s pool timeout.
     status_refresh_timeout_s: float = Field(default=60.0, gt=0)
 
     # Cursor proxy (/cursor/v1, S-059)

@@ -136,8 +136,6 @@ class StatusRollup:
         now = now or datetime.now(timezone.utc)
         today_start = utc_day_start(now)
         window_start = today_start - timedelta(days=STATUS_WINDOW_DAYS - 1)
-        if today_start <= window_start:
-            return 0
         markers = await state_history_db.rollup_day_markers(window_start, today_start)
         due: list[datetime] = []
         day = window_start

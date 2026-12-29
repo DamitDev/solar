@@ -575,3 +575,38 @@ async def test_components_fallback_only_when_live_is_unreadable():
         assert core.alias == "core"
         assert core.availability == "unknown"
         assert core.history[-1].uptime == 1.0
+
+
+@pytest.mark.anyio
+async def test_virtual_model_signatures_are_decoded_once_for_all_models():
+    """Each (epoch, signature) entry is parsed once, not once per VM."""
+    today = _day_epoch(0)
+    registry = {
+        "core": [_entry("h1", "i1", "core")],
+        "wind": [_entry("h2", "i2", "wind")],
+    }
+    live = [_sample("core", "i1"), _sample("wind", "i2")]
+    vms = [
+        _vm("team-chat", ["core", "wind"]),
+        _vm("wind-only", ["wind"]),
+        _vm("core-only", ["core"]),
+    ]
+    by_alias = {"core": {today: (10, 10)}, "wind": {today: (10, 4)}}
+
+    with _sources(
+        registry=registry,
+        live=live,
+        vms=vms,
+        by_alias=by_alias,
+    ):
+        svc = StatusSummaryService()
+        with patch(
+            "app.services.status_summary.json.loads", wraps=json.loads
+        ) as parsed:
+            summary = await svc.build()
+
+    assert len(summary.virtual_models) == 3
+    history = next(
+        value for key, (_, value) in svc._cache.items() if key[0] == "status_buckets"
+    )
+    assert parsed.call_count == len(history.signatures)
