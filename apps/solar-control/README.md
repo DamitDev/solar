@@ -50,6 +50,7 @@ HOST=0.0.0.0
 PORT=8000
 DATABASE_URL=postgresql://solar:solar@localhost:5432/solar_gateway
 REDIS_URL=redis://localhost:6379/0
+# REDIS_SOCKET_TIMEOUT_S=5
 ENDPOINT_CACHE_SECRET=
 RATE_LIMIT_ENABLED=true
 RATE_LIMIT_RPM=300
@@ -66,6 +67,7 @@ TRUSTED_PROXY_CIDRS=10.42.0.0/16,127.0.0.1/32
 - **MANAGEMENT_API_KEY** - Required for WebUI and management API (host approval, endpoints, gateway stats). Sent as `X-API-Key` or `Authorization: Bearer <key>` (or via Socket.IO `auth` for the `/webui` namespace).
 - **DATABASE_URL** - PostgreSQL connection string. Stores hosts, API endpoints, and gateway request logs.
 - **REDIS_URL** - Required. Used for host connection state (sid-to-host, instances, pending hosts), endpoint API key cache, and routing state. Enables stateless operation and multiple replicas.
+- **REDIS_SOCKET_TIMEOUT_S** - Optional per-command socket timeout in seconds for the shared Redis client. Unset (default) leaves command waits unbounded: the reconcile leases already bound their own round trips with `asyncio.wait_for`, and a finite value applies to every Redis caller (instance map, registry, drain stalls, rate limiter), turning a slow-but-successful command into `redis.exceptions.TimeoutError`.
 - **ENDPOINT_CACHE_SECRET** - HMAC key for hashing API keys inside the endpoint-cache Redis key names (IT Sec #97). Must be identical on every replica, or hashed lookups miss and fall back to Postgres. Unset falls back to a constant — set a real secret in every environment.
 - **RATE_LIMIT_ENABLED** / **RATE_LIMIT_RPM** - Per-key request rate limit on `/v1` and `/cursor/v1` (fixed 60 s window in Redis). Default 300 requests/minute; the management key is exempt. Fails open when Redis is unavailable.
 - **MODELS_CACHE_TTL_S** - In-process TTL for the aggregated `/v1/models` payload. A short TTL removes the backend fan-out from the hot path; a registry change shows up within the TTL. Default 5 seconds.

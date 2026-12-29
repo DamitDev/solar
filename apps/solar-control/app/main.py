@@ -68,7 +68,7 @@ async def lifespan(app: FastAPI):
     logger.info("PostgreSQL connected (pool_size=%d)", settings.db_pool_size)
 
     # Initialize Redis
-    await init_redis(settings.redis_url)
+    await init_redis(settings.redis_url, socket_timeout=settings.redis_socket_timeout_s)
     logger.info("Redis connected")
 
     # Start gateway logger (buffered writes)

@@ -27,7 +27,11 @@ from app.models.reservation import (
     ReservationResponse,
 )
 from app.redis_state.connection import redis_client
-from app.services.migration import InstanceClaimBusy, execute_migration
+from app.services.migration import (
+    InstanceClaimBusy,
+    InstanceClaimLost,
+    execute_migration,
+)
 from app.services.placement import (
     find_candidates,
     find_displaceable_instances,
@@ -314,14 +318,29 @@ async def reserve_resources(
                                 target_host_id=other_host.id,
                                 allow_production=False,
                             )
+                        except InstanceClaimLost as exc:
+                            # The migration started and then lost its
+                            # per-instance claim mid-operation; the source
+                            # may already be stopped or disowned. Count it
+                            # as an evaluated failed attempt, not as a busy
+                            # claim that never began, and stop trying this
+                            # instance (the claim is per instance).
+                            migration_evaluated += 1
+                            logger.warning(
+                                "Migration lost its instance claim: %s → %s: %s",
+                                host.id,
+                                other_host.id,
+                                exc,
+                            )
+                            break
                         except InstanceClaimBusy as exc:
                             # Another replica already holds this
-                            # instance's action claim (or it was lost
-                            # mid-operation); skip it without counting it
-                            # as an evaluated migration. The claim is per
-                            # instance, not per target, so no other target
-                            # host can start it either: count the candidate
-                            # once and stop trying targets for it.
+                            # instance's action claim before the migration
+                            # starts; skip it without counting it as an
+                            # evaluated migration. The claim is per instance,
+                            # not per target, so no other target host can
+                            # start it either: count the candidate once and
+                            # stop trying targets for it.
                             migration_busy += 1
                             logger.info(
                                 "Skipping busy migration for instance %s to %s: %s",

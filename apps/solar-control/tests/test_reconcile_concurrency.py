@@ -630,9 +630,9 @@ class _ApplyThenRedisTimeoutSetClient:
 async def test_acquire_redis_socket_timeout_cleans_up_an_applied_key(monkeypatch):
     """A redis-py socket timeout must still compare-delete the applied key.
 
-    The acquire wait_for bound equals socket_timeout (5 s), so redis-py can
-    abort the SET with redis.exceptions.TimeoutError (a RedisError, not
-    asyncio.TimeoutError). The server may already hold our token, so the
+    redis-py can abort the SET with redis.exceptions.TimeoutError (a
+    RedisError, not asyncio.TimeoutError) when a socket_timeout is configured
+    or the connection drops. The server may already hold our token, so the
     acquire path must run the compare-delete on that error too.
     """
     client = _ApplyThenRedisTimeoutSetClient()
@@ -642,6 +642,37 @@ async def test_acquire_redis_socket_timeout_cleans_up_an_applied_key(monkeypatch
         await RedisLease.acquire(key, 30)
     assert client.entries == {}
     assert client.eval_calls == 1
+
+
+class _ApplyThenHangCleanupClient(_ApplyThenHangSetClient):
+    """Redis double that applies SET, then hangs on the cleanup delete."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.cleanup_task: asyncio.Task | None = None
+
+    async def eval(self, script, numkeys, key, *args):
+        self.eval_calls += 1
+        self.cleanup_task = asyncio.current_task()
+        await asyncio.Event().wait()
+        return 0
+
+
+@pytest.mark.anyio
+async def test_acquire_timeout_awaits_a_hung_cleanup_delete(monkeypatch):
+    """A timed-out cleanup compare-delete is cancelled and awaited.
+
+    Cancelling the cleanup task without awaiting it leaves it pending until
+    the loop destroys it ("Task was destroyed but it is pending") or lets an
+    exception escape unretrieved.
+    """
+    client = _ApplyThenHangCleanupClient()
+    monkeypatch.setattr("app.services.reconcile_lease.redis_client", lambda: client)
+    key = "solar:reconcile:lock:cleanup-delete-hang"
+    with pytest.raises(asyncio.TimeoutError):
+        await RedisLease.acquire(key, 0.15)
+    assert client.cleanup_task is not None
+    assert client.cleanup_task.done()
 
 
 def _intent_patches(intent):

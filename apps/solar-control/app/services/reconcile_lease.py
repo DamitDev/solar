@@ -62,13 +62,27 @@ async def _best_effort_delete_token(
 ) -> None:
     """Compare-delete *token* after a cancelled or timed-out acquisition."""
     delete_task = asyncio.ensure_future(client.eval(RELEASE_SCRIPT, 1, key, token))
+
+    async def _stop_delete_task() -> None:
+        delete_task.cancel()
+        try:
+            await asyncio.wait_for(asyncio.shield(delete_task), timeout=timeout_s)
+        except asyncio.TimeoutError:
+            logger.debug(
+                "Cleanup delete for %s ignored cancellation before timeout", key
+            )
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            logger.debug("Cleanup delete failed for %s", key, exc_info=True)
+
     try:
         await asyncio.wait_for(asyncio.shield(delete_task), timeout=timeout_s)
     except asyncio.TimeoutError:
-        delete_task.cancel()
+        await _stop_delete_task()
         logger.debug("Cleanup delete for %s did not finish before timeout", key)
     except asyncio.CancelledError:
-        delete_task.cancel()
+        await _stop_delete_task()
         raise
     except Exception:
         logger.debug("Cleanup delete failed for %s", key, exc_info=True)
@@ -142,11 +156,11 @@ class RedisLease:
             await _best_effort_delete_token(client, key, token, timeout_s)
             raise
         except Exception:
-            # redis-py aborts the SET at its own socket_timeout (equal to the
-            # wait_for bound above) with redis.exceptions.TimeoutError — a
-            # RedisError, not asyncio.TimeoutError. The server may have
-            # applied the SET already, so compare-delete our token before
-            # re-raising so the key cannot outlive the caller.
+            # A Redis error other than asyncio.TimeoutError (e.g. redis-py's
+            # redis.exceptions.TimeoutError from a configured socket_timeout
+            # or a dropped connection) can surface after the server applied
+            # the SET. Compare-delete our token before re-raising so the key
+            # cannot outlive the caller.
             await _best_effort_delete_token(client, key, token, timeout_s)
             raise
         if not acquired:

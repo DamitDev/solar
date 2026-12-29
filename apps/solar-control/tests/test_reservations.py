@@ -10,7 +10,7 @@ from app.models.reservation import (
     ReservationRequest,
     ReservationResponse,
 )
-from app.services.migration import InstanceClaimBusy
+from app.services.migration import InstanceClaimBusy, InstanceClaimLost
 from app.services.reconcile_lease import RedisLease
 from app.services.reservation import release_reservation, reserve_resources
 
@@ -533,6 +533,65 @@ async def test_reserve_counts_a_busy_migration_candidate_once(
         "1 migration candidate(s) are already in progress."
         in exc.value.detail["detail"]
     )
+    mock_migrate.assert_awaited_once()
+    mock_reserve.assert_not_awaited()
+    mock_store.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_reserve_counts_a_loss_mid_migration_as_evaluated(
+    host_gpu, host_gpu2, reservation_request
+):
+    """A claim lost after the migration started was an evaluated failure.
+
+    ``_run_under_claim_watch`` may already have stopped or disowned the
+    source, so reporting it as "already in progress" with zero candidates
+    would hide an aborted destructive migration.
+    """
+    with (
+        patch("app.services.reservation.host_db") as mock_db,
+        patch(
+            "app.routes.management.resources._fetch_host_resource_snapshot"
+        ) as mock_fetch,
+        patch("app.services.reservation._call_host_reserve") as mock_reserve,
+        patch("app.services.reservation._store_reservation") as mock_store,
+        patch("app.services.placement.host_store") as mock_host_store,
+        patch("app.services.reservation.execute_migration") as mock_migrate,
+    ):
+        mock_db.get_all_hosts = AsyncMock(return_value=[host_gpu, host_gpu2])
+        mock_fetch.side_effect = [
+            _snap(host_gpu, vram_avail=5.0, ram_avail=10.0),
+            _snap(host_gpu2, vram_avail=10.0, ram_avail=10.0),
+        ]
+        mock_host_store.get_host_instances = AsyncMock(
+            side_effect=lambda hid: (
+                [
+                    {
+                        "instance_id": "inst-ephem",
+                        "config": {
+                            "alias": "old-model",
+                            "priority": "ephemeral",
+                        },
+                        "vram_gb": 6,
+                    }
+                ]
+                if hid == host_gpu.id
+                else []
+            )
+        )
+        mock_migrate.side_effect = InstanceClaimLost(
+            "Lost the instance claim during migration of 'inst-ephem'; "
+            "the operation was aborted"
+        )
+
+        with pytest.raises(HTTPException) as exc:
+            await reserve_resources(reservation_request)
+
+    assert exc.value.status_code == 409
+    assert exc.value.detail["reason"] == "migration_insufficient"
+    assert exc.value.detail["migration_candidates"] == 1
+    assert "in progress" not in exc.value.detail["detail"]
+    assert "Evaluated 1 migration candidates" in exc.value.detail["detail"]
     mock_migrate.assert_awaited_once()
     mock_reserve.assert_not_awaited()
     mock_store.assert_not_awaited()

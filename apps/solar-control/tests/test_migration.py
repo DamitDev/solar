@@ -12,6 +12,7 @@ from app.models import DrainState, Host, HostStatus
 from app.models.migration import MigrationResult
 from app.services.migration import (
     InstanceClaimBusy,
+    InstanceClaimLost,
     _settle_owning_intent,
     capture_instance_config,
     check_one_replica_per_host,
@@ -772,7 +773,7 @@ async def test_execute_migration_aborts_when_self_acquired_claim_is_lost():
             await asyncio.wait_for(task, timeout=1.0)
 
     assert exc.value.status_code == 409
-    assert isinstance(exc.value, InstanceClaimBusy)
+    assert isinstance(exc.value, InstanceClaimLost)
     assert "Lost the instance claim" in exc.value.detail
     assert released.is_set()
 

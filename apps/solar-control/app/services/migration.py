@@ -943,7 +943,7 @@ async def _resolve_target_gpu_ids(
 
 
 class InstanceClaimBusy(HTTPException):
-    """409 raised when the per-instance action claim is held or lost.
+    """409 raised when the per-instance action claim is already held.
 
     A distinct type because ``execute_migration`` also answers 409 for
     refusals that have nothing to do with the claim — an active training job
@@ -952,10 +952,26 @@ class InstanceClaimBusy(HTTPException):
     busy claim (the S-038 reservation coordinator) catch this type rather
     than testing the status code, so those other 409s keep counting as
     evaluated attempts.
+
+    This type means the claim was unavailable *before* the action started —
+    nothing has been mutated yet. A claim lost after an action started raises
+    :class:`InstanceClaimLost`.
     """
 
     def __init__(self, detail: str) -> None:
         super().__init__(status_code=409, detail=detail)
+
+
+class InstanceClaimLost(InstanceClaimBusy):
+    """409 raised when a held instance claim is lost mid-operation.
+
+    :func:`_run_under_claim_watch` cancels the implementation and raises
+    this after the source may already have been stopped or disowned. It is a
+    subclass of :class:`InstanceClaimBusy` so callers that only treat claim
+    conflicts as a 409 keep working, while callers that separate a busy
+    claim (nothing started) from an aborted destructive action can catch this
+    type first.
+    """
 
 
 @asynccontextmanager
@@ -1032,7 +1048,7 @@ async def _run_under_claim_watch(
                 instance_id,
                 exc_info=True,
             )
-        raise InstanceClaimBusy(
+        raise InstanceClaimLost(
             f"Lost the instance claim during {operation} of '{instance_id}'; "
             "the operation was aborted"
         )
