@@ -315,6 +315,34 @@ def test_invalidate_host_only_drops_the_requested_family():
     assert ("gpu.dc1.local", socket.AF_INET6) not in host_resolver._cache
 
 
+def test_invalidate_host_acts_at_most_once_per_success_ttl(monkeypatch):
+    """Repeat invalidations inside the success TTL must not drop the entry.
+
+    A host that blackholes connects, or one closed instance port on a shared
+    hostname, fails every probe tick; without the throttle each tick would
+    drop the cached success and force a fresh DNS lookup per tick.
+    """
+    now = [1000.0]
+    monkeypatch.setattr(host_resolver, "_now", lambda: now[0])
+    key = ("gpu.dc1.local", 0)
+    host_resolver._cache[key] = (now[0] + 10.0, (_address("10.0.0.7"),))
+
+    host_resolver.invalidate_host("gpu.dc1.local")
+    assert key not in host_resolver._cache
+
+    host_resolver._cache[key] = (
+        now[0] + host_resolver._SUCCESS_TTL_S,
+        (_address("10.0.0.9"),),
+    )
+    now[0] += host_resolver._SUCCESS_TTL_S - 0.1
+    host_resolver.invalidate_host("gpu.dc1.local")
+    assert key in host_resolver._cache
+
+    now[0] += 0.1
+    host_resolver.invalidate_host("gpu.dc1.local")
+    assert key not in host_resolver._cache
+
+
 @pytest.mark.anyio
 async def test_resolve_host_caches_negative_result_until_failure_ttl(monkeypatch):
     now = [1000.0]

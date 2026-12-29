@@ -98,6 +98,8 @@ _LookupResult = tuple[ResolvedAddress, ...] | None
 _CacheEntry = tuple[float, _LookupResult]
 
 _cache: dict[tuple[str, int], _CacheEntry] = {}
+# When each (hostname, family) was last invalidated; see invalidate_host().
+_invalidated_at: dict[tuple[str, int], float] = {}
 _inflight: dict[tuple[str, int, str], asyncio.Task[_LookupResult]] = {}
 _executor: ThreadPoolExecutor | None = None
 _reserve_executor: ThreadPoolExecutor | None = None
@@ -266,6 +268,7 @@ def reset_host_resolver_cache() -> None:
     """Clear cached hostname results and completed in-flight entries."""
     global _next_prune_at
     _cache.clear()
+    _invalidated_at.clear()
     # The expiry-sweep budget is measured on the same clock as the entries; a
     # cleared cache starts over instead of inheriting a foreign clock's budget.
     _next_prune_at = 0.0
@@ -278,11 +281,31 @@ def invalidate_host(hostname: str, *, family: int = 0) -> None:
     """Drop a cached result so the next probe resolves *hostname* afresh.
 
     Reachable hosts keep the success cache and its TTL, but when no address of
-    a cached resolution accepts a connection the name may have moved
-    (container or pod restart): dropping the entry stops the probe from
-    dialling the stale address until the TTL ends.
+    a cached resolution accepts a connection (refused, timed out or another
+    connect error) the name may have moved (container or pod restart):
+    dropping the entry stops the probe from dialling the stale address until
+    the TTL ends.
+
+    At most one invalidation per success TTL per (hostname, family) is acted
+    on: a host that blackholes SYNs, or one closed instance port on a shared
+    hostname, fails every 1 s probe tick, and dropping the cached success each
+    time would force a fresh lookup per tick - the slow-DNS load pattern the
+    cache exists to remove. Later invalidations inside the window are ignored;
+    the entry then simply expires with its own TTL.
     """
-    _cache.pop((hostname, family), None)
+    key = (hostname, family)
+    now = _now()
+    last = _invalidated_at.get(key)
+    if last is not None and now - last < _SUCCESS_TTL_S:
+        return
+    _invalidated_at[key] = now
+    # Records older than the throttle window block nothing anymore.
+    expired = [
+        old for old, when in _invalidated_at.items() if now - when >= _SUCCESS_TTL_S
+    ]
+    for old in expired:
+        _invalidated_at.pop(old, None)
+    _cache.pop(key, None)
 
 
 def _drop_inflight(

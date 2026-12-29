@@ -558,6 +558,46 @@ async def test_tcp_connect_ok_invalidates_cached_address_when_all_connects_fail(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    "connect_error",
+    [asyncio.TimeoutError(), ConnectionRefusedError(111, "Connection refused")],
+    ids=["timeout", "refused"],
+)
+async def test_tcp_connect_ok_keeps_cached_address_across_failing_probe_ticks(
+    monkeypatch, connect_error
+):
+    """A host failing every tick must not lose its cached address per tick.
+
+    A blackholed address (connect timeout) or one closed instance port on a
+    shared hostname fails every 1 s probe tick; invalidation is throttled to
+    once per success TTL, so after the first tick the cached success is
+    reused instead of sending every tick back to DNS.
+    """
+    lookups = []
+
+    def fake_lookup(hostname, family):
+        lookups.append((hostname, family))
+        return (_address("10.0.0.7"),)
+
+    open_calls = []
+
+    async def fake_open(host, port):
+        open_calls.append((host, port))
+        raise connect_error
+
+    monkeypatch.setattr(host_resolver, "_lookup_sync", fake_lookup)
+    monkeypatch.setattr(gateway.asyncio, "open_connection", fake_open)
+    gw = gateway.OpenAIGateway()
+
+    for _ in range(3):
+        assert await gw._tcp_connect_ok("http://blackhole.dc1.local:8001") is False
+
+    assert lookups == [("blackhole.dc1.local", 0), ("blackhole.dc1.local", 0)]
+    assert ("blackhole.dc1.local", 0) in host_resolver._cache
+    assert open_calls == [("10.0.0.7", 8001)] * 3
+
+
+@pytest.mark.anyio
 async def test_tcp_connect_ok_tries_next_address_after_runtime_error(monkeypatch):
     async def fake_resolve(hostname, port):
         return [_address("10.0.0.7", port), _address("10.0.0.8", port)]

@@ -800,10 +800,14 @@ class OpenAIGateway:
                         )
                 return True
             if attempted_all:
-                # Every resolved address refused: the name may now point at a
+                # Every resolved address failed to connect (refused, timed out
+                # or another connect error): the name may now point at a
                 # different address (container or pod restart), so drop the
                 # cached success instead of dialling the stale one until its
-                # 30 s TTL ends.
+                # 30 s TTL ends. invalidate_host acts on at most one drop per
+                # success TTL, so a blackholed host or one closed instance
+                # port on a shared hostname keeps its cached address instead
+                # of forcing a fresh lookup on every probe tick.
                 invalidate_host(hostname)
             return False
         except Exception:  # noqa: BLE001
