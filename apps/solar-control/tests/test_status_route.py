@@ -515,21 +515,20 @@ def test_failing_history_read_keeps_live_availability(client: TestClient):
     assert vm["history"] == []
 
 
-def test_failed_cold_build_answers_degraded_json_instead_of_500(client: TestClient):
-    """A cold pod whose shared rebuild fails must still answer the page."""
+def test_failed_cold_build_surfaces_as_a_server_error(client: TestClient):
+    """A cold pod whose shared rebuild fails must not answer an empty 200.
+
+    The page renders a 200 with empty lists as "No active incidents or
+    upcoming maintenance." and "No components are reported yet." – a false
+    all-clear during the very incident the page exists for. The failure must
+    reach the page instead, as a 5xx that shows its "The status API is
+    unreachable." alert.
+    """
     with patch.object(
         status_summary_service,
         "_build",
         AsyncMock(side_effect=RuntimeError("build failed")),
     ):
-        resp = client.get("/api/status")
+        resp = TestClient(client.app, raise_server_exceptions=False).get("/api/status")
 
-    assert resp.status_code == 200
-    body = resp.json()
-    assert body["generated_at"]
-    assert body["window_days"] == 90
-    assert body["bucket"] == "1d"
-    assert body["virtual_models"] == []
-    assert body["aliases"] == []
-    assert body["instances"] == []
-    assert body["messages"] == []
+    assert resp.status_code == 500

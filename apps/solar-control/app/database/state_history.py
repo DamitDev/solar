@@ -427,11 +427,14 @@ class StateHistoryDB:
                 )
             branches = []
             if closed_days:
+                # Exactly the closed days classified above: a day-aligned
+                # range would also read the rollup of a partial first day,
+                # whose rows cover the whole day including the hours before
+                # ``start``.
                 branches.append(
-                    select(rollup.alias).where(
-                        rollup.bucket_start >= closed_start,
-                        rollup.bucket_start < today_start,
-                    )
+                    select(rollup.alias)
+                    .where(rollup.bucket_start.in_(closed_days))
+                    .distinct()
                 )
             raw_windows.extend(
                 (day, day + timedelta(seconds=DAY_SECONDS))
@@ -447,7 +450,9 @@ class StateHistoryDB:
                 ]
                 if predicates:
                     where = predicates[0] if len(predicates) == 1 else or_(*predicates)
-                    branches.append(select(table.alias).where(where))
+                    # DISTINCT on every branch: when only one branch runs
+                    # there is no UNION to collapse its duplicate rows.
+                    branches.append(select(table.alias).where(where).distinct())
             if not branches:
                 return []
             stmt = branches[0] if len(branches) == 1 else union(*branches)

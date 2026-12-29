@@ -4,6 +4,7 @@ A fake session stands in for Postgres so the statements the helpers build
 are pinned without a live database.
 """
 
+import re
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -62,6 +63,13 @@ def _sql(stmt) -> str:
             dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}
         )
     )
+
+
+def _rollup_days(sql: str) -> list[str]:
+    """The ``bucket_start`` values the rollup branch of the alias read uses."""
+    match = re.search(r"instance_state_daily_rollup\.bucket_start IN \(([^)]*)\)", sql)
+    assert match is not None, sql
+    return [value.strip().strip("'") for value in match.group(1).split(",")]
 
 
 def test_table_columns_and_indexes():
@@ -150,20 +158,81 @@ async def test_list_components_reads_rollup_days_and_only_todays_raw_window():
     assert "instance_state_daily_rollup_days.bucket_start >=" in markers_sql
     assert "instance_state_daily_rollup_days.bucket_start <" in markers_sql
     sql = _sql(session.statements[4])
-    # Closed days: the distinct aliases of the daily rollup rows in the window.
-    assert "instance_state_daily_rollup.alias" in sql
-    assert (
-        "instance_state_daily_rollup.bucket_start >= '2026-07-23 00:00:00+00:00'" in sql
-    )
-    assert (
-        "instance_state_daily_rollup.bucket_start < '2026-10-21 00:00:00+00:00'" in sql
-    )
+    # Closed days: the distinct aliases of the daily rollup rows of exactly
+    # the classified closed days (the whole window's days, start day-aligned).
+    assert "SELECT DISTINCT instance_state_daily_rollup.alias" in sql
+    assert _rollup_days(sql) == [
+        str(today_start - timedelta(days=days)) for days in range(90, 0, -1)
+    ]
     # Only the still-open current UTC day is scanned from raw history.
     assert "instance_state_history.sampled_at >= '2026-10-21 00:00:00+00:00'" in sql
     assert "instance_state_history.sampled_at < '2026-10-21 12:00:00+00:00'" in sql
     assert "instance_state_history.sampled_at < '2026-10-21 00:00:00+00:00'" not in sql
     assert "instance_id" not in sql
     assert "ORDER BY alias" in sql
+
+
+@pytest.mark.asyncio
+async def test_list_components_rollup_branch_reads_only_the_closed_days():
+    """A mid-day start must not borrow the whole-day rollup of its first day.
+
+    The rollup rows of the day containing ``start`` cover that whole day,
+    including the hours before ``start``; only the complete closed days come
+    from the rollup, and the partial first day is read raw for the span the
+    window actually covers.
+    """
+    today_start = datetime(2026, 10, 21, tzinfo=timezone.utc)
+    marked = [today_start - timedelta(days=days) for days in range(1, 91)]
+    session = _FakeSession(responses=[[], [], marked, [], ["core"]])
+    with _patched(session):
+        out = await StateHistoryDB().list_components(
+            datetime(2026, 7, 23, 10, 0, tzinfo=timezone.utc), NOW
+        )
+
+    assert out == ["core"]
+    sql = _sql(session.statements[4])
+    rollup_days = _rollup_days(sql)
+    assert "2026-07-23 00:00:00+00:00" not in rollup_days
+    assert rollup_days[0] == "2026-07-24 00:00:00+00:00"
+    assert rollup_days[-1] == "2026-10-20 00:00:00+00:00"
+    assert "instance_state_history.sampled_at >= '2026-07-23 10:00:00+00:00'" in sql
+    assert "instance_state_history.sampled_at < '2026-07-24 00:00:00+00:00'" in sql
+
+
+@pytest.mark.asyncio
+async def test_list_components_dedupes_aliases_when_only_the_raw_branch_runs():
+    """A window inside the open UTC day has no union to collapse duplicates.
+
+    ``list_components`` promises distinct aliases; when only one branch runs
+    there is no UNION to dedupe its rows, so the raw branch is DISTINCT too.
+    """
+    session = _FakeSession(responses=[[], [], ["core"]])
+    with _patched(session):
+        out = await StateHistoryDB().list_components(
+            datetime(2026, 10, 21, 10, 0, tzinfo=timezone.utc), NOW
+        )
+
+    assert out == ["core"]
+    sql = _sql(session.statements[2])
+    assert "SELECT DISTINCT instance_state_history.alias" in sql
+    assert "UNION" not in sql
+
+
+@pytest.mark.asyncio
+async def test_list_components_dedupes_aliases_when_only_the_rollup_branch_runs():
+    """The mirror single-branch case: a day-aligned window, all days marked."""
+    today_start = datetime(2026, 10, 21, tzinfo=timezone.utc)
+    marked = [today_start - timedelta(days=days) for days in range(1, 91)]
+    session = _FakeSession(responses=[[], [], marked, [], ["core"]])
+    with _patched(session):
+        out = await StateHistoryDB().list_components(
+            today_start - timedelta(days=90), today_start
+        )
+
+    assert out == ["core"]
+    sql = _sql(session.statements[4])
+    assert "SELECT DISTINCT instance_state_daily_rollup.alias" in sql
+    assert "UNION" not in sql
 
 
 @pytest.mark.asyncio

@@ -212,8 +212,7 @@ class Settings(BaseSettings):
     # the next reader. Readers arriving during that rebuild get the previous
     # payload the same way; a cold reader has nothing to fall back to and
     # waits for the rebuild. A failed rebuild keeps serving the previous
-    # payload (a cold reader gets a degraded, empty summary instead of an
-    # error) and the next reader retries. A status-message write invalidates
+    # payload and the next reader retries. A status-message write invalidates
     # the writer replica explicitly; the other replicas serve the old payload
     # until their next successful refresh.
     status_response_cache_ttl_s: float = 10.0

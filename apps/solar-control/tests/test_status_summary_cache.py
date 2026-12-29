@@ -8,8 +8,6 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from app.config import settings
-from app.database.state_history import STATUS_WINDOW_DAYS
-from app.models.status import StatusSummary
 from app.services.status_summary import StatusSummaryService
 
 
@@ -348,21 +346,11 @@ async def test_cold_waiters_share_one_failed_refresh_and_retry_later():
         second = asyncio.create_task(svc.build())
         await asyncio.sleep(0)
         gate.set()
-        results = await asyncio.gather(first, second)
+        results = await asyncio.gather(first, second, return_exceptions=True)
 
     await asyncio.sleep(0)
     assert calls == 1
-    # A cold reader has no previous payload to fall back to: it is served a
-    # degraded, empty summary instead of the failure.
-    for result in results:
-        assert isinstance(result, StatusSummary)
-        assert datetime.fromisoformat(result.generated_at).tzinfo is not None
-        assert result.window_days == STATUS_WINDOW_DAYS
-        assert result.bucket == "1d"
-        assert result.virtual_models == []
-        assert result.aliases == []
-        assert result.instances == []
-        assert result.messages == []
+    assert all(isinstance(result, RuntimeError) for result in results)
     assert svc._response is None
     assert svc._refresh_task is None
 
@@ -372,47 +360,6 @@ async def test_cold_waiters_share_one_failed_refresh_and_retry_later():
     assert fresh.value == "recovered"
     assert retry.await_count == 1
     assert svc._response is not None
-
-
-@pytest.mark.anyio
-async def test_cold_hung_refresh_is_bounded_and_degrades_instead_of_raising(
-    monkeypatch, caplog
-):
-    """A cold build past ``status_refresh_timeout_s`` must not turn into a 500."""
-    clock = [100.0]
-    monkeypatch.setattr("app.services.status_summary.time.monotonic", lambda: clock[0])
-    svc = StatusSummaryService()
-    started = asyncio.Event()
-    never = asyncio.Event()
-
-    async def hung(*_args) -> _Payload:
-        started.set()
-        await never.wait()
-        return _Payload("hung")
-
-    with (
-        caplog.at_level(logging.WARNING),
-        patch.object(svc, "_build", side_effect=hung),
-    ):
-        reader = asyncio.create_task(svc.build())
-        await started.wait()
-        clock[0] += settings.status_refresh_timeout_s + 1
-        for _ in range(5):
-            await asyncio.sleep(0)
-        result = await reader
-
-    assert isinstance(result, StatusSummary)
-    assert datetime.fromisoformat(result.generated_at).tzinfo is not None
-    assert result.window_days == STATUS_WINDOW_DAYS
-    assert result.bucket == "1d"
-    assert result.virtual_models == []
-    assert result.aliases == []
-    assert result.instances == []
-    assert result.messages == []
-    assert "Status summary: refresh failed" in caplog.text
-    # The failed refresh stored nothing, so the next reader retries.
-    assert svc._response is None
-    assert svc._refresh_task is None
 
 
 @pytest.mark.anyio
