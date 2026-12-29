@@ -617,7 +617,10 @@ class StatusSummaryService:
         survives there alone was deleted or decommissioned, gone from both the
         registry and the host instance cache, so it must not linger as a "down"
         row for the whole window. The series folds a same-timestamp tick once per
-        instance even when conflicting aliases reported it.
+        instance even when conflicting aliases reported it: the history read
+        names every instance rendered here in ``instance_ids``, so each one
+        keeps its full per-alias signature instead of the requested-alias subset
+        a filtered read gives an instance it was not asked for.
         """
         api_by_instance = history[1] if history is not None else None
         result = []

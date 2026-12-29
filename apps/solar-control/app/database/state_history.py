@@ -52,7 +52,9 @@ class StatusBuckets(tuple):
     to the number of instance ticks with that signature, so alias unions (a
     virtual model's targets) can collapse a same-timestamp instance tick
     reported under conflicting aliases exactly like the legacy per-instance
-    ``bool_or`` query.
+    ``bool_or`` query. In a component-filtered read ``by_instance`` and
+    ``signatures`` follow the filter's rows; see
+    :meth:`StateHistoryDB.status_buckets`.
     """
 
     def __new__(
@@ -81,7 +83,17 @@ def _filter_signature(
     aliases: list[str] | None,
     instance_ids: list[str] | None,
 ) -> dict[str, bool] | None:
-    """Trim a tick signature to the rows a component filter would keep."""
+    """Trim a tick signature to the rows a component filter would keep.
+
+    A rollup signature stores every alias the instance reported in that tick,
+    while a filtered read only keeps rows matching the requested aliases (or
+    the instance id). Trimming to the requested aliases rebuilds the alias map
+    the raw query produces for the same filter, so ``by_instance`` and
+    ``signatures`` stay equal between rollup-backed and raw days: a tick of an
+    instance outside ``instance_ids`` is *up* only when one of the requested
+    aliases was running, and counts as down when its only ``running`` row was
+    under a non-requested alias. ``None`` when the filter leaves no alias.
+    """
     if aliases is None and instance_ids is None:
         return states
     if instance_ids and instance_id in instance_ids:
@@ -647,7 +659,16 @@ class StateHistoryDB:
         ``aliases`` and ``instance_ids`` optionally restrict both the rollup and
         raw reads to the requested components (passing neither keeps the
         fleet-wide read). The filter is a union: rows matching a requested
-        alias or a requested instance id are included.
+        alias or a requested instance id are included. In a filtered read
+        ``by_instance`` and ``signatures`` follow the same rows: an instance
+        named in ``instance_ids`` keeps its full signature, while any other
+        instance is covered by its requested-alias rows alone – its tick counts
+        as *up* there only when one of those aliases was running, so a tick
+        whose only ``running`` row was under a non-requested alias counts as
+        down. That is the answer the raw query gives once its alias filter is
+        applied in SQL. A caller that needs an instance's full per-alias series
+        must name it in ``instance_ids``; ``status_summary._instances`` does,
+        for every instance it reads.
         """
         now = now or datetime.now(timezone.utc)
         if end <= start:
