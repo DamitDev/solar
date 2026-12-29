@@ -202,12 +202,16 @@ class Settings(BaseSettings):
     # Full status response cache (seconds): the whole payload is rebuilt on
     # every request otherwise, and a flood of unauthenticated reads would pay
     # that cost each time. This is the freshness window after a build; after
-    # it expires, the next reader awaits one shared rebuild (at most
-    # ``status_reader_wait_s`` when a previous payload exists) and returns
-    # the fresh payload, while readers arriving during that rebuild get the
-    # previous payload. A failed rebuild keeps serving the previous payload
-    # and the next reader retries. A status-message write invalidates the
-    # writer replica explicitly; the other replicas serve the old payload
+    # it expires, the next reader awaits one shared rebuild, up to
+    # ``status_reader_wait_s`` when a previous payload exists. A rebuild that
+    # finishes inside that wait returns the fresh payload; once the wait
+    # elapses the reader is served the previous payload with a fresh
+    # ``generated_at`` while the rebuild keeps running, and its result goes to
+    # the next reader. Readers arriving during that rebuild get the previous
+    # payload the same way; a cold reader has nothing to fall back to and
+    # waits for the rebuild. A failed rebuild keeps serving the previous
+    # payload and the next reader retries. A status-message write invalidates
+    # the writer replica explicitly; the other replicas serve the old payload
     # until their next successful refresh.
     status_response_cache_ttl_s: float = 10.0
 

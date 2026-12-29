@@ -259,19 +259,19 @@ class StatusSummaryService:
         request starts a new refresh). Readers await that task through
         ``asyncio.shield`` so a request cancellation does not cancel the shared
         build. When the cached response expires, the first reader awaits one
-        shared rebuild and returns the fresh payload, so a regular poll never
-        serves the previous poll's data; its wait is bounded by
-        ``status_reader_wait_s`` when a previous response exists, after which
-        it is served that response with a fresh ``generated_at`` while the
-        shared rebuild keeps running. Readers that arrive while a refresh is
-        already in flight are served the previous response the same way; a
-        cold reader has nothing to fall back to and waits for the rebuild. If
-        the awaited rebuild fails – including a build that runs past
-        ``status_refresh_timeout_s`` and times out – an existing response is
-        still served and logged rather than failing the status page, and the
-        next reader retries. A build that raced an invalidation is returned
-        but not stored. ``generated_at`` is re-stamped on every response
-        because the status page compares message start times against it.
+        shared rebuild and returns its fresh payload; when a previous response
+        exists the wait is bounded by ``status_reader_wait_s``, after which
+        the reader is served that response with a fresh ``generated_at`` while
+        the shared rebuild keeps running and stores its result for the next
+        reader. Readers that arrive while a refresh is already in flight are
+        served the previous response the same way; a cold reader has nothing
+        to fall back to and waits for the rebuild. If the awaited rebuild
+        fails – including a build that runs past ``status_refresh_timeout_s``
+        and times out – an existing response is still served and logged
+        rather than failing the status page, and the next reader retries. A
+        build that raced an invalidation is returned but not stored.
+        ``generated_at`` is re-stamped on every response because the status
+        page compares message start times against it.
         """
         now = time.monotonic()
         if self._response is not None and now < self._response_expires_at:

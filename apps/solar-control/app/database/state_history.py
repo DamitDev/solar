@@ -256,18 +256,36 @@ class StateHistoryDB:
         the refresh failed. The same ``status_refresh_timeout_s`` bound is set
         as a transaction-local ``statement_timeout`` so Postgres cancels the
         query itself and releases its connection. A read that splits its work
-        into several statements (the per-day raw fallback in
-        :meth:`status_buckets`) stops issuing new ones once that bound is
+        into several statements (:meth:`status_buckets`: the day markers, the
+        rollup reads and each raw window) re-arms that timeout to the budget
+        left before every statement it issues and stops once the bound is
         spent, so chunking cannot keep the shielded task alive for a multiple
         of it.
         """
         timeout_ms = max(1, int(settings.status_refresh_timeout_s * 1000))
         async with self._session() as session:
-            await session.execute(
-                text("SELECT set_config('statement_timeout', :timeout, true)"),
-                {"timeout": str(timeout_ms)},
-            )
+            await self._set_statement_timeout(session, timeout_ms)
             yield session
+
+    async def _set_statement_timeout(self, session, timeout_ms: int) -> None:
+        """Set the transaction-local ``statement_timeout`` for this session."""
+        await session.execute(
+            text("SELECT set_config('statement_timeout', :timeout, true)"),
+            {"timeout": str(timeout_ms)},
+        )
+
+    async def _arm_statement_timeout(self, session, deadline: float) -> bool:
+        """Set the transaction-local ``statement_timeout`` to the budget left.
+
+        *deadline* is a ``time.monotonic()`` value. Returns ``False`` when it
+        is already past; the caller must then not issue its statement, and a
+        zero ``statement_timeout`` would mean no timeout at all to Postgres.
+        """
+        timeout_ms = int((deadline - time.monotonic()) * 1000)
+        if timeout_ms <= 0:
+            return False
+        await self._set_statement_timeout(session, timeout_ms)
+        return True
 
     @isolated_db_op
     async def insert_batch(self, samples: list[StateSample]) -> int:
@@ -658,10 +676,13 @@ class StateHistoryDB:
         from raw history with the same per-tick collapse. Each raw window is
         read by its own statement inside a savepoint: a day whose read fails
         (a statement timeout included) is dropped on its own instead of
-        blanking every history and uptime percentage, and no further window is
-        issued once the ``status_refresh_timeout_s`` budget is spent. Returns
-        sparse ``(by_alias, by_instance)`` maps keyed by bucket epoch seconds,
-        plus ``signatures`` on the returned :class:`StatusBuckets`.
+        blanking every history and uptime percentage. Every statement the read
+        issues (the day markers, the rollup reads and each raw window) re-arms
+        the transaction-local ``statement_timeout`` to the
+        ``status_refresh_timeout_s`` budget that remains, and none is issued
+        once that budget is spent. Returns sparse ``(by_alias, by_instance)``
+        maps keyed by bucket epoch seconds, plus ``signatures`` on the returned
+        :class:`StatusBuckets`.
 
         A same-timestamp instance tick reported under conflicting aliases
         collapses once for ``by_instance`` and for alias unions (virtual-model
@@ -695,10 +716,10 @@ class StateHistoryDB:
         by_instance: dict[str, Buckets] = {}
         signatures: Signatures = {}
         raw_windows: list[tuple[datetime, datetime]] = []
-        # Each raw window is one statement and every statement gets a fresh
-        # ``statement_timeout``; stop issuing windows once the refresh bound is
-        # spent so a stalled Postgres cannot hold this shielded read and its
-        # pool connection for a multiple of it.
+        # Every statement this read issues re-arms the transaction-local
+        # ``statement_timeout`` to the budget still left, and none is issued
+        # once the refresh bound is spent, so a stalled Postgres cannot hold
+        # this shielded read and its pool connection for a multiple of it.
         read_deadline = time.monotonic() + settings.status_refresh_timeout_s
         async with self._status_read_session() as session:
             closed_days: list[datetime] = []
@@ -710,11 +731,11 @@ class StateHistoryDB:
                 else:
                     raw_windows.append((max(cur, start), min(day_end, closed_end)))
                 cur = day_end
-            markers = (
-                await self._markers_in_session(session, start, closed_end)
-                if closed_days
-                else set()
-            )
+            markers: set[datetime] = set()
+            if closed_days and await self._arm_statement_timeout(
+                session, read_deadline
+            ):
+                markers = await self._markers_in_session(session, start, closed_end)
             materialized = [day for day in closed_days if day in markers]
             missing = [day for day in closed_days if day not in markers]
             if materialized:
@@ -723,9 +744,11 @@ class StateHistoryDB:
                     rollup_kwargs["aliases"] = alias_filter
                 if instance_filter is not None:
                     rollup_kwargs["instance_ids"] = instance_filter
-                rollup_rows = await self._rollup_rows_in_session(
-                    session, materialized, **rollup_kwargs
-                )
+                rollup_rows: list[tuple[str, str, int, int, int]] = []
+                if await self._arm_statement_timeout(session, read_deadline):
+                    rollup_rows = await self._rollup_rows_in_session(
+                        session, materialized, **rollup_kwargs
+                    )
                 for (
                     alias,
                     _instance_id,
@@ -734,9 +757,11 @@ class StateHistoryDB:
                     ticks_up,
                 ) in rollup_rows:
                     _add_bucket(by_alias.setdefault(alias, {}), epoch, ticks, ticks_up)
-                signature_rows = await self._rollup_signature_rows_in_session(
-                    session, materialized, **rollup_kwargs
-                )
+                signature_rows: list[tuple[int, str, str, int]] = []
+                if await self._arm_statement_timeout(session, read_deadline):
+                    signature_rows = await self._rollup_signature_rows_in_session(
+                        session, materialized, **rollup_kwargs
+                    )
                 for epoch, instance_id, signature, ticks in signature_rows:
                     states = _filter_signature(
                         _states_from_signature(signature),
@@ -772,7 +797,7 @@ class StateHistoryDB:
                 # statement only drops its own day, and the rest of the
                 # transaction stays usable.
                 for window in raw_windows:
-                    if time.monotonic() >= read_deadline:
+                    if not await self._arm_statement_timeout(session, read_deadline):
                         logger.warning(
                             "Status history: raw fallback stopped before %s; "
                             "refresh budget spent",

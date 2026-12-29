@@ -94,6 +94,21 @@ class _RawTimeoutSession(_FakeSession):
         return await super().execute(stmt, params)
 
 
+class _MarkersOnlySession(_FakeSession):
+    """Fake session whose only non-empty read is the rollup day markers."""
+
+    def __init__(self, markers):
+        super().__init__()
+        self.markers = list(markers)
+
+    async def execute(self, stmt, params=None):
+        self.statements.append(stmt)
+        self.params.append(params)
+        if "instance_state_daily_rollup_days" in str(stmt):
+            return _Result(self.markers)
+        return _Result()
+
+
 def _patched(session):
     return patch(
         "app.database.state_history.get_session_factory",
@@ -567,9 +582,13 @@ async def test_status_buckets_reads_rollup_and_raw_only_for_current_day():
     session = _FakeSession(
         [
             _Result(),
+            _Result(),
             _Result([day1, day2]),
+            _Result(),
             _Result(rollup_rows),
+            _Result(),
             _Result(signature_rows),
+            _Result(),
             _Result(raw_rows),
         ]
     )
@@ -586,7 +605,7 @@ async def test_status_buckets_reads_rollup_and_raw_only_for_current_day():
         (epoch2, '{"core":true}'): 10,
         (today_epoch, '{"core":true}'): 5,
     }
-    raw_sql = _sql(session.statements[4], literal=True)
+    raw_sql = _sql(session.statements[8], literal=True)
     assert "2026-10-10" in raw_sql
     assert "2026-10-08" not in raw_sql
     assert "2026-10-09" not in raw_sql
@@ -638,10 +657,15 @@ async def test_status_buckets_falls_back_to_raw_for_missing_marker_day():
     session = _FakeSession(
         [
             _Result(),
+            _Result(),
             _Result([day1]),
+            _Result(),
             _Result(rollup_rows),
+            _Result(),
             _Result(signature_rows),
+            _Result(),
             _Result(missing_day_rows),
+            _Result(),
             _Result(today_rows),
         ]
     )
@@ -658,11 +682,11 @@ async def test_status_buckets_falls_back_to_raw_for_missing_marker_day():
     # The unmarked day and today are read by their own statements: a single
     # aggregate over the whole raw fallback could outrun the session statement
     # timeout and blank every history and uptime percentage.
-    missing_day_sql = _sql(session.statements[4], literal=True)
+    missing_day_sql = _sql(session.statements[8], literal=True)
     assert "sampled_at >= '2026-10-09 00:00:00+00:00'" in missing_day_sql
     assert "sampled_at < '2026-10-10 00:00:00+00:00'" in missing_day_sql
     assert "2026-10-08" not in missing_day_sql
-    today_sql = _sql(session.statements[5], literal=True)
+    today_sql = _sql(session.statements[10], literal=True)
     assert "sampled_at >= '2026-10-10 00:00:00+00:00'" in today_sql
     assert "sampled_at < '2026-10-10 12:00:00+00:00'" in today_sql
     assert "2026-10-08" not in today_sql
@@ -699,9 +723,13 @@ async def test_status_buckets_reads_each_unmarked_day_with_its_own_statement():
     session = _FakeSession(
         [
             _Result(),
+            _Result(),
             _Result([]),
+            _Result(),
             _Result(day1_rows),
+            _Result(),
             _Result(day2_rows),
+            _Result(),
             _Result(today_rows),
         ]
     )
@@ -718,9 +746,10 @@ async def test_status_buckets_reads_each_unmarked_day_with_its_own_statement():
     assert by_alias == {"core": expected}
     assert by_instance == {"i1": expected}
     # set_config and the day markers, then one raw aggregate per unmarked day
-    # and one for the still-open current day.
-    assert len(session.statements) == 5
-    raw_sqls = [_sql(stmt, literal=True) for stmt in session.statements[2:]]
+    # and one for the still-open current day: every statement is preceded by
+    # its own budget arming.
+    assert len(session.statements) == 9
+    raw_sqls = [_sql(stmt, literal=True) for stmt in session.statements[4::2]]
     assert "sampled_at >= '2026-10-08 00:00:00+00:00'" in raw_sqls[0]
     assert "sampled_at < '2026-10-09 00:00:00+00:00'" in raw_sqls[0]
     assert "sampled_at >= '2026-10-09 00:00:00+00:00'" in raw_sqls[1]
@@ -754,9 +783,14 @@ async def test_status_buckets_drops_only_the_raw_day_that_times_out():
     session = _RawTimeoutSession(
         [
             _Result(),
+            _Result(),
             _Result([day_b, day_c]),
+            _Result(),
             _Result(rollup_rows),
+            _Result(),
             _Result([]),
+            _Result(),
+            _Result(),
             _Result(today_rows),
         ],
         timeout_fragment="sampled_at >= '2026-10-07 00:00:00",
@@ -792,7 +826,7 @@ async def test_status_buckets_stops_raw_fallback_when_refresh_budget_is_spent(
         )
     ]
     session = _FakeSession([_Result(), _Result([]), _Result(day1_rows)])
-    ticks = iter([0.0, settings.status_refresh_timeout_s + 1.0])
+    ticks = iter([0.0] + [settings.status_refresh_timeout_s + 1.0] * 3)
     monkeypatch.setattr(
         state_history_module,
         "time",
@@ -803,9 +837,86 @@ async def test_status_buckets_stops_raw_fallback_when_refresh_budget_is_spent(
         result = await StateHistoryDB().status_buckets(day1, NOW, now=NOW)
 
     assert result == ({}, {})
-    # No raw statement is issued once the refresh budget is already spent.
-    assert len(session.statements) == 2
+    # No statement is issued once the refresh budget is already spent, the
+    # day markers read included: only the session's own statement_timeout
+    # arming runs.
+    assert len(session.statements) == 1
     assert session.nested == 0
+
+
+@pytest.mark.asyncio
+async def test_status_buckets_stops_rollup_and_raw_reads_when_budget_is_spent(
+    monkeypatch,
+):
+    """The markers read spends the budget: no rollup or raw statement runs."""
+    day1 = _day(2)
+    day2 = _day(1)
+    session = _MarkersOnlySession([day1, day2])
+    ticks = iter([0.0, 1.0, 61.0, 61.0, 61.0])
+    monkeypatch.setattr(
+        state_history_module,
+        "time",
+        SimpleNamespace(monotonic=lambda: next(ticks)),
+        raising=False,
+    )
+    with _patched(session):
+        result = await StateHistoryDB().status_buckets(day1, NOW, now=NOW)
+
+    assert result == ({}, {})
+    # The session's statement_timeout arming, the arming and read of the day
+    # markers: the rollup reads and the current-day raw window are skipped
+    # once the budget is spent.
+    assert len(session.statements) == 3
+    assert session.nested == 0
+
+
+@pytest.mark.asyncio
+async def test_status_buckets_rearms_the_statement_timeout_to_the_budget_left(
+    monkeypatch,
+):
+    """Every statement gets only the budget that remains, not a fresh bound."""
+    day1 = _day(2)
+    day2 = _day(1)
+    today_rows = [
+        SimpleNamespace(
+            instance_id="i1",
+            bucket=int(TODAY.timestamp()),
+            signature='{"core": true}',
+            ticks=2,
+        )
+    ]
+    session = _FakeSession(
+        [
+            _Result(),
+            _Result(),
+            _Result([day1, day2]),
+            _Result(),
+            _Result([]),
+            _Result(),
+            _Result([]),
+            _Result(),
+            _Result(today_rows),
+        ]
+    )
+    ticks = iter([0.0, 1.0, 2.0, 3.0, 4.0])
+    monkeypatch.setattr(
+        state_history_module,
+        "time",
+        SimpleNamespace(monotonic=lambda: next(ticks)),
+        raising=False,
+    )
+    with _patched(session):
+        await StateHistoryDB().status_buckets(day1, NOW, now=NOW)
+
+    timeouts = [
+        params["timeout"]
+        for stmt, params in zip(session.statements, session.params)
+        if "set_config" in str(stmt)
+    ]
+    timeout = settings.status_refresh_timeout_s
+    assert timeouts == [
+        str(int((timeout - offset) * 1000)) for offset in (0.0, 1.0, 2.0, 3.0, 4.0)
+    ]
 
 
 @pytest.mark.asyncio
@@ -814,9 +925,13 @@ async def test_status_buckets_filters_rollup_and_raw_to_requested_components():
     session = _FakeSession(
         [
             _Result(),
+            _Result(),
             _Result([day]),
+            _Result(),
             _Result([]),
+            _Result(),
             _Result([]),
+            _Result(),
             _Result([]),
         ]
     )
@@ -829,9 +944,9 @@ async def test_status_buckets_filters_rollup_and_raw_to_requested_components():
             instance_ids=["i2", "i1", "i2"],
         )
     assert result == ({}, {})
-    rollup_sql = _sql(session.statements[2], literal=True)
-    signature_sql = _sql(session.statements[3], literal=True)
-    raw_sql = _sql(session.statements[4], literal=True)
+    rollup_sql = _sql(session.statements[4], literal=True)
+    signature_sql = _sql(session.statements[6], literal=True)
+    raw_sql = _sql(session.statements[8], literal=True)
     assert "instance_state_daily_rollup.alias IN ('core', 'wind')" in rollup_sql
     assert "instance_state_daily_rollup.instance_id IN ('i1', 'i2')" in rollup_sql
     # The signature read carries the same component filter: it only needs the
@@ -866,16 +981,16 @@ async def test_status_buckets_partial_day_uses_clipped_raw_window():
             ticks=1,
         ),
     ]
-    session = _FakeSession([_Result(), _Result(raw_rows)])
+    session = _FakeSession([_Result(), _Result(), _Result(raw_rows)])
     with _patched(session):
         by_alias, by_instance = await StateHistoryDB().status_buckets(
             start, end, now=NOW
         )
 
-    assert len(session.statements) == 2
+    assert len(session.statements) == 3
     assert by_alias == {"core": {int(day.timestamp()): (2, 1)}}
     assert by_instance == {"i1": {int(day.timestamp()): (2, 1)}}
-    raw_sql = _sql(session.statements[1], literal=True)
+    raw_sql = _sql(session.statements[2], literal=True)
     assert "2026-10-08 06:00:00" in raw_sql
     assert "2026-10-08 18:00:00" in raw_sql
     assert "2026-10-08 00:00:00" not in raw_sql
@@ -895,7 +1010,17 @@ async def test_status_buckets_bounds_its_session_with_a_statement_timeout():
     """The shielded history read is cancelled server-side by Postgres."""
     day = _day(1)
     session = _FakeSession(
-        [_Result(), _Result([day]), _Result([]), _Result([]), _Result([])]
+        [
+            _Result(),
+            _Result(),
+            _Result([day]),
+            _Result(),
+            _Result([]),
+            _Result(),
+            _Result([]),
+            _Result(),
+            _Result([]),
+        ]
     )
     with _patched(session):
         await StateHistoryDB().status_buckets(day, NOW, now=NOW)
