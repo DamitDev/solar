@@ -276,10 +276,13 @@ class StateHistoryDB:
         done by) when the caller passes the refresh deadline, a full
         ``status_refresh_timeout_s`` otherwise. A read that splits its work
         into several statements (:meth:`status_buckets`: the day markers, the
-        rollup reads and each raw window) re-arms that timeout to the budget
-        left before every statement it issues and stops once the deadline is
-        spent, so chunking cannot keep the shielded task alive for a multiple
-        of it, nor past the refresh deadline that triggered it.
+        rollup reads and each raw window; :meth:`list_components`: the day
+        markers and the alias union) re-arms that timeout to the budget left
+        before every statement it issues and issues none once the deadline is
+        spent (``status_buckets`` flags its result incomplete,
+        ``list_components`` raises), so chunking cannot keep the shielded task
+        alive for a multiple of it, nor past the refresh deadline that
+        triggered it.
         """
         budget = settings.status_refresh_timeout_s
         if deadline is not None:
@@ -375,30 +378,82 @@ class StateHistoryDB:
         """Distinct aliases present in the window, sorted.
 
         Closed days come from the daily rollup rows, like the rest of the
-        status read: only the still-open current UTC day is scanned from raw
-        history, so this fallback no longer aggregates 90 days of raw samples.
-        Only the alias is selected: the one caller groups its rows per alias,
-        so the per-instance distinct work would be discarded.
+        status read, and so does their fallback: a closed day without a day
+        marker (a pending backfill, or a day whose materialization keeps
+        failing) is read from raw history exactly as :meth:`status_buckets`
+        reads it, so its aliases do not vanish from the registry-unreadable
+        fallback. Only the still-open current UTC day is always scanned from
+        raw history, so a window whose closed days are all materialized does
+        not aggregate 90 days of raw samples. Only the alias is selected: the
+        one caller groups its rows per alias, so the per-instance distinct
+        work would be discarded.
 
         ``deadline`` is the ``time.monotonic()`` instant the triggering status
-        refresh must be done by; the statement is bounded by the budget left
+        refresh must be done by; every statement is bounded by the budget left
         until then instead of a fresh ``status_refresh_timeout_s`` (see
-        :meth:`_status_read_session`).
+        :meth:`_status_read_session`), and a read that finds that budget spent
+        raises instead of returning a partial alias list the caller would
+        cache.
         """
         rollup = InstanceStateDailyRollupRow
         table = InstanceStateHistoryRow
+        if end <= start:
+            return []
+        closed_start = utc_day_start(start)
         today_start = utc_day_start(end)
-        rollup_aliases = select(rollup.alias).where(
-            rollup.bucket_start >= utc_day_start(start),
-            rollup.bucket_start < today_start,
+        closed_end = min(end, today_start)
+        closed_days: list[datetime] = []
+        raw_windows: list[tuple[datetime, datetime]] = []
+        cur = closed_start
+        while cur < closed_end:
+            day_end = cur + timedelta(seconds=DAY_SECONDS)
+            if start <= cur and day_end <= closed_end:
+                closed_days.append(cur)
+            else:
+                raw_windows.append((max(cur, start), min(day_end, closed_end)))
+            cur = day_end
+        read_deadline = (
+            time.monotonic() + settings.status_refresh_timeout_s
+            if deadline is None
+            else deadline
         )
-        raw_aliases = select(table.alias).where(
-            table.sampled_at >= max(today_start, start),
-            table.sampled_at < end,
-        )
-        stmt = union(rollup_aliases, raw_aliases).order_by(literal_column("alias"))
         async with self._status_read_session(deadline=deadline) as session:
-            result = await session.execute(stmt)
+            markers: set[datetime] = set()
+            if closed_days:
+                if not await self._arm_statement_timeout(session, read_deadline):
+                    raise TimeoutError("Status components: refresh budget spent")
+                markers = await self._markers_in_session(
+                    session, closed_start, closed_end
+                )
+            branches = []
+            if closed_days:
+                branches.append(
+                    select(rollup.alias).where(
+                        rollup.bucket_start >= closed_start,
+                        rollup.bucket_start < today_start,
+                    )
+                )
+            raw_windows.extend(
+                (day, day + timedelta(seconds=DAY_SECONDS))
+                for day in closed_days
+                if day not in markers
+            )
+            if end > today_start:
+                raw_windows.append((max(today_start, start), end))
+            if raw_windows:
+                predicates = [
+                    and_(table.sampled_at >= span_start, table.sampled_at < span_end)
+                    for span_start, span_end in _merge_windows(raw_windows)
+                ]
+                if predicates:
+                    where = predicates[0] if len(predicates) == 1 else or_(*predicates)
+                    branches.append(select(table.alias).where(where))
+            if not branches:
+                return []
+            stmt = branches[0] if len(branches) == 1 else union(*branches)
+            if not await self._arm_statement_timeout(session, read_deadline):
+                raise TimeoutError("Status components: refresh budget spent")
+            result = await session.execute(stmt.order_by(literal_column("alias")))
             return list(result.scalars())
 
     @isolated_db_op
@@ -493,6 +548,14 @@ class StateHistoryDB:
         not replayed automatically. Every statement of the rewrite is bounded
         by a transaction-local ``statement_timeout`` so a query that hangs is
         cancelled by Postgres and the day is left for the next pass.
+
+        The day is scanned once: the per-instance tick-signature aggregate is
+        the rewrite's only read of ``instance_state_history``, and the
+        per-alias rollup rows are derived from its signatures, so an 89-day
+        catch-up does not aggregate every day twice. Every alias a signature
+        carries is one that instance reported in that tick, so summing the
+        signature's ``ticks`` per alias reproduces the per-alias tick count
+        and ``bool_or`` tick-up count.
         """
         day_start = utc_day_start(day)
         day_end = day_start + timedelta(seconds=DAY_SECONDS)
@@ -506,12 +569,6 @@ class StateHistoryDB:
         ticks = _tick_alias_subquery(
             and_(table.sampled_at >= day_start, table.sampled_at < day_end)
         )
-        stmt = select(
-            ticks.c.alias,
-            ticks.c.instance_id,
-            func.count().label("ticks"),
-            func.count().filter(ticks.c.up).label("ticks_up"),
-        ).group_by(ticks.c.alias, ticks.c.instance_id)
         per_tick = _tick_signature_subquery(ticks)
         signature_stmt = select(
             per_tick.c.instance_id,
@@ -529,18 +586,7 @@ class StateHistoryDB:
                 ),
                 {"day": day_start.isoformat()},
             )
-            result = await session.execute(stmt)
-            rows = [
-                {
-                    "bucket_start": day_start,
-                    "alias": row.alias,
-                    "instance_id": row.instance_id,
-                    "ticks": int(row.ticks),
-                    "ticks_up": int(row.ticks_up),
-                }
-                for row in result.all()
-            ]
-            signature_result = await session.execute(signature_stmt)
+            result = await session.execute(signature_stmt)
             signature_rows = [
                 {
                     "bucket_start": day_start,
@@ -548,7 +594,26 @@ class StateHistoryDB:
                     "signature": row.signature,
                     "ticks": int(row.ticks),
                 }
-                for row in signature_result.all()
+                for row in result.all()
+            ]
+            ticks_by_alias: dict[tuple[str, str], list[int]] = {}
+            for row in signature_rows:
+                for alias, up in _states_from_signature(row["signature"]).items():
+                    counts = ticks_by_alias.setdefault(
+                        (alias, row["instance_id"]), [0, 0]
+                    )
+                    counts[0] += row["ticks"]
+                    if up:
+                        counts[1] += row["ticks"]
+            rows = [
+                {
+                    "bucket_start": day_start,
+                    "alias": alias,
+                    "instance_id": instance_id,
+                    "ticks": counts[0],
+                    "ticks_up": counts[1],
+                }
+                for (alias, instance_id), counts in sorted(ticks_by_alias.items())
             ]
             await session.execute(
                 delete(rollup).where(rollup.bucket_start == day_start)

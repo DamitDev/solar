@@ -373,24 +373,22 @@ async def test_materialize_status_day_respects_close_grace_window():
     with _patched(session):
         written = await StateHistoryDB().materialize_status_day(day, now=at_boundary)
     assert written == 0
-    assert len(session.statements) == 7
+    assert len(session.statements) == 6
 
 
 @pytest.mark.asyncio
 async def test_materialize_status_day_replaces_day_and_marks_it():
     day = _day(1)
-    raw_row = SimpleNamespace(alias="core", instance_id="i1", ticks=4, ticks_up=3)
-    signature_row = SimpleNamespace(
-        instance_id="i1", signature='{"core": true}', ticks=3
-    )
-    session = _FakeSession(
-        [_Result(), _Result(), _Result([raw_row]), _Result([signature_row])]
-    )
+    signature_rows = [
+        SimpleNamespace(instance_id="i1", signature='{"core": true}', ticks=3),
+        SimpleNamespace(instance_id="i1", signature='{"core": false}', ticks=1),
+    ]
+    session = _FakeSession([_Result(), _Result(), _Result(signature_rows)])
     with _patched(session):
         written = await StateHistoryDB().materialize_status_day(day, now=NOW)
 
     assert written == 1
-    assert len(session.statements) == 9
+    assert len(session.statements) == 8
     assert str(session.statements[0]) == (
         "SELECT set_config('statement_timeout', :timeout, true)"
     )
@@ -398,21 +396,26 @@ async def test_materialize_status_day_replaces_day_and_marks_it():
     assert "pg_advisory_xact_lock" in lock_sql
     assert "instance_state_daily_rollup" in lock_sql
     assert session.params[1] == {"day": day.isoformat()}
-    raw_sql = _sql(session.statements[2])
-    assert "bool_or" in raw_sql
+    # One aggregate over the raw day: the per-alias rollup rows below are
+    # derived from its tick signatures instead of a second scan.
+    aggregate_sql = _sql(session.statements[2])
+    assert "bool_or" in aggregate_sql
+    assert "jsonb_object_agg" in aggregate_sql
     assert (
         "GROUP BY instance_state_history.alias, instance_state_history.instance_id, "
-        "instance_state_history.sampled_at" in raw_sql
+        "instance_state_history.sampled_at" in aggregate_sql
     )
-    signature_sql = _sql(session.statements[3])
-    assert "jsonb_object_agg" in signature_sql
-    assert _sql(session.statements[4]).startswith(
+    assert (
+        sum("FROM instance_state_history" in _sql(stmt) for stmt in session.statements)
+        == 1
+    )
+    assert _sql(session.statements[3]).startswith(
         "DELETE FROM instance_state_daily_rollup"
     )
-    assert _sql(session.statements[5]).startswith(
+    assert _sql(session.statements[4]).startswith(
         "DELETE FROM instance_state_daily_rollup_signatures"
     )
-    assert session.params[6] == [
+    assert session.params[5] == [
         {
             "bucket_start": day,
             "alias": "core",
@@ -421,18 +424,84 @@ async def test_materialize_status_day_replaces_day_and_marks_it():
             "ticks_up": 3,
         }
     ]
-    assert session.params[7] == [
+    assert session.params[6] == [
         {
             "bucket_start": day,
             "instance_id": "i1",
             "signature": '{"core": true}',
             "ticks": 3,
-        }
+        },
+        {
+            "bucket_start": day,
+            "instance_id": "i1",
+            "signature": '{"core": false}',
+            "ticks": 1,
+        },
     ]
-    marker_sql = _sql(session.statements[8])
+    marker_sql = _sql(session.statements[7])
     assert "INSERT INTO instance_state_daily_rollup_days" in marker_sql
     assert "ON CONFLICT (bucket_start) DO UPDATE" in marker_sql
     assert session.commits == 1
+
+
+@pytest.mark.asyncio
+async def test_materialize_status_day_derives_per_alias_rollup_from_signatures():
+    """Each alias's ticks and tick-ups sum from the signature ticks it is in."""
+    rows = [
+        SimpleNamespace(instance_id="i1", signature='{"core": true}', ticks=2),
+        SimpleNamespace(
+            instance_id="i1", signature='{"core": true, "wind": false}', ticks=1
+        ),
+        SimpleNamespace(instance_id="i2", signature='{"core": false}', ticks=3),
+    ]
+    session = _FakeSession([_Result(), _Result(), _Result(rows)])
+    with _patched(session):
+        written = await StateHistoryDB().materialize_status_day(_day(1), now=NOW)
+
+    assert written == 3
+    assert session.params[5] == [
+        {
+            "bucket_start": _day(1),
+            "alias": "core",
+            "instance_id": "i1",
+            "ticks": 3,
+            "ticks_up": 3,
+        },
+        {
+            "bucket_start": _day(1),
+            "alias": "core",
+            "instance_id": "i2",
+            "ticks": 3,
+            "ticks_up": 0,
+        },
+        {
+            "bucket_start": _day(1),
+            "alias": "wind",
+            "instance_id": "i1",
+            "ticks": 1,
+            "ticks_up": 0,
+        },
+    ]
+    assert session.params[6] == [
+        {
+            "bucket_start": _day(1),
+            "instance_id": "i1",
+            "signature": '{"core": true}',
+            "ticks": 2,
+        },
+        {
+            "bucket_start": _day(1),
+            "instance_id": "i1",
+            "signature": '{"core": true, "wind": false}',
+            "ticks": 1,
+        },
+        {
+            "bucket_start": _day(1),
+            "instance_id": "i2",
+            "signature": '{"core": false}',
+            "ticks": 3,
+        },
+    ]
 
 
 @pytest.mark.asyncio
@@ -460,15 +529,15 @@ async def test_materialize_empty_day_still_records_marker_without_rollup_inserts
         written = await StateHistoryDB().materialize_status_day(_day(1), now=NOW)
 
     assert written == 0
-    assert len(session.statements) == 7
+    assert len(session.statements) == 6
     sqls = [_sql(stmt) for stmt in session.statements]
     assert "statement_timeout" in sqls[0]
     assert "pg_advisory_xact_lock" in sqls[1]
     assert "bool_or" in sqls[2]
-    assert "jsonb_object_agg" in sqls[3]
-    assert sqls[4].startswith("DELETE FROM instance_state_daily_rollup")
-    assert sqls[5].startswith("DELETE FROM instance_state_daily_rollup_signatures")
-    assert "INSERT INTO instance_state_daily_rollup_days" in sqls[6]
+    assert "jsonb_object_agg" in sqls[2]
+    assert sqls[3].startswith("DELETE FROM instance_state_daily_rollup")
+    assert sqls[4].startswith("DELETE FROM instance_state_daily_rollup_signatures")
+    assert "INSERT INTO instance_state_daily_rollup_days" in sqls[5]
     assert not any(
         isinstance(stmt, sa.sql.dml.Insert)
         and stmt.table.name
