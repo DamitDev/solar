@@ -96,7 +96,7 @@ Admission is hooked into the gateway at a single point per request, before `requ
 - For non-streaming requests, `gateway.route_request` resolves and acquires a lease at the top of the request unless a lease was already supplied by the route handler.
 - For streaming requests in `chat_completions` and `completions`, the route handler calls `gateway.admit` before constructing the streaming response. A denied streamed request therefore returns a real HTTP `429` instead of an already-started `200` SSE stream. The lease is passed into the stream and released when the response exits.
 - `classify`, `embeddings`, `rerank` and `audio_transcriptions` use the same non-streaming admission path.
-- The Cursor proxy reaches the same `/v1` handlers through its loopback forwarding path, so it inherits the same admission checks and denial response.
+- The Cursor proxy reaches the same `/v1` handlers through its loopback forwarding path, so it inherits the same admission checks. Non-streaming Cursor requests pass an upstream denial through with its real `429` status; streaming Cursor requests return a `200` SSE stream whose denial arrives as an SSE `data:` error event, matching the cursor proxy's documented streaming-error behavior.
 
 `gateway.admit` resolves the served alias using the same identity used by routing and the routing snapshot:
 
@@ -182,7 +182,7 @@ The message begins with the explicit `CONCURRENCY:` marker:
 
 The user-level message uses the key's display name when known, otherwise its id or `anonymous`. The model-level message uses the served alias and configured ideal. When both checks would deny, the user-level message is returned.
 
-Because streaming requests are admitted before the streaming response is constructed, a denied `stream: true` request returns a real `429` JSON error, not a `200` SSE stream with an error chunk. Non-streaming handlers catch the denial and map it through the same error helper. Denied requests are rejected before `request_start`, so they do not create active-registry entries or gateway request log rows.
+Because gateway streaming requests in `chat_completions` and `completions` are admitted before the streaming response is constructed, a denied `stream: true` gateway request returns a real `429` JSON error, not a `200` SSE stream with an error chunk. Non-streaming handlers catch the denial and map it through the same error helper. The Cursor proxy inherits the same admission checks through its `/v1` loopback hop: non-streaming Cursor requests pass the upstream denial status through (a real `429`), while streaming Cursor requests return a `200` SSE stream whose denial arrives as an SSE `data:` error event, per the cursor proxy's documented streaming-error behavior. Denied requests are rejected before `request_start`, so they do not create active-registry entries or gateway request log rows.
 
 ## 6. Management API
 
@@ -269,7 +269,7 @@ The dropdown is rendered in a fixed-position portal anchored to the input so ope
 - **Explicit null override.** A present `null` override means unlimited, allowing a key to opt out of a group limit for one model without removing the key from the group. An absent override inherits the group limit.
 - **Anonymous traffic.** Management-key requests have no user limit, but still participate in the model ideal through one shared anonymous actor so the zero-active first-request rule has a consistent actor identity.
 - **Fail-open limiter.** Policy resolution, Redis cache, Redis admission and lease-release failures never take down gateway traffic. Admission returns an inactive lease on failure, warnings are rate-limited to once per process, and the TTL is the final release backstop.
-- **Admission before routing context.** Denied requests do not emit `request_start`, do not enter the active registry and do not create gateway request logs. Streaming routes admit before returning the streaming response so denials remain real 429 responses.
+- **Admission before routing context.** Denied requests do not emit `request_start`, do not enter the active registry and do not create gateway request logs. Gateway streaming routes (`chat_completions`, `completions`) admit before returning the streaming response so gateway denials remain real 429 responses; a streaming Cursor request instead returns a 200 SSE stream whose denial arrives as an SSE `data:` error event.
 - **Free-form alias configuration.** Admins may configure ideals and limits for aliases before the model is deployed; no registry lookup is required on write. This also leaves room for a future status-page view shaped per alias.
 - **Live load source.** Admission counters are authoritative for the limiter and `/api/concurrency/load`. The WebUI polls the REST endpoint about every 3 seconds rather than adding a new WebSocket event; the existing routing snapshot `by_model_user` stays unchanged.
 - **No new environment settings.** Counter TTL (3600 seconds) and policy cache TTL (30 seconds) are module constants. `app/config.py` and `docs/DEVELOPMENT.md` stay untouched while open PR #159 modifies them; promoting either value to a setting would be a small follow-up.

@@ -1322,6 +1322,20 @@ NON_STREAM_CASES = [
     ("/v1/classify", {"model": "core", "input": "hi"}),
     ("/v1/embeddings", {"model": "core", "input": "hi"}),
     ("/v1/rerank", {"model": "core", "query": "hi", "documents": ["a"]}),
+    (
+        "/v1/systemone",
+        {
+            "model": "core",
+            "state": "The message is calm.",
+            "questions": {
+                "tone": {
+                    "type": "choice",
+                    "instructions": "What is the tone?",
+                    "criteria": {"calm": "neutral", "angry": "hostile"},
+                }
+            },
+        },
+    ),
 ]
 
 STREAM_CASES = [

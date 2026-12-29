@@ -1,5 +1,6 @@
 """Tests for the /api/concurrency management router (#102)."""
 
+import logging
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -453,6 +454,38 @@ class TestLoadRoute:
 
         assert response.status_code == 200
         assert response.json()["models"] == [{"alias": "core", "active": 0, "ideal": 8}]
+        invalidation.assert_not_awaited()
+
+    def test_load_degrades_counter_read_error(self, client, invalidation, caplog):
+        caplog.set_level(logging.WARNING, logger="app.routes.management.concurrency")
+        with (
+            patch(
+                f"{STORE}.list_model_active",
+                new=AsyncMock(side_effect=RuntimeError("redis down")),
+            ),
+            patch(
+                f"{IDEAL_DB}.list_all",
+                new=AsyncMock(return_value=[_ideal("core", 8)]),
+            ),
+            patch(
+                f"{GROUP_DB}.list_all",
+                new=AsyncMock(return_value=[_group("team-a", {"wind": 5})]),
+            ),
+            patch(f"{REGISTRY}.get_registry", new=AsyncMock(return_value={})),
+            patch(f"{VIRTUAL_DB}.list_all", new=AsyncMock(return_value=[])),
+        ):
+            response = client.get("/api/concurrency/load", headers=MANAGEMENT_KEY)
+
+        assert response.status_code == 200
+        assert response.json()["models"] == [
+            {"alias": "core", "active": 0, "ideal": 8},
+            {"alias": "wind", "active": 0, "ideal": None},
+        ]
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1
+        assert "Concurrency load: failed to read active counters" in (
+            warnings[0].getMessage()
+        )
         invalidation.assert_not_awaited()
 
     def test_load_empty_sources(self, client, invalidation):

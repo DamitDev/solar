@@ -664,6 +664,8 @@ async def systemone(request: Request):
                 media_type=result.content_type,
             )
         return result
+    except ConcurrencyLimitError as exc:
+        _raise_concurrency_limit(exc)
     except VirtualModelUnavailableError as exc:
         _raise_virtual_unavailable(exc)
     except UpstreamServiceError as exc:

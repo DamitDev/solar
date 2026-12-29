@@ -223,9 +223,17 @@ async def _virtual_model_aliases() -> set[str]:
     return {model.name for model in models if model.name}
 
 
+async def _model_active() -> dict[str, int]:
+    try:
+        return await concurrency_store.list_model_active()
+    except Exception as exc:  # noqa: BLE001 - degraded page must still render
+        logger.warning("Concurrency load: failed to read active counters: %s", exc)
+        return {}
+
+
 @router.get("/load", response_model=ConcurrencyLoadResponse)
 async def get_concurrency_load() -> ConcurrencyLoadResponse:
-    active = await concurrency_store.list_model_active()
+    active = await _model_active()
     ideals = {
         ideal.alias: ideal.ideal for ideal in await concurrency_ideal_db.list_all()
     }
