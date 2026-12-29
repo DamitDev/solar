@@ -284,6 +284,38 @@ async def test_resolve_host_caches_success_across_instance_ports(monkeypatch):
 
 
 @pytest.mark.anyio
+async def test_invalidate_host_drops_cached_entry(monkeypatch):
+    calls = []
+
+    def lookup(hostname, family):
+        calls.append((hostname, family))
+        return (_address(f"10.0.0.{len(calls)}"),)
+
+    monkeypatch.setattr(host_resolver, "_lookup_sync", lookup)
+
+    first = await resolve_host("gpu.dc1.local", 8001)
+    assert first[0].host == "10.0.0.1"
+    assert ("gpu.dc1.local", 0) in host_resolver._cache
+
+    host_resolver.invalidate_host("gpu.dc1.local")
+
+    assert ("gpu.dc1.local", 0) not in host_resolver._cache
+    second = await resolve_host("gpu.dc1.local", 8001)
+    assert second[0].host == "10.0.0.2"
+    assert calls == [("gpu.dc1.local", 0), ("gpu.dc1.local", 0)]
+
+
+def test_invalidate_host_only_drops_the_requested_family():
+    host_resolver._cache[("gpu.dc1.local", 0)] = (999.0, ())
+    host_resolver._cache[("gpu.dc1.local", socket.AF_INET6)] = (999.0, ())
+
+    host_resolver.invalidate_host("gpu.dc1.local", family=socket.AF_INET6)
+
+    assert ("gpu.dc1.local", 0) in host_resolver._cache
+    assert ("gpu.dc1.local", socket.AF_INET6) not in host_resolver._cache
+
+
+@pytest.mark.anyio
 async def test_resolve_host_caches_negative_result_until_failure_ttl(monkeypatch):
     now = [1000.0]
     calls = []
@@ -1433,11 +1465,13 @@ def test_submit_lookup_logs_debug_when_probe_lanes_are_saturated(monkeypatch, ca
 
 
 @pytest.mark.anyio
-async def test_probe_lanes_admit_a_full_probe_pass(monkeypatch):
+async def test_probe_lanes_admit_concurrent_lookups_up_to_capacity(monkeypatch):
     # _probe_all_instances_once sizes its probe-pass semaphore from
-    # host_resolver.probe_lane_capacity(): a pass can have up to that many
-    # concurrent lookups, and both probe lanes together must admit them all
-    # before the fail-fast busy path engages.
+    # host_resolver.probe_lane_capacity(), which bounds concurrent probe awaits
+    # to that width, and both probe lanes together admit the same number of
+    # simultaneous lookups. Timed-out shielded lookups keep holding their lane
+    # slots, so a pass over more than probe_lane_capacity() distinct slow
+    # hostnames can still reach the fail-fast busy path.
     probe_pass_width = host_resolver.probe_lane_capacity()
     release = threading.Event()
     started: list[str] = []

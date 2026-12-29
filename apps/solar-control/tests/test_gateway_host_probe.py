@@ -408,6 +408,43 @@ async def test_tcp_connect_ok_returns_false_when_all_addresses_fail(monkeypatch)
 
 
 @pytest.mark.anyio
+async def test_tcp_connect_ok_invalidates_cached_address_when_all_connects_fail(
+    monkeypatch,
+):
+    lookups = []
+
+    def fake_lookup(hostname, family):
+        lookups.append((hostname, family))
+        if len(lookups) == 1:
+            return (_address("10.0.0.7"), _address("10.0.0.8"))
+        return (_address("10.0.0.9"),)
+
+    open_calls = []
+
+    async def fake_open(host, port):
+        open_calls.append((host, port))
+        if host in {"10.0.0.7", "10.0.0.8"}:
+            raise OSError("connection refused")
+        return None, _Writer()
+
+    monkeypatch.setattr(host_resolver, "_lookup_sync", fake_lookup)
+    monkeypatch.setattr(gateway.asyncio, "open_connection", fake_open)
+    gw = gateway.OpenAIGateway()
+
+    assert await gw._tcp_connect_ok("http://gpu.dc1.local:8001") is False
+    assert ("gpu.dc1.local", 0) not in host_resolver._cache
+
+    assert await gw._tcp_connect_ok("http://gpu.dc1.local:8001") is True
+    assert lookups == [("gpu.dc1.local", 0), ("gpu.dc1.local", 0)]
+    assert open_calls == [
+        ("10.0.0.7", 8001),
+        ("10.0.0.8", 8001),
+        ("10.0.0.9", 8001),
+    ]
+    assert host_resolver._cache[("gpu.dc1.local", 0)][1] == (_address("10.0.0.9"),)
+
+
+@pytest.mark.anyio
 async def test_tcp_connect_ok_tries_next_address_after_runtime_error(monkeypatch):
     async def fake_resolve(hostname, port):
         return [_address("10.0.0.7", port), _address("10.0.0.8", port)]
@@ -654,7 +691,12 @@ async def test_probe_all_instances_marks_healthy_while_slow_probe_in_flight(
 async def test_probe_pass_semaphore_is_sized_from_resolver_probe_lane_capacity(
     monkeypatch,
 ):
-    """A probe pass may launch no more lookups than both probe lanes admit."""
+    """The pass semaphore bounds concurrent probe awaits to the lane capacity.
+
+    Timed-out shielded lookups keep their lane slots after the pass semaphore
+    has been released, so the bound is on concurrent awaits, not on the
+    lookups a whole pass launches.
+    """
     monkeypatch.setattr(host_resolver, "_EXECUTOR_WORKERS", 1)
     monkeypatch.setattr(host_resolver, "_RESERVED_PROBE_WORKERS", 1)
     entries = {

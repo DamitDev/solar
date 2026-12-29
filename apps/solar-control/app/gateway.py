@@ -35,6 +35,7 @@ from app.services.concurrency_limit import (
 from app.services.host_resolver import (
     HostnameResolver,
     ResolvedAddress,
+    invalidate_host,
     probe_lane_capacity,
     resolve_host,
 )
@@ -717,9 +718,12 @@ class OpenAIGateway:
             for inst in inst_list:
                 instances.append((inst.host_id, inst.instance_id, inst.url))
 
-        # A probe pass may not launch more concurrent lookups than both probe
-        # lanes admit together, or the overflow would hit the fail-fast busy
-        # path.
+        # The probe-pass semaphore bounds concurrent probe awaits to the
+        # lookups both probe lanes admit together. It does not reserve lane
+        # slots: a wait_for timeout releases the pass slot while the shielded
+        # lookup keeps its lane slot for the full resolver timeout, so a pass
+        # over more than probe_lane_capacity() distinct slow hostnames can
+        # still hit the fail-fast busy path.
         sem = asyncio.Semaphore(probe_lane_capacity())
 
         async def _probe_one(host_id: str, instance_id: str, url: str) -> None:
@@ -758,9 +762,11 @@ class OpenAIGateway:
             if not addresses:
                 return False
 
+            attempted_all = True
             for address in addresses:
                 connect_timeout = _remaining(deadline)
                 if connect_timeout <= 0:
+                    attempted_all = False
                     break
                 try:
                     if _has_ipv6_scope(address):
@@ -781,6 +787,12 @@ class OpenAIGateway:
                             writer.wait_closed(), timeout=close_timeout
                         )
                 return True
+            if attempted_all:
+                # Every resolved address refused: the name may now point at a
+                # different address (container or pod restart), so drop the
+                # cached success instead of dialling the stale one until its
+                # 30 s TTL ends.
+                invalidate_host(hostname)
             return False
         except Exception:  # noqa: BLE001
             return False

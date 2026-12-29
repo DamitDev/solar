@@ -32,9 +32,13 @@ logger = logging.getLogger(__name__)
 # Large enough for a fleet's distinct probe hostnames, small enough that a DNS
 # outage cannot create unbounded threads. Probe lookups overflow into the
 # reserved probe lane once the base executor is occupied; together the two
-# probe lanes admit probe_lane_capacity() concurrent lookups, the width of a
-# gateway probe pass (which sizes its pass semaphore from that capacity), so
-# slow hostnames cannot push a healthy lookup into the fail-fast busy path.
+# probe lanes admit probe_lane_capacity() concurrent lookups. A gateway probe
+# pass sizes its semaphore from that capacity, bounding concurrent probe awaits
+# to the same width, but that semaphore is not a lane-lookup reservation: a
+# wait_for timeout releases the pass slot while the shielded lookup keeps its
+# lane slot for the full resolver timeout, so a pass over more than
+# probe_lane_capacity() distinct slow hostnames can still hit the fail-fast
+# busy path below.
 # Gateway HTTP polling uses its own lane so probe DNS saturation cannot delay
 # registry refreshes. When both probe lanes are full a new lookup fails fast as
 # busy instead of queueing behind multi-second getaddrinfo calls.
@@ -263,6 +267,17 @@ def reset_host_resolver_cache() -> None:
     for key, task in list(_inflight.items()):
         if task.done() and _inflight.get(key) is task:
             _inflight.pop(key, None)
+
+
+def invalidate_host(hostname: str, *, family: int = 0) -> None:
+    """Drop a cached result so the next probe resolves *hostname* afresh.
+
+    Reachable hosts keep the success cache and its TTL, but when no address of
+    a cached resolution accepts a connection the name may have moved
+    (container or pod restart): dropping the entry stops the probe from
+    dialling the stale address until the TTL ends.
+    """
+    _cache.pop((hostname, family), None)
 
 
 def _drop_inflight(
