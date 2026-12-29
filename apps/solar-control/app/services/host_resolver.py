@@ -40,8 +40,9 @@ logger = logging.getLogger(__name__)
 # probe_lane_capacity() distinct slow hostnames can still hit the fail-fast
 # busy path below.
 # Gateway HTTP polling uses its own lane so probe DNS saturation cannot delay
-# registry refreshes. When both probe lanes are full a new lookup fails fast as
-# busy instead of queueing behind multi-second getaddrinfo calls.
+# registry refreshes. Every lane is bounded: when a lookup's lane is full (both
+# probe lanes, or the HTTP lane) it fails fast as busy instead of queueing
+# behind multi-second getaddrinfo calls.
 _EXECUTOR_WORKERS = 8
 _RESERVED_PROBE_WORKERS = 12
 _HTTP_EXECUTOR_WORKERS = 8
@@ -116,6 +117,9 @@ _probe_primary_generation = 0
 _probe_reserve_active = 0
 _probe_reserve_lock = threading.Lock()
 _probe_reserve_generation = 0
+_http_active = 0
+_http_lock = threading.Lock()
+_http_generation = 0
 _next_prune_at = 0.0
 # True once the cache overflowed its bound and paid for a sweep; steady-state
 # stores at the bound evict in O(1) until the cache drops below the bound.
@@ -202,6 +206,28 @@ def _release_probe_reserve_slot(generation: int) -> None:
             _probe_reserve_active -= 1
 
 
+def _reserve_http_slot() -> int | None:
+    """Reserve an HTTP lane worker, returning the lane generation charged.
+
+    ``None`` means the lane is full.
+    """
+    global _http_active
+    with _http_lock:
+        if _http_active < _HTTP_EXECUTOR_WORKERS:
+            _http_active += 1
+            return _http_generation
+    return None
+
+
+def _release_http_slot(generation: int) -> None:
+    global _http_active
+    with _http_lock:
+        if generation != _http_generation:
+            return
+        if _http_active > 0:
+            _http_active -= 1
+
+
 def _submit_lookup(
     lane: str,
     hostname: str,
@@ -209,7 +235,20 @@ def _submit_lookup(
 ):
     release = None
     if lane == "http":
+        # Acquire the HTTP lane's executor before reserving its slot: an
+        # exception from executor acquisition must not leave a reserved slot
+        # behind, as that would permanently shrink the lane.
         executor = _get_http_executor()
+        if (http_generation := _reserve_http_slot()) is not None:
+            release = partial(_release_http_slot, http_generation)
+        else:
+            # The HTTP lane is saturated: fail fast so a poll for a healthy
+            # host cannot queue behind slow lookups and time out.
+            logger.debug(
+                "Host HTTP DNS lane saturated; failing lookup for %s fast as busy",
+                hostname,
+            )
+            return None
     else:
         # Acquire each lane's executor before reserving its slot: an exception
         # from executor acquisition must not leave a reserved slot behind, as
@@ -245,6 +284,7 @@ def shutdown_host_resolver() -> None:
     global _executor, _reserve_executor, _http_executor
     global _probe_primary_active, _probe_primary_generation
     global _probe_reserve_active, _probe_reserve_generation
+    global _http_active, _http_generation
     with _executor_lock:
         executors = [_executor, _reserve_executor, _http_executor]
         _executor = None
@@ -261,6 +301,9 @@ def shutdown_host_resolver() -> None:
         with _probe_reserve_lock:
             _probe_reserve_active = 0
             _probe_reserve_generation += 1
+        with _http_lock:
+            _http_active = 0
+            _http_generation += 1
     for executor in executors:
         if executor is not None:
             executor.shutdown(wait=False, cancel_futures=True)
@@ -438,7 +481,7 @@ async def _run_lookup(
             # not poison the negative cache with a lifecycle error.
             return None
         if future is None:
-            # Both probe lanes are saturated: report busy without queueing
+            # The lookup's lane is saturated: report busy without queueing
             # behind slow lookups and without caching a negative answer.
             return None
         try:

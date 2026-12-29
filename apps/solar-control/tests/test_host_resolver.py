@@ -1580,6 +1580,54 @@ async def test_resolve_host_fails_fast_when_probe_lanes_are_saturated(monkeypatc
     assert "healthy.dc1.local" in started
 
 
+@pytest.mark.anyio
+async def test_resolve_host_fails_fast_when_http_lane_is_saturated(monkeypatch):
+    release = threading.Event()
+    started: list[str] = []
+    started_lock = threading.Lock()
+    capacity = host_resolver._HTTP_EXECUTOR_WORKERS
+
+    def lookup(hostname, family):
+        with started_lock:
+            started.append(hostname)
+        release.wait(timeout=10.0)
+
+    monkeypatch.setattr(host_resolver, "_lookup_sync", lookup)
+    tasks = [
+        asyncio.create_task(resolve_host(f"slow-{index}.dc1.local", 8001, lane="http"))
+        for index in range(capacity)
+    ]
+    try:
+        for _ in range(500):
+            with started_lock:
+                if len(started) == capacity:
+                    break
+            await asyncio.sleep(0.01)
+        with started_lock:
+            assert len(started) == capacity
+
+        result = await asyncio.wait_for(
+            resolve_host("healthy.dc1.local", 8001, lane="http"), timeout=1.0
+        )
+
+        assert result == []
+        assert "healthy.dc1.local" not in started
+        assert ("healthy.dc1.local", 0) not in host_resolver._cache
+    finally:
+        release.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        for _ in range(200):
+            if getattr(host_resolver, "_http_active", 0) == 0:
+                break
+            await asyncio.sleep(0.01)
+        assert getattr(host_resolver, "_http_active", 0) == 0
+        await _wait_for_inflight_cleanup()
+
+    after = await resolve_host("healthy.dc1.local", 8001, lane="http")
+    assert after == []
+    assert "healthy.dc1.local" in started
+
+
 def test_submit_lookup_logs_debug_when_probe_lanes_are_saturated(monkeypatch, caplog):
     monkeypatch.setattr(
         host_resolver, "_probe_primary_active", host_resolver._EXECUTOR_WORKERS
@@ -1590,6 +1638,26 @@ def test_submit_lookup_logs_debug_when_probe_lanes_are_saturated(monkeypatch, ca
 
     with caplog.at_level(logging.DEBUG, logger="app.services.host_resolver"):
         assert host_resolver._submit_lookup("probe", "gpu.dc1.local", 0) is None
+
+    records = [
+        record
+        for record in caplog.records
+        if record.name == "app.services.host_resolver"
+        and record.levelno == logging.DEBUG
+    ]
+    assert len(records) == 1
+    message = records[0].getMessage()
+    assert "saturated" in message
+    assert "gpu.dc1.local" in message
+
+
+def test_submit_lookup_logs_debug_when_http_lane_is_saturated(monkeypatch, caplog):
+    monkeypatch.setattr(
+        host_resolver, "_http_active", host_resolver._HTTP_EXECUTOR_WORKERS
+    )
+
+    with caplog.at_level(logging.DEBUG, logger="app.services.host_resolver"):
+        assert host_resolver._submit_lookup("http", "gpu.dc1.local", 0) is None
 
     records = [
         record
@@ -1636,6 +1704,21 @@ def test_submit_lookup_leaves_no_reserve_slot_charge_when_executor_acquisition_f
 
     assert host_resolver._probe_primary_active == host_resolver._EXECUTOR_WORKERS
     assert host_resolver._probe_reserve_active == 0
+
+
+def test_submit_lookup_leaves_no_http_slot_charge_when_executor_acquisition_fails(
+    monkeypatch,
+):
+    def fail_http_executor():
+        raise RuntimeError("cannot schedule new futures after shutdown")
+
+    monkeypatch.setattr(host_resolver, "_get_http_executor", fail_http_executor)
+    monkeypatch.setattr(host_resolver, "_http_active", 0)
+
+    with pytest.raises(RuntimeError):
+        host_resolver._submit_lookup("http", "gpu.dc1.local", 0)
+
+    assert host_resolver._http_active == 0
 
 
 @pytest.mark.anyio
@@ -1750,6 +1833,73 @@ async def test_shutdown_host_resolver_drops_probe_lane_slot_charges(monkeypatch)
         fresh_result = await asyncio.wait_for(fresh_task, timeout=2.0)
         assert fresh_result[0].sockaddr == ("10.0.0.7", 8001)
         assert host_resolver._probe_primary_active == 0
+    finally:
+        old_release.set()
+        fresh_release.set()
+        if fresh_task is not None:
+            await _finish_test_tasks(fresh_task)
+        await _finish_test_tasks(*old_tasks)
+
+
+@pytest.mark.anyio
+async def test_shutdown_host_resolver_drops_http_lane_slot_charges(monkeypatch):
+    capacity = host_resolver._HTTP_EXECUTOR_WORKERS
+    old_release = threading.Event()
+    fresh_release = threading.Event()
+    started: list[str] = []
+    started_lock = threading.Lock()
+
+    def lookup(hostname, family):
+        if hostname.startswith("fresh."):
+            fresh_release.wait(timeout=10.0)
+            return (_address("10.0.0.7"),)
+        with started_lock:
+            started.append(hostname)
+        old_release.wait(timeout=10.0)
+        return None
+
+    monkeypatch.setattr(host_resolver, "_lookup_sync", lookup)
+    old_tasks = [
+        asyncio.create_task(resolve_host(f"slow-{index}.dc1.local", 8001, lane="http"))
+        for index in range(capacity)
+    ]
+    fresh_task: asyncio.Task | None = None
+    try:
+        for _ in range(500):
+            with started_lock:
+                if len(started) == capacity:
+                    break
+            await asyncio.sleep(0.01)
+        with started_lock:
+            assert len(started) == capacity
+        assert host_resolver._http_active == capacity
+
+        host_resolver.shutdown_host_resolver()
+
+        assert host_resolver._http_active == 0
+
+        # A lookup arriving right after shutdown must run on the fresh lane
+        # instead of failing fast as busy against the discarded executor's
+        # charges.
+        fresh_task = asyncio.create_task(
+            resolve_host("fresh.dc1.local", 8001, lane="http")
+        )
+        for _ in range(500):
+            if host_resolver._http_active == 1:
+                break
+            await asyncio.sleep(0.01)
+        assert host_resolver._http_active == 1
+
+        # Late done-callbacks from the lookups on the discarded executor must
+        # not decrement the fresh lane's charge.
+        old_release.set()
+        await asyncio.gather(*old_tasks)
+        assert host_resolver._http_active == 1
+
+        fresh_release.set()
+        fresh_result = await asyncio.wait_for(fresh_task, timeout=2.0)
+        assert fresh_result[0].sockaddr == ("10.0.0.7", 8001)
+        assert host_resolver._http_active == 0
     finally:
         old_release.set()
         fresh_release.set()
