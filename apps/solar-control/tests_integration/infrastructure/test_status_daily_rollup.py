@@ -31,6 +31,7 @@ from app.database.tables import (
     Base,
     InstanceStateDailyRollupDayRow,
     InstanceStateDailyRollupRow,
+    InstanceStateDailyRollupSignatureRow,
     InstanceStateHistoryRow,
 )
 from app.models.gateway import RegistryEntry
@@ -38,6 +39,7 @@ from app.models.intent import IntentPhase
 from app.models.virtual_model import VirtualModelContract, VirtualModelResponse
 from app.services.status_summary import (
     StatusSummaryService,
+    _combine_target_buckets,
     uptime_series,
     window_start,
 )
@@ -98,7 +100,11 @@ def _seed_rows() -> list[dict]:
     return rows
 
 
-ROLLUP_TABLES = {"instance_state_daily_rollup", "instance_state_daily_rollup_days"}
+ROLLUP_TABLES = {
+    "instance_state_daily_rollup",
+    "instance_state_daily_rollup_days",
+    "instance_state_daily_rollup_signatures",
+}
 
 
 def _load_rollup_migration():
@@ -154,6 +160,9 @@ async def rollup_db():
     assert inspector.get_pk_constraint("instance_state_daily_rollup_days")[
         "constrained_columns"
     ] == ["bucket_start"]
+    assert inspector.get_pk_constraint("instance_state_daily_rollup_signatures")[
+        "constrained_columns"
+    ] == ["bucket_start", "instance_id", "signature"]
     sync_engine.dispose()
 
     factory = async_sessionmaker(engine, expire_on_commit=False)
@@ -172,6 +181,7 @@ async def clean_tables(rollup_db):
     async with rollup_db() as session:
         await session.execute(delete(InstanceStateHistoryRow))
         await session.execute(delete(InstanceStateDailyRollupRow))
+        await session.execute(delete(InstanceStateDailyRollupSignatureRow))
         await session.execute(delete(InstanceStateDailyRollupDayRow))
         await session.commit()
     yield
@@ -276,13 +286,14 @@ async def test_materialize_matches_old_queries_and_marks_empty_day(rollup_db):
 
 
 @pytest.mark.asyncio
-async def test_cross_alias_duplicate_tick_accumulates_per_alias(rollup_db):
-    """Documented rollup semantics for conflicting same-timestamp aliases.
+async def test_cross_alias_duplicate_tick_collapses_for_instance_and_target_union(
+    rollup_db,
+):
+    """Conflicting same-timestamp aliases collapse for instance and VM math.
 
-    Per-alias history still matches the legacy per-alias queries, but the
-    per-alias rollup cannot reproduce the legacy instance-wide bool_or collapse
-    across two aliases: by_instance (and VM target sums) count the tick once
-    per alias.
+    Per-alias history still matches the legacy per-alias queries, while
+    by_instance and virtual-model target unions reproduce the legacy
+    instance-wide bool_or collapse across two aliases.
     """
     rows = _seed_rows()
     other_day = TODAY - timedelta(days=1)
@@ -292,7 +303,8 @@ async def test_cross_alias_duplicate_tick_accumulates_per_alias(rollup_db):
         await session.commit()
     await _materialize_closed_days()
     db = StateHistoryDB()
-    by_alias, by_instance = await db.status_buckets(WINDOW_START, NOW, now=NOW)
+    history = await db.status_buckets(WINDOW_START, NOW, now=NOW)
+    by_alias, by_instance = history
     d1_epoch = int(other_day.timestamp())
     old_wind = await db.availability_buckets(
         WINDOW_START, NOW, DAY_SECONDS, aliases=["wind"]
@@ -304,11 +316,16 @@ async def test_cross_alias_duplicate_tick_accumulates_per_alias(rollup_db):
     assert by_alias["other"] == old_other
     assert by_alias["wind"][d1_epoch] == (3, 3)
     assert by_alias["other"][d1_epoch] == (2, 1)
-    assert by_instance["wind-1"][d1_epoch] == (5, 4)
     old_instance = await db.availability_buckets(
         WINDOW_START, NOW, DAY_SECONDS, instance_id="wind-1"
     )
-    assert old_instance[d1_epoch] == (4, 4)
+    assert by_instance["wind-1"] == old_instance
+    assert by_instance["wind-1"][d1_epoch] == (4, 4)
+
+    old_vm = await db.availability_buckets(
+        WINDOW_START, NOW, DAY_SECONDS, aliases=["wind", "other"]
+    )
+    assert _combine_target_buckets(history, ["wind", "other"]) == old_vm
 
 
 class _FixedDatetime(datetime):
@@ -664,6 +681,11 @@ async def test_delete_rollup_older_than_removes_rows_and_markers(rollup_db):
         remaining_rows = (
             (await session.execute(select(InstanceStateDailyRollupRow))).scalars().all()
         )
+        remaining_signatures = (
+            (await session.execute(select(InstanceStateDailyRollupSignatureRow)))
+            .scalars()
+            .all()
+        )
         remaining_markers = (
             (await session.execute(select(InstanceStateDailyRollupDayRow)))
             .scalars()
@@ -671,6 +693,8 @@ async def test_delete_rollup_older_than_removes_rows_and_markers(rollup_db):
         )
     assert remaining_rows
     assert all(row.bucket_start >= cutoff for row in remaining_rows)
+    assert remaining_signatures
+    assert all(row.bucket_start >= cutoff for row in remaining_signatures)
     assert remaining_markers
     assert all(row.bucket_start >= cutoff for row in remaining_markers)
     # The boundary day survives because deletion is strictly older-than.

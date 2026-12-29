@@ -64,10 +64,26 @@ def upgrade() -> None:
                 "bucket_start", name="instance_state_daily_rollup_days_pkey"
             ),
         )
+    if not _table_exists(conn, "instance_state_daily_rollup_signatures"):
+        op.create_table(
+            "instance_state_daily_rollup_signatures",
+            sa.Column("bucket_start", sa.DateTime(timezone=True), nullable=False),
+            sa.Column("instance_id", sa.Text(), nullable=False),
+            sa.Column("signature", sa.Text(), nullable=False),
+            sa.Column("ticks", sa.BigInteger(), nullable=False),
+            sa.PrimaryKeyConstraint(
+                "bucket_start",
+                "instance_id",
+                "signature",
+                name="instance_state_daily_rollup_signatures_pkey",
+            ),
+        )
 
 
 def downgrade() -> None:
     conn = op.get_bind()
+    if _table_exists(conn, "instance_state_daily_rollup_signatures"):
+        op.drop_table("instance_state_daily_rollup_signatures")
     if _table_exists(conn, "instance_state_daily_rollup_days"):
         op.drop_table("instance_state_daily_rollup_days")
     if _table_exists(conn, "instance_state_daily_rollup"):

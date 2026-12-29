@@ -202,10 +202,12 @@ class Settings(BaseSettings):
     # Full status response cache (seconds): the whole payload is rebuilt on
     # every request otherwise, and a flood of unauthenticated reads would pay
     # that cost each time. This is the freshness window after a build; after
-    # it expires, readers get the previous payload while one background refresh
-    # rebuilds it (there is no maximum stale age while refreshes fail). A
-    # status-message write invalidates the writer replica explicitly; the other
-    # replicas serve the old payload until their next successful refresh.
+    # it expires, the next reader awaits one shared rebuild and returns the
+    # fresh payload, while readers arriving during that rebuild get the
+    # previous payload. A failed rebuild keeps serving the previous payload
+    # and the next reader retries. A status-message write invalidates the
+    # writer replica explicitly; the other replicas serve the old payload
+    # until their next successful refresh.
     status_response_cache_ttl_s: float = 10.0
 
     # Cursor proxy (/cursor/v1, S-059)

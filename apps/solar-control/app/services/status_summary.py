@@ -22,6 +22,7 @@ an unreadable registry, history or message table yields empty data and an
 """
 
 import asyncio
+import json
 import logging
 import time
 from collections.abc import Awaitable, Callable, Iterable
@@ -31,7 +32,12 @@ from typing import Any
 from app.config import settings
 from app.database.intents import intent_db
 from app.database.logs import TIMESERIES_BUCKETS, fill_buckets, resolve_bucket
-from app.database.state_history import STATE_RUNNING, StateSample, state_history_db
+from app.database.state_history import (
+    STATE_RUNNING,
+    StateSample,
+    StatusBuckets,
+    state_history_db,
+)
 from app.database.status_messages import status_message_db
 from app.database.virtual_models import virtual_model_db
 from app.models.gateway import RegistryEntry
@@ -237,23 +243,36 @@ class StatusSummaryService:
 
         A burst of misses shares one refresh task (and one attempt: if that
         build fails, every cold waiter observes the same failure and a later
-        request starts a new refresh). Cold readers await that task through
+        request starts a new refresh). Readers await that task through
         ``asyncio.shield`` so a request cancellation does not cancel the shared
-        build. Once any response exists, an expired one is served immediately
-        with a fresh ``generated_at`` while one background refresh rebuilds it;
-        a slow rebuild never blocks a reader. A build that raced an
-        invalidation is returned but not stored. ``generated_at`` is re-stamped
-        on every response because the status page compares message start times
-        against it.
+        build. When the cached response expires, the first reader awaits one
+        shared rebuild and returns the fresh payload, so a regular poll never
+        serves the previous poll's data; only readers that arrive while a
+        refresh is already in flight are served the previous response with a
+        fresh ``generated_at``. If that awaited rebuild fails, an existing
+        response is still served and logged rather than failing the status
+        page, and the next reader retries. A build that raced an invalidation
+        is returned but not stored. ``generated_at`` is re-stamped on every
+        response because the status page compares message start times against
+        it.
         """
         now = time.monotonic()
         if self._response is not None and now < self._response_expires_at:
             return self._restamp(self._response)
-        if self._response is not None:
-            self._ensure_refresh()
+        in_flight = self._refresh_task
+        if (
+            self._response is not None
+            and in_flight is not None
+            and not in_flight.done()
+        ):
             return self._restamp(self._response)
         task = self._ensure_refresh()
-        return self._restamp(await asyncio.shield(task))
+        try:
+            return self._restamp(await asyncio.shield(task))
+        except Exception:
+            if self._response is not None:
+                return self._restamp(self._response)
+            raise
 
     @staticmethod
     def _restamp(summary: StatusSummary) -> StatusSummary:
@@ -294,7 +313,7 @@ class StatusSummaryService:
         *,
         aliases: list[str],
         instance_ids: list[str],
-    ) -> tuple[dict[str, Buckets], dict[str, Buckets]] | None:
+    ) -> StatusBuckets | None:
         """One cached rollup + current-day raw read for the status components.
 
         The read is filtered to the requested aliases and unmanaged instance
@@ -442,7 +461,7 @@ class StatusSummaryService:
             )
         else:
             # Nothing to render from history; skip the full-window query.
-            history = ({}, {})
+            history = StatusBuckets({}, {}, {})
 
         virtual_models = [
             self._virtual_model(
@@ -552,16 +571,15 @@ class StatusSummaryService:
         managed_aliases: set[str],
         start: datetime,
         end: datetime,
-        history: tuple[dict[str, Buckets], dict[str, Buckets]] | None,
+        history: StatusBuckets | None,
     ) -> list[InstanceStatus]:
         """Instances the live observation knows and no intent manages.
 
         The history only supplies each instance's uptime series: an instance that
         survives there alone was deleted or decommissioned, gone from both the
         registry and the host instance cache, so it must not linger as a "down"
-        row for the whole window. The series is the per-alias rollup sum, so a
-        duplicate instance tick under two aliases counts once per alias (see
-        ``_combine_target_buckets``).
+        row for the whole window. The series folds a same-timestamp tick once per
+        instance even when conflicting aliases reported it.
         """
         api_by_instance = history[1] if history is not None else None
         result = []
@@ -598,22 +616,41 @@ def _series_from_buckets(
 
 
 def _combine_target_buckets(
-    history: tuple[dict[str, Buckets], dict[str, Buckets]] | None,
+    history: StatusBuckets | None,
     targets: list[str],
 ) -> Buckets | None:
-    """Sum alias buckets across a virtual model's targets per day.
+    """Sum the per-tick buckets of a virtual model's targets per day.
 
-    ``None`` when history is unreadable; duplicate targets collapse like the
-    old ``alias IN (...)`` query so a model cannot double-count a target.
-    Ticks are accumulated per alias. If the same instance has conflicting rows
-    under two distinct target aliases at the same sample time, each alias
-    contributes its own tick; the per-alias daily rollup cannot recover the
-    legacy ``bool_or`` collapse across aliases.
+    ``None`` when history is unreadable. When per-instance tick signatures are
+    available, a same-timestamp instance tick reported under two target aliases
+    counts once for the union (with ``up`` from the ``bool_or`` of the matched
+    aliases), matching the legacy ``alias IN (...)`` query; duplicate targets
+    collapse the same way. Plain two-tuple histories (tests/mocks) fall back to
+    summing the unique target aliases.
     """
     if history is None:
         return None
+    signatures = getattr(history, "signatures", None)
+    if signatures is not None:
+        target_set = set(targets)
+        combined: Buckets = {}
+        for (epoch, signature), ticks in signatures.items():
+            states = json.loads(signature)
+            matched = [up for alias, up in states.items() if alias in target_set]
+            if not matched:
+                continue
+            previous = combined.get(epoch)
+            entry = (ticks, ticks if any(matched) else 0)
+            if previous is None:
+                combined[epoch] = entry
+            else:
+                combined[epoch] = (
+                    previous[0] + entry[0],
+                    previous[1] + entry[1],
+                )
+        return combined
     by_alias = history[0]
-    combined: Buckets = {}
+    combined = {}
     for target in dict.fromkeys(targets):
         for epoch, (ticks, ticks_up) in by_alias.get(target, {}).items():
             previous = combined.get(epoch)

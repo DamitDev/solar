@@ -157,13 +157,10 @@ def _sources(
 
 
 async def _build_after_expiry(svc: StatusSummaryService):
-    """Trigger the stale-served background refresh, await it, return fresh."""
-    await svc.build()
-    task = svc._refresh_task
-    assert task is not None
-    await task
+    """Expired readers await the fresh rebuild before returning."""
+    result = await svc.build()
     await asyncio.sleep(0)
-    return await svc.build()
+    return result
 
 
 @pytest.mark.anyio

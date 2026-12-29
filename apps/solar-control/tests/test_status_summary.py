@@ -11,6 +11,7 @@ from app.database.state_history import StateHistoryDB
 from app.models.status_message import StatusMessageResponse
 from app.services.status_summary import (
     WINDOW_DAYS,
+    _combine_target_buckets,
     availability_of,
     uptime_series,
     visible_messages,
@@ -31,6 +32,31 @@ def test_window_spans_exactly_90_daily_buckets():
     assert start == datetime(2026, 7, 24, tzinfo=timezone.utc)
     points, _ = uptime_series(start, NOW, {})
     assert len(points) == WINDOW_DAYS
+
+
+class _History(tuple):
+    """Stand-in for the status history bundle with per-instance signatures."""
+
+    def __new__(cls, by_alias, by_instance, signatures):
+        instance = super().__new__(cls, (by_alias, by_instance))
+        instance.signatures = signatures
+        return instance
+
+
+def test_combine_target_buckets_dedupes_cross_alias_duplicate_ticks():
+    """A same-timestamp tick under two aliases counts once for a target union."""
+    epoch = _epoch(1)
+    by_alias = {"wind": {epoch: (3, 3)}, "other": {epoch: (2, 1)}}
+    signatures = {
+        (epoch, '{"wind": true}'): 2,
+        (epoch, '{"other": true}'): 1,
+        (epoch, '{"other": false, "wind": true}'): 1,
+    }
+    history = _History(by_alias, {}, signatures)
+
+    assert _combine_target_buckets(history, ["wind", "other"]) == {epoch: (4, 4)}
+    assert _combine_target_buckets(history, ["wind"]) == {epoch: (3, 3)}
+    assert _combine_target_buckets(history, ["other"]) == {epoch: (2, 1)}
 
 
 def test_gap_free_full_uptime():

@@ -1,11 +1,15 @@
 """PostgreSQL-backed instance state history (batch insert + windowed reads)."""
 
+import json
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from typing import Self
 
 from sqlalchemy import (
+    Text,
     and_,
+    cast,
     delete,
     false,
     func,
@@ -21,6 +25,7 @@ from .connection import get_session_factory, isolated_db_op
 from .tables import (
     InstanceStateDailyRollupDayRow,
     InstanceStateDailyRollupRow,
+    InstanceStateDailyRollupSignatureRow,
     InstanceStateHistoryRow,
 )
 
@@ -31,6 +36,103 @@ DAY_SECONDS = 86400
 CLOSE_GRACE_SECONDS = 300.0
 
 Buckets = dict[int, tuple[int, int]]
+Signatures = dict[tuple[int, str], int]
+
+
+class StatusBuckets(tuple):
+    """Status history result: unpacks as ``(by_alias, by_instance)``.
+
+    ``signatures`` maps ``(bucket epoch, canonical per-tick alias-state JSON)``
+    to the number of instance ticks with that signature, so alias unions (a
+    virtual model's targets) can collapse a same-timestamp instance tick
+    reported under conflicting aliases exactly like the legacy per-instance
+    ``bool_or`` query.
+    """
+
+    def __new__(
+        cls,
+        by_alias: dict[str, Buckets],
+        by_instance: dict[str, Buckets],
+        signatures: Signatures,
+    ) -> Self:
+        instance = super().__new__(cls, (by_alias, by_instance))
+        instance.signatures = signatures
+        return instance
+
+
+def _states_from_signature(signature: str) -> dict[str, bool]:
+    """Decode the per-tick JSON alias -> ``bool_or(running)`` signature."""
+    return json.loads(signature)
+
+
+def _canonical_signature(states: dict[str, bool]) -> str:
+    return json.dumps(states, sort_keys=True, separators=(",", ":"))
+
+
+def _filter_signature(
+    states: dict[str, bool],
+    instance_id: str,
+    aliases: list[str] | None,
+    instance_ids: list[str] | None,
+) -> dict[str, bool] | None:
+    """Trim a tick signature to the rows a component filter would keep."""
+    if aliases is None and instance_ids is None:
+        return states
+    if instance_ids and instance_id in instance_ids:
+        return states
+    if aliases:
+        kept = {alias: states[alias] for alias in aliases if alias in states}
+        return kept or None
+    return None
+
+
+def _add_signature_row(
+    by_instance: dict[str, Buckets],
+    signatures: Signatures,
+    epoch: int,
+    instance_id: str,
+    states: dict[str, bool],
+    ticks: int,
+) -> None:
+    _add_bucket(
+        by_instance.setdefault(instance_id, {}),
+        epoch,
+        ticks,
+        ticks if any(states.values()) else 0,
+    )
+    key = (epoch, _canonical_signature(states))
+    signatures[key] = signatures.get(key, 0) + ticks
+
+
+def _tick_alias_subquery(where):
+    """Per ``(alias, instance, sampled_at)`` bool_or collapsed ticks."""
+    table = InstanceStateHistoryRow
+    return (
+        select(
+            table.alias.label("alias"),
+            table.instance_id.label("instance_id"),
+            table.sampled_at.label("sampled_at"),
+            func.bool_or(table.state == STATE_RUNNING).label("up"),
+        )
+        .where(where)
+        .group_by(table.alias, table.instance_id, table.sampled_at)
+        .subquery()
+    )
+
+
+def _tick_signature_subquery(per_alias):
+    """Per ``(instance, sampled_at)`` JSON alias-state signature."""
+    return (
+        select(
+            per_alias.c.sampled_at.label("sampled_at"),
+            per_alias.c.instance_id.label("instance_id"),
+            cast(func.jsonb_object_agg(per_alias.c.alias, per_alias.c.up), Text).label(
+                "signature"
+            ),
+        )
+        .group_by(per_alias.c.sampled_at, per_alias.c.instance_id)
+        .subquery()
+    )
 
 
 def utc_day_start(value: datetime) -> datetime:
@@ -71,19 +173,6 @@ def _add_bucket(
         mapping[epoch] = (ticks, ticks_up)
     else:
         mapping[epoch] = (previous[0] + ticks, previous[1] + ticks_up)
-
-
-def _add_component_row(
-    by_alias: dict[str, Buckets],
-    by_instance: dict[str, Buckets],
-    alias: str,
-    instance_id: str,
-    epoch: int,
-    ticks: int,
-    ticks_up: int,
-) -> None:
-    _add_bucket(by_alias.setdefault(alias, {}), epoch, ticks, ticks_up)
-    _add_bucket(by_instance.setdefault(instance_id, {}), epoch, ticks, ticks_up)
 
 
 def _merge_into(destination: dict[str, Buckets], source: dict[str, Buckets]) -> None:
@@ -176,17 +265,21 @@ class StateHistoryDB:
         Returns ``(rollup_rows_deleted, day_markers_deleted)``.
         """
         rollup = InstanceStateDailyRollupRow
+        signature = InstanceStateDailyRollupSignatureRow
         marker = InstanceStateDailyRollupDayRow
         async with self._session() as session:
             rollup_result = await session.execute(
                 delete(rollup).where(rollup.bucket_start < cutoff)
+            )
+            signature_result = await session.execute(
+                delete(signature).where(signature.bucket_start < cutoff)
             )
             marker_result = await session.execute(
                 delete(marker).where(marker.bucket_start < cutoff)
             )
             await session.commit()
             return (
-                int(rollup_result.rowcount or 0),
+                int(rollup_result.rowcount or 0) + int(signature_result.rowcount or 0),
                 int(marker_result.rowcount or 0),
             )
 
@@ -271,12 +364,13 @@ class StateHistoryDB:
     ) -> int:
         """Recompute one closed UTC day's rollup from raw history.
 
-        Returns the number of rollup rows written. A day that has not ended
-        yet, or is still inside ``CLOSE_GRACE_SECONDS`` after UTC midnight of
-        the following day, is skipped (returns 0). Existing rows and the day
-        marker are replaced atomically, so repeated runs are idempotent. Once
-        a day is materialized it is frozen: rows arriving after the grace
-        window are not replayed automatically.
+        Returns the number of per-alias rollup rows written. A day that has
+        not ended yet, or is still inside ``CLOSE_GRACE_SECONDS`` after UTC
+        midnight of the following day, is skipped (returns 0). Existing rows
+        (including per-instance tick signatures) and the day marker are
+        replaced atomically, so repeated runs are idempotent. Once a day is
+        materialized it is frozen: rows arriving after the grace window are
+        not replayed automatically.
         """
         day_start = utc_day_start(day)
         day_end = day_start + timedelta(seconds=DAY_SECONDS)
@@ -285,17 +379,10 @@ class StateHistoryDB:
             return 0
         table = InstanceStateHistoryRow
         rollup = InstanceStateDailyRollupRow
+        signature = InstanceStateDailyRollupSignatureRow
         marker = InstanceStateDailyRollupDayRow
-        ticks = (
-            select(
-                table.alias.label("alias"),
-                table.instance_id.label("instance_id"),
-                table.sampled_at.label("sampled_at"),
-                func.bool_or(table.state == STATE_RUNNING).label("up"),
-            )
-            .where(table.sampled_at >= day_start, table.sampled_at < day_end)
-            .group_by(table.alias, table.instance_id, table.sampled_at)
-            .subquery()
+        ticks = _tick_alias_subquery(
+            and_(table.sampled_at >= day_start, table.sampled_at < day_end)
         )
         stmt = select(
             ticks.c.alias,
@@ -303,6 +390,12 @@ class StateHistoryDB:
             func.count().label("ticks"),
             func.count().filter(ticks.c.up).label("ticks_up"),
         ).group_by(ticks.c.alias, ticks.c.instance_id)
+        per_tick = _tick_signature_subquery(ticks)
+        signature_stmt = select(
+            per_tick.c.instance_id,
+            per_tick.c.signature,
+            func.count().label("ticks"),
+        ).group_by(per_tick.c.instance_id, per_tick.c.signature)
         async with self._session() as session:
             # Serialize concurrent recomputes of the same day across replicas.
             # Without this, two DELETE-then-INSERT runs on an unmarked day can
@@ -325,11 +418,26 @@ class StateHistoryDB:
                 }
                 for row in result.all()
             ]
+            signature_result = await session.execute(signature_stmt)
+            signature_rows = [
+                {
+                    "bucket_start": day_start,
+                    "instance_id": row.instance_id,
+                    "signature": row.signature,
+                    "ticks": int(row.ticks),
+                }
+                for row in signature_result.all()
+            ]
             await session.execute(
                 delete(rollup).where(rollup.bucket_start == day_start)
             )
+            await session.execute(
+                delete(signature).where(signature.bucket_start == day_start)
+            )
             if rows:
                 await session.execute(insert(rollup), rows)
+            if signature_rows:
+                await session.execute(insert(signature), signature_rows)
             marker_stmt = pg_insert(marker).values(
                 bucket_start=day_start, materialized_at=func.now()
             )
@@ -384,6 +492,29 @@ class StateHistoryDB:
             for row in result.all()
         ]
 
+    async def _rollup_signature_rows_in_session(
+        self,
+        session,
+        days: list[datetime],
+    ) -> list[tuple[int, str, str, int]]:
+        table = InstanceStateDailyRollupSignatureRow
+        stmt = select(
+            table.bucket_start,
+            table.instance_id,
+            table.signature,
+            table.ticks,
+        ).where(table.bucket_start.in_(days))
+        result = await session.execute(stmt)
+        return [
+            (
+                int(utc_day_start(row.bucket_start).timestamp()),
+                row.instance_id,
+                row.signature,
+                int(row.ticks),
+            )
+            for row in result.all()
+        ]
+
     async def _raw_buckets_in_session(
         self,
         session,
@@ -391,10 +522,10 @@ class StateHistoryDB:
         *,
         aliases: Iterable[str] | None = None,
         instance_ids: Iterable[str] | None = None,
-    ) -> tuple[dict[str, Buckets], dict[str, Buckets]]:
+    ) -> tuple[dict[str, Buckets], dict[str, Buckets], Signatures]:
         spans = _merge_windows(windows)
         if not spans:
-            return {}, {}
+            return {}, {}, {}
         table = InstanceStateHistoryRow
         predicates = [
             and_(table.sampled_at >= start, table.sampled_at < end)
@@ -406,40 +537,42 @@ class StateHistoryDB:
         )
         if component_clause is not None:
             where = and_(where, component_clause)
-        ticks = (
-            select(
-                table.alias.label("alias"),
-                table.instance_id.label("instance_id"),
-                table.sampled_at.label("sampled_at"),
-                func.bool_or(table.state == STATE_RUNNING).label("up"),
-            )
-            .where(where)
-            .group_by(table.alias, table.instance_id, table.sampled_at)
-            .subquery()
-        )
+        ticks = _tick_alias_subquery(where)
+        per_tick = _tick_signature_subquery(ticks)
         width = literal_column(str(DAY_SECONDS))
-        bucket = func.floor(func.extract("epoch", ticks.c.sampled_at) / width) * width
+        bucket = (
+            func.floor(func.extract("epoch", per_tick.c.sampled_at) / width) * width
+        )
         stmt = select(
-            ticks.c.alias,
-            ticks.c.instance_id,
             bucket.label("bucket"),
+            per_tick.c.instance_id,
+            per_tick.c.signature,
             func.count().label("ticks"),
-            func.count().filter(ticks.c.up).label("ticks_up"),
-        ).group_by(ticks.c.alias, ticks.c.instance_id, bucket)
+        ).group_by(bucket, per_tick.c.instance_id, per_tick.c.signature)
         result = await session.execute(stmt)
         by_alias: dict[str, Buckets] = {}
         by_instance: dict[str, Buckets] = {}
+        signatures: Signatures = {}
         for row in result.all():
-            _add_component_row(
-                by_alias,
+            epoch = int(row.bucket)
+            ticks_count = int(row.ticks)
+            states = _states_from_signature(row.signature)
+            for alias, up in states.items():
+                _add_bucket(
+                    by_alias.setdefault(alias, {}),
+                    epoch,
+                    ticks_count,
+                    ticks_count if up else 0,
+                )
+            _add_signature_row(
                 by_instance,
-                row.alias,
+                signatures,
+                epoch,
                 row.instance_id,
-                int(row.bucket),
-                int(row.ticks),
-                int(row.ticks_up),
+                states,
+                ticks_count,
             )
-        return by_alias, by_instance
+        return by_alias, by_instance, signatures
 
     @isolated_db_op
     async def status_buckets(
@@ -450,27 +583,28 @@ class StateHistoryDB:
         now: datetime | None = None,
         aliases: Iterable[str] | None = None,
         instance_ids: Iterable[str] | None = None,
-    ) -> tuple[dict[str, Buckets], dict[str, Buckets]]:
+    ) -> StatusBuckets:
         """Combined per-alias and per-instance daily buckets for the status page.
 
-        Materialized closed days come from the rollup table; missing closed days
-        and the still-open current UTC day are computed exactly from raw history
-        with the same per-tick collapse. Returns sparse
-        ``(by_alias, by_instance)`` maps keyed by bucket epoch seconds.
+        Materialized closed days come from the daily rollup tables; missing
+        closed days and the still-open current UTC day are computed exactly
+        from raw history with the same per-tick collapse. Returns sparse
+        ``(by_alias, by_instance)`` maps keyed by bucket epoch seconds, plus
+        ``signatures`` on the returned :class:`StatusBuckets`.
+
+        A same-timestamp instance tick reported under conflicting aliases
+        collapses once for ``by_instance`` and for alias unions (virtual-model
+        targets), matching the legacy ``bool_or`` collapse per
+        ``(sampled_at, instance_id)``; ``by_alias`` keeps per-alias counts.
 
         ``aliases`` and ``instance_ids`` optionally restrict both the rollup and
         raw reads to the requested components (passing neither keeps the
         fleet-wide read). The filter is a union: rows matching a requested
         alias or a requested instance id are included.
-
-        Ticks are accumulated per alias: a same-timestamp duplicate row for one
-        instance under a different alias counts once for each alias in both
-        maps. The per-alias rollup cannot reproduce the legacy instance-wide
-        ``bool_or`` collapse across conflicting aliases.
         """
         now = now or datetime.now(timezone.utc)
         if end <= start:
-            return {}, {}
+            return StatusBuckets({}, {}, {})
         alias_filter = sorted(set(aliases)) if aliases is not None else None
         instance_filter = (
             sorted(set(instance_ids)) if instance_ids is not None else None
@@ -479,6 +613,7 @@ class StateHistoryDB:
         closed_end = min(end, today_start)
         by_alias: dict[str, Buckets] = {}
         by_instance: dict[str, Buckets] = {}
+        signatures: Signatures = {}
         raw_windows: list[tuple[datetime, datetime]] = []
         async with self._session() as session:
             closed_days: list[datetime] = []
@@ -508,19 +643,31 @@ class StateHistoryDB:
                 )
                 for (
                     alias,
-                    instance_id,
+                    _instance_id,
                     epoch,
                     ticks,
                     ticks_up,
                 ) in rollup_rows:
-                    _add_component_row(
-                        by_alias,
-                        by_instance,
-                        alias,
+                    _add_bucket(by_alias.setdefault(alias, {}), epoch, ticks, ticks_up)
+                signature_rows = await self._rollup_signature_rows_in_session(
+                    session, materialized
+                )
+                for epoch, instance_id, signature, ticks in signature_rows:
+                    states = _filter_signature(
+                        _states_from_signature(signature),
                         instance_id,
+                        alias_filter,
+                        instance_filter,
+                    )
+                    if states is None:
+                        continue
+                    _add_signature_row(
+                        by_instance,
+                        signatures,
                         epoch,
+                        instance_id,
+                        states,
                         ticks,
-                        ticks_up,
                     )
             raw_windows.extend(
                 (day, day + timedelta(seconds=DAY_SECONDS)) for day in missing
@@ -533,12 +680,18 @@ class StateHistoryDB:
                     raw_kwargs["aliases"] = alias_filter
                 if instance_filter is not None:
                     raw_kwargs["instance_ids"] = instance_filter
-                raw_alias, raw_instance = await self._raw_buckets_in_session(
+                (
+                    raw_alias,
+                    raw_instance,
+                    raw_signatures,
+                ) = await self._raw_buckets_in_session(
                     session, raw_windows, **raw_kwargs
                 )
                 _merge_into(by_alias, raw_alias)
                 _merge_into(by_instance, raw_instance)
-        return by_alias, by_instance
+                for key, ticks in raw_signatures.items():
+                    signatures[key] = signatures.get(key, 0) + ticks
+        return StatusBuckets(by_alias, by_instance, signatures)
 
 
 state_history_db = StateHistoryDB()

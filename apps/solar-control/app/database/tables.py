@@ -356,6 +356,26 @@ class InstanceStateDailyRollupRow(Base):
     ticks_up: Mapped[int] = mapped_column(BigInteger, nullable=False)
 
 
+class InstanceStateDailyRollupSignatureRow(Base):
+    """One materialized UTC day of per-instance tick signatures.
+
+    ``signature`` is a JSON object mapping each alias present for one instance
+    at one ``sampled_at`` to whether that alias's rows were ``running``
+    (``bool_or`` per alias). ``ticks`` counts sample ticks sharing the
+    signature, so a same-timestamp tick reported under two aliases collapses to
+    one instance tick while per-alias and alias-union queries stay exact.
+    """
+
+    __tablename__ = "instance_state_daily_rollup_signatures"
+
+    bucket_start: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), primary_key=True
+    )
+    instance_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    signature: Mapped[str] = mapped_column(Text, primary_key=True)
+    ticks: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
 class InstanceStateDailyRollupDayRow(Base):
     """Marker that a closed UTC day has been materialized (even when empty)."""
 

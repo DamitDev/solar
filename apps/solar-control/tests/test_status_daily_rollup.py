@@ -99,6 +99,18 @@ def test_rollup_tables_have_expected_columns_and_keys():
     marker = Base.metadata.tables["instance_state_daily_rollup_days"]
     assert {c.name for c in marker.columns} == {"bucket_start", "materialized_at"}
     assert [c.name for c in marker.primary_key.columns] == ["bucket_start"]
+    signature = Base.metadata.tables["instance_state_daily_rollup_signatures"]
+    assert {c.name for c in signature.columns} == {
+        "bucket_start",
+        "instance_id",
+        "signature",
+        "ticks",
+    }
+    assert [c.name for c in signature.primary_key.columns] == [
+        "bucket_start",
+        "instance_id",
+        "signature",
+    ]
 
 
 def _load_migration(module_name: str):
@@ -137,7 +149,7 @@ def _table_spec(create_table_call):
     return columns, pk
 
 
-def test_migration_creates_both_tables_only_when_missing():
+def test_migration_creates_all_tables_only_when_missing():
     module = _load_migration("0015_add_instance_state_daily_rollup")
     assert module.revision == "0015"
     assert module.down_revision == "0013"
@@ -149,6 +161,7 @@ def test_migration_creates_both_tables_only_when_missing():
     assert [c.args[0] for c in create_table.call_args_list] == [
         "instance_state_daily_rollup",
         "instance_state_daily_rollup_days",
+        "instance_state_daily_rollup_signatures",
     ]
     rollup_columns, rollup_pk = _table_spec(create_table.call_args_list[0])
     assert set(rollup_columns) == {
@@ -183,10 +196,31 @@ def test_migration_creates_both_tables_only_when_missing():
     assert list(getattr(marker_pk, "_pending_colargs", [])) == ["bucket_start"]
     assert marker_pk.name == "instance_state_daily_rollup_days_pkey"
 
+    signature_columns, signature_pk = _table_spec(create_table.call_args_list[2])
+    assert set(signature_columns) == {
+        "bucket_start",
+        "instance_id",
+        "signature",
+        "ticks",
+    }
+    assert isinstance(signature_columns["bucket_start"].type, sa.DateTime)
+    assert signature_columns["bucket_start"].type.timezone is True
+    assert isinstance(signature_columns["instance_id"].type, sa.Text)
+    assert isinstance(signature_columns["signature"].type, sa.Text)
+    assert isinstance(signature_columns["ticks"].type, sa.BigInteger)
+    assert all(not column.nullable for column in signature_columns.values())
+    assert list(getattr(signature_pk, "_pending_colargs", [])) == [
+        "bucket_start",
+        "instance_id",
+        "signature",
+    ]
+    assert signature_pk.name == "instance_state_daily_rollup_signatures_pkey"
+
     conn = _FakeConn(
         tables={
             "instance_state_daily_rollup",
             "instance_state_daily_rollup_days",
+            "instance_state_daily_rollup_signatures",
         }
     )
     with (
@@ -202,10 +236,25 @@ def test_migration_downgrade_drops_only_existing_tables():
 
     for tables, expected in [
         (
-            {"instance_state_daily_rollup", "instance_state_daily_rollup_days"},
+            {
+                "instance_state_daily_rollup",
+                "instance_state_daily_rollup_days",
+                "instance_state_daily_rollup_signatures",
+            },
+            [
+                "instance_state_daily_rollup_signatures",
+                "instance_state_daily_rollup_days",
+                "instance_state_daily_rollup",
+            ],
+        ),
+        (
+            {"instance_state_daily_rollup_days", "instance_state_daily_rollup"},
             ["instance_state_daily_rollup_days", "instance_state_daily_rollup"],
         ),
-        ({"instance_state_daily_rollup_days"}, ["instance_state_daily_rollup_days"]),
+        (
+            {"instance_state_daily_rollup_signatures"},
+            ["instance_state_daily_rollup_signatures"],
+        ),
         ({"instance_state_daily_rollup"}, ["instance_state_daily_rollup"]),
         (set(), []),
     ]:
@@ -281,19 +330,22 @@ async def test_materialize_status_day_respects_close_grace_window():
     with _patched(session):
         written = await StateHistoryDB().materialize_status_day(day, now=at_boundary)
     assert written == 0
-    assert len(session.statements) == 4
+    assert len(session.statements) == 6
 
 
 @pytest.mark.asyncio
 async def test_materialize_status_day_replaces_day_and_marks_it():
     day = _day(1)
     raw_row = SimpleNamespace(alias="core", instance_id="i1", ticks=4, ticks_up=3)
-    session = _FakeSession([_Result(), _Result([raw_row])])
+    signature_row = SimpleNamespace(
+        instance_id="i1", signature='{"core": true}', ticks=3
+    )
+    session = _FakeSession([_Result(), _Result([raw_row]), _Result([signature_row])])
     with _patched(session):
         written = await StateHistoryDB().materialize_status_day(day, now=NOW)
 
     assert written == 1
-    assert len(session.statements) == 5
+    assert len(session.statements) == 8
     lock_sql = _sql(session.statements[0])
     assert "pg_advisory_xact_lock" in lock_sql
     assert "instance_state_daily_rollup" in lock_sql
@@ -304,10 +356,15 @@ async def test_materialize_status_day_replaces_day_and_marks_it():
         "GROUP BY instance_state_history.alias, instance_state_history.instance_id, "
         "instance_state_history.sampled_at" in raw_sql
     )
-    assert _sql(session.statements[2]).startswith(
+    signature_sql = _sql(session.statements[2])
+    assert "jsonb_object_agg" in signature_sql
+    assert _sql(session.statements[3]).startswith(
         "DELETE FROM instance_state_daily_rollup"
     )
-    assert session.params[3] == [
+    assert _sql(session.statements[4]).startswith(
+        "DELETE FROM instance_state_daily_rollup_signatures"
+    )
+    assert session.params[5] == [
         {
             "bucket_start": day,
             "alias": "core",
@@ -316,7 +373,15 @@ async def test_materialize_status_day_replaces_day_and_marks_it():
             "ticks_up": 3,
         }
     ]
-    marker_sql = _sql(session.statements[4])
+    assert session.params[6] == [
+        {
+            "bucket_start": day,
+            "instance_id": "i1",
+            "signature": '{"core": true}',
+            "ticks": 3,
+        }
+    ]
+    marker_sql = _sql(session.statements[7])
     assert "INSERT INTO instance_state_daily_rollup_days" in marker_sql
     assert "ON CONFLICT (bucket_start) DO UPDATE" in marker_sql
     assert session.commits == 1
@@ -329,15 +394,18 @@ async def test_materialize_empty_day_still_records_marker_without_rollup_inserts
         written = await StateHistoryDB().materialize_status_day(_day(1), now=NOW)
 
     assert written == 0
-    assert len(session.statements) == 4
+    assert len(session.statements) == 6
     sqls = [_sql(stmt) for stmt in session.statements]
     assert "pg_advisory_xact_lock" in sqls[0]
     assert "bool_or" in sqls[1]
-    assert sqls[2].startswith("DELETE FROM instance_state_daily_rollup")
-    assert "INSERT INTO instance_state_daily_rollup_days" in sqls[3]
+    assert "jsonb_object_agg" in sqls[2]
+    assert sqls[3].startswith("DELETE FROM instance_state_daily_rollup")
+    assert sqls[4].startswith("DELETE FROM instance_state_daily_rollup_signatures")
+    assert "INSERT INTO instance_state_daily_rollup_days" in sqls[5]
     assert not any(
         isinstance(stmt, sa.sql.dml.Insert)
-        and stmt.table.name == "instance_state_daily_rollup"
+        and stmt.table.name
+        in {"instance_state_daily_rollup", "instance_state_daily_rollup_signatures"}
         for stmt in session.statements
     )
 
@@ -346,30 +414,75 @@ async def test_materialize_empty_day_still_records_marker_without_rollup_inserts
 async def test_raw_buckets_collapse_ticks_and_sum_instances_into_aliases():
     rows = [
         SimpleNamespace(
-            alias="core", instance_id="i1", bucket=1000.0, ticks=2, ticks_up=1
+            instance_id="i1", bucket=1000.0, signature='{"core": true}', ticks=1
         ),
         SimpleNamespace(
-            alias="core", instance_id="i2", bucket=1000.0, ticks=3, ticks_up=3
+            instance_id="i1", bucket=1000.0, signature='{"core": false}', ticks=1
         ),
         SimpleNamespace(
-            alias="wind", instance_id="i1", bucket=1000.0, ticks=4, ticks_up=4
+            instance_id="i1", bucket=1000.0, signature='{"wind": true}', ticks=4
+        ),
+        SimpleNamespace(
+            instance_id="i2", bucket=1000.0, signature='{"core": true}', ticks=3
         ),
     ]
     session = _FakeSession([_Result(rows)])
     windows = [(TODAY - DAY, TODAY), (TODAY - DAY, TODAY), (TODAY, NOW)]
-    by_alias, by_instance = await StateHistoryDB()._raw_buckets_in_session(
+    by_alias, by_instance, signatures = await StateHistoryDB()._raw_buckets_in_session(
         session, windows
     )
 
     assert by_alias == {"core": {1000: (5, 4)}, "wind": {1000: (4, 4)}}
     assert by_instance == {"i1": {1000: (6, 5)}, "i2": {1000: (3, 3)}}
+    assert signatures == {
+        (1000, '{"core":true}'): 4,
+        (1000, '{"core":false}'): 1,
+        (1000, '{"wind":true}'): 4,
+    }
     sql = _sql(session.statements[0], literal=True)
     assert "bool_or" in sql
     assert (
         "GROUP BY instance_state_history.alias, instance_state_history.instance_id, instance_state_history.sampled_at"
         in sql
     )
+    assert "jsonb_object_agg" in sql
     assert sql.count("sampled_at >=") == 1
+
+
+@pytest.mark.asyncio
+async def test_raw_buckets_collapse_conflicting_cross_alias_tick_per_instance():
+    rows = [
+        SimpleNamespace(
+            instance_id="wind-1",
+            bucket=1000.0,
+            signature='{"other": true, "wind": false}',
+            ticks=1,
+        ),
+        SimpleNamespace(
+            instance_id="wind-1",
+            bucket=1000.0,
+            signature='{"wind": true}',
+            ticks=2,
+        ),
+        SimpleNamespace(
+            instance_id="wind-1",
+            bucket=1000.0,
+            signature='{"other": true}',
+            ticks=1,
+        ),
+    ]
+    session = _FakeSession([_Result(rows)])
+    by_alias, by_instance, signatures = await StateHistoryDB()._raw_buckets_in_session(
+        session, [(TODAY, NOW)]
+    )
+
+    assert by_alias == {"wind": {1000: (3, 2)}, "other": {1000: (2, 2)}}
+    assert by_instance == {"wind-1": {1000: (4, 4)}}
+    assert signatures == {
+        (1000, '{"other":true,"wind":false}'): 1,
+        (1000, '{"other":true}'): 1,
+        (1000, '{"wind":true}'): 2,
+    }
 
 
 @pytest.mark.asyncio
@@ -395,31 +508,56 @@ async def test_status_buckets_reads_rollup_and_raw_only_for_current_day():
             ticks_up=10,
         ),
     ]
+    signature_rows = [
+        SimpleNamespace(
+            bucket_start=day1,
+            instance_id="i1",
+            signature='{"core": true}',
+            ticks=9,
+        ),
+        SimpleNamespace(
+            bucket_start=day1,
+            instance_id="i1",
+            signature='{"core": false}',
+            ticks=1,
+        ),
+        SimpleNamespace(
+            bucket_start=day2,
+            instance_id="i1",
+            signature='{"core": true}',
+            ticks=10,
+        ),
+    ]
     raw_rows = [
         SimpleNamespace(
-            alias="core",
             instance_id="i1",
             bucket=today_epoch,
+            signature='{"core": true}',
             ticks=5,
-            ticks_up=5,
         )
     ]
     session = _FakeSession(
         [
             _Result([day1, day2]),
             _Result(rollup_rows),
+            _Result(signature_rows),
             _Result(raw_rows),
         ]
     )
     with _patched(session):
-        by_alias, by_instance = await StateHistoryDB().status_buckets(
-            day1, NOW, now=NOW
-        )
+        result = await StateHistoryDB().status_buckets(day1, NOW, now=NOW)
+    by_alias, by_instance = result
 
     expected = {epoch1: (10, 9), epoch2: (10, 10), today_epoch: (5, 5)}
     assert by_alias == {"core": expected}
     assert by_instance == {"i1": expected}
-    raw_sql = _sql(session.statements[2], literal=True)
+    assert result.signatures == {
+        (epoch1, '{"core":true}'): 9,
+        (epoch1, '{"core":false}'): 1,
+        (epoch2, '{"core":true}'): 10,
+        (today_epoch, '{"core":true}'): 5,
+    }
+    raw_sql = _sql(session.statements[3], literal=True)
     assert "2026-10-10" in raw_sql
     assert "2026-10-08" not in raw_sql
     assert "2026-10-09" not in raw_sql
@@ -438,26 +576,39 @@ async def test_status_buckets_falls_back_to_raw_for_missing_marker_day():
             ticks_up=9,
         )
     ]
-    raw_rows = [
+    signature_rows = [
         SimpleNamespace(
-            alias="core",
+            bucket_start=day1,
             instance_id="i1",
-            bucket=int(day2.timestamp()),
-            ticks=8,
-            ticks_up=8,
+            signature='{"core": true}',
+            ticks=9,
         ),
         SimpleNamespace(
-            alias="core",
+            bucket_start=day1,
+            instance_id="i1",
+            signature='{"core": false}',
+            ticks=1,
+        ),
+    ]
+    raw_rows = [
+        SimpleNamespace(
+            instance_id="i1",
+            bucket=int(day2.timestamp()),
+            signature='{"core": true}',
+            ticks=8,
+        ),
+        SimpleNamespace(
             instance_id="i1",
             bucket=int(TODAY.timestamp()),
+            signature='{"core": true}',
             ticks=2,
-            ticks_up=2,
         ),
     ]
     session = _FakeSession(
         [
             _Result([day1]),
             _Result(rollup_rows),
+            _Result(signature_rows),
             _Result(raw_rows),
         ]
     )
@@ -471,7 +622,7 @@ async def test_status_buckets_falls_back_to_raw_for_missing_marker_day():
             int(TODAY.timestamp()): (2, 2),
         }
     }
-    raw_sql = _sql(session.statements[2], literal=True)
+    raw_sql = _sql(session.statements[3], literal=True)
     assert "2026-10-09" in raw_sql
     assert "2026-10-10" in raw_sql
     assert "2026-10-08" not in raw_sql
@@ -483,6 +634,7 @@ async def test_status_buckets_filters_rollup_and_raw_to_requested_components():
     session = _FakeSession(
         [
             _Result([day]),
+            _Result([]),
             _Result([]),
             _Result([]),
         ]
@@ -497,7 +649,7 @@ async def test_status_buckets_filters_rollup_and_raw_to_requested_components():
         )
     assert result == ({}, {})
     rollup_sql = _sql(session.statements[1], literal=True)
-    raw_sql = _sql(session.statements[2], literal=True)
+    raw_sql = _sql(session.statements[3], literal=True)
     assert "instance_state_daily_rollup.alias IN ('core', 'wind')" in rollup_sql
     assert "instance_state_daily_rollup.instance_id IN ('i1', 'i2')" in rollup_sql
     assert "instance_state_history.alias IN ('core', 'wind')" in raw_sql
@@ -511,12 +663,17 @@ async def test_status_buckets_partial_day_uses_clipped_raw_window():
     end = day + timedelta(hours=18)
     raw_rows = [
         SimpleNamespace(
-            alias="core",
             instance_id="i1",
             bucket=int(day.timestamp()),
-            ticks=2,
-            ticks_up=1,
-        )
+            signature='{"core": true}',
+            ticks=1,
+        ),
+        SimpleNamespace(
+            instance_id="i1",
+            bucket=int(day.timestamp()),
+            signature='{"core": false}',
+            ticks=1,
+        ),
     ]
     session = _FakeSession([_Result(raw_rows)])
     with _patched(session):
@@ -545,16 +702,20 @@ async def test_status_buckets_empty_for_inverted_window():
 @pytest.mark.asyncio
 async def test_delete_rollup_older_than_deletes_rows_and_markers():
     cutoff = NOW - timedelta(days=5)
-    session = _FakeSession([_Result(rowcount=5), _Result(rowcount=2)])
+    session = _FakeSession(
+        [_Result(rowcount=5), _Result(rowcount=3), _Result(rowcount=2)]
+    )
     with _patched(session):
         deleted = await StateHistoryDB().delete_rollup_older_than(cutoff)
-    assert deleted == (5, 2)
+    assert deleted == (8, 2)
     rollup_sql = _sql(session.statements[0], literal=True)
-    marker_sql = _sql(session.statements[1], literal=True)
+    signature_sql = _sql(session.statements[1], literal=True)
+    marker_sql = _sql(session.statements[2], literal=True)
     assert "DELETE FROM instance_state_daily_rollup " in rollup_sql
+    assert "DELETE FROM instance_state_daily_rollup_signatures " in signature_sql
     assert "DELETE FROM instance_state_daily_rollup_days " in marker_sql
-    assert "bucket_start <" in rollup_sql and "bucket_start <=" not in rollup_sql
-    assert "bucket_start <" in marker_sql and "bucket_start <=" not in marker_sql
+    for sql in (rollup_sql, signature_sql, marker_sql):
+        assert "bucket_start <" in sql and "bucket_start <=" not in sql
     assert session.commits == 1
 
 

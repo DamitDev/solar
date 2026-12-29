@@ -1,7 +1,6 @@
 """Tests for the full status summary response cache."""
 
 import asyncio
-import gc
 import logging
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, patch
@@ -49,15 +48,40 @@ async def test_build_rebuilds_after_the_ttl(monkeypatch):
         await asyncio.sleep(0)
         assert old.value == "old"
         clock[0] += 11
-        stale = await svc.build()
-        assert stale.value == "old"
-        task = svc._refresh_task
-        assert task is not None
-        await task
-        await asyncio.sleep(0)
         fresh = await svc.build()
+        await asyncio.sleep(0)
         assert fresh.value == "new"
+        assert svc._refresh_task is None
+        assert svc._response is not None
+        assert svc._response.value == "new"
     assert build.await_count == 2
+
+
+@pytest.mark.anyio
+async def test_regular_poll_after_the_ttl_awaits_fresh_payload(monkeypatch):
+    """A 60 s poll interval with a 10 s TTL must not stay one poll behind."""
+    clock = [100.0]
+    monkeypatch.setattr("app.services.status_summary.time.monotonic", lambda: clock[0])
+    svc = StatusSummaryService()
+    build = AsyncMock(
+        side_effect=[_Payload("first"), _Payload("second"), _Payload("third")]
+    )
+    with patch.object(svc, "_build", build):
+        first = await svc.build()
+        await asyncio.sleep(0)
+        assert first.value == "first"
+
+        clock[0] += 60
+        second = await svc.build()
+        await asyncio.sleep(0)
+        assert second.value == "second"
+
+        clock[0] += 60
+        third = await svc.build()
+        await asyncio.sleep(0)
+        assert third.value == "third"
+        assert svc._refresh_task is None
+    assert build.await_count == 3
 
 
 @pytest.mark.anyio
@@ -126,7 +150,9 @@ async def test_cancelled_cold_caller_does_not_cancel_shared_build():
 
 
 @pytest.mark.anyio
-async def test_expired_response_serves_stale_and_refreshes_once(monkeypatch):
+async def test_expired_response_awaits_rebuild_and_serves_stale_only_in_flight(
+    monkeypatch,
+):
     clock = [100.0]
     monkeypatch.setattr("app.services.status_summary.time.monotonic", lambda: clock[0])
 
@@ -161,8 +187,14 @@ async def test_expired_response_serves_stale_and_refreshes_once(monkeypatch):
             return _Payload("new")
 
         with patch.object(svc, "_build", side_effect=slow):
-            stale_results = await asyncio.gather(svc.build(), svc.build(), svc.build())
+            # The first reader after expiry waits for the rebuilt payload.
+            reader = asyncio.create_task(svc.build())
             await started.wait()
+            assert not reader.done()
+
+            # Readers arriving while that refresh is in flight get the previous
+            # payload restamped, without starting another build.
+            stale_results = await asyncio.gather(svc.build(), svc.build(), svc.build())
             await asyncio.sleep(0)
             assert calls == 1
             assert all(result.value == "old" for result in stale_results)
@@ -170,22 +202,22 @@ async def test_expired_response_serves_stale_and_refreshes_once(monkeypatch):
                 assert result.generated_at == stale_time
                 assert result.generated_at != svc._response.generated_at
             assert svc._refresh_task is not None
-            task = svc._refresh_task
+
             gate.set()
-            await task
+            fresh = await reader
             await asyncio.sleep(0)
+            assert fresh.value == "new"
             assert svc._refresh_task is None
             assert svc._response_expires_at == pytest.approx(
                 clock[0] + settings.status_response_cache_ttl_s
             )
-            fresh = await svc.build()
-            assert fresh.value == "new"
+            assert (await svc.build()).value == "new"
             assert svc._refresh_task is None
         assert calls == 1
 
 
 @pytest.mark.anyio
-async def test_failed_background_refresh_keeps_stale_and_retries(monkeypatch, caplog):
+async def test_failed_expired_refresh_keeps_stale_and_retries(monkeypatch, caplog):
     clock = [100.0]
     monkeypatch.setattr("app.services.status_summary.time.monotonic", lambda: clock[0])
     svc = StatusSummaryService()
@@ -199,39 +231,21 @@ async def test_failed_background_refresh_keeps_stale_and_retries(monkeypatch, ca
     with caplog.at_level(logging.WARNING), patch.object(svc, "_build", build):
         stale = await svc.build()
         assert stale.value == "old"
-        failed_task = svc._refresh_task
-        assert failed_task is not None
         for _ in range(5):
             await asyncio.sleep(0)
-        assert failed_task.done()
         assert svc._refresh_task is None
         assert svc._response is not None
         assert svc._response.value == "old"
         assert "Status summary: refresh failed" in caplog.text
-
-        failed_id = id(failed_task)
-        loop = asyncio.get_running_loop()
-        loop_errors = []
-        previous_handler = loop.get_exception_handler()
-        loop.set_exception_handler(lambda loop, context: loop_errors.append(context))
-        try:
-            del failed_task
-            gc.collect()
-        finally:
-            loop.set_exception_handler(previous_handler)
-        assert loop_errors == []
         assert "Task exception was never retrieved" not in caplog.text
 
-        stale_again = await svc.build()
-        assert stale_again.value == "old"
-        second_task = svc._refresh_task
-        assert second_task is not None
-        assert id(second_task) != failed_id
-        await second_task
-        await asyncio.sleep(0)
-        assert svc._refresh_task is None
         fresh = await svc.build()
         assert fresh.value == "new"
+        await asyncio.sleep(0)
+        assert svc._refresh_task is None
+        assert svc._response is not None
+        assert svc._response.value == "new"
+    assert build.await_count == 2
 
 
 @pytest.mark.anyio
@@ -320,7 +334,9 @@ async def test_stop_cancels_current_and_detached_refresh_tasks():
 
 
 @pytest.mark.anyio
-async def test_clear_cache_before_pending_refresh_starts_does_not_store(monkeypatch):
+async def test_clear_cache_during_expired_rebuild_does_not_store(
+    monkeypatch,
+):
     clock = [100.0]
     monkeypatch.setattr("app.services.status_summary.time.monotonic", lambda: clock[0])
     svc = StatusSummaryService()
@@ -329,18 +345,25 @@ async def test_clear_cache_before_pending_refresh_starts_does_not_store(monkeypa
     await asyncio.sleep(0)
 
     clock[0] += 11
-    with patch.object(svc, "_build", AsyncMock(return_value=_Payload("pre-clear"))):
-        stale = await svc.build()
-        assert stale.value == "old"
+    started = asyncio.Event()
+    gate = asyncio.Event()
+
+    async def slow() -> _Payload:
+        started.set()
+        await gate.wait()
+        return _Payload("pre-clear")
+
+    with patch.object(svc, "_build", side_effect=slow):
+        reader = asyncio.create_task(svc.build())
+        await started.wait()
         task = svc._refresh_task
         assert task is not None
-        # No yield between task creation and invalidation: the task has not
-        # taken its first step yet, but its generation snapshot is already set.
         svc.clear_cache()
         assert task in svc._detached_tasks
-        await task
+        gate.set()
+        result = await reader
         await asyncio.sleep(0)
-        assert task.result().value == "pre-clear"
+        assert result.value == "pre-clear"
         assert svc._response is None
         assert svc._refresh_task is None
         assert task not in svc._detached_tasks
@@ -374,11 +397,10 @@ async def test_clear_cache_detaches_old_task_and_identity_guard_keeps_new_task(
         return _Payload("old-build")
 
     with patch.object(svc, "_build", side_effect=old_slow):
-        stale = await svc.build()
-        assert stale.value == "warm"
+        old_reader = asyncio.create_task(svc.build())
+        await old_started.wait()
         old_task = svc._refresh_task
         assert old_task is not None
-        await old_started.wait()
         svc.clear_cache()
         assert svc._refresh_task is None
         assert old_task in svc._detached_tasks
@@ -399,7 +421,7 @@ async def test_clear_cache_detaches_old_task_and_identity_guard_keeps_new_task(
             assert new_task is not old_task
 
             old_gate.set()
-            old_result = await old_task
+            old_result = await old_reader
             await asyncio.sleep(0)
             assert old_result.value == "old-build"
             assert svc._response is None

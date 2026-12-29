@@ -1,10 +1,11 @@
 """Daily rollup materializer for the public status page's uptime history.
 
-Closed UTC days are aggregated from ``instance_state_history`` into
-``instance_state_daily_rollup`` so status reads no longer scan 90 days of raw
-samples. The current UTC day is never materialized here: status reads compute it
-from raw history so availability stays live. Missing markers fall back to raw in
-the status read, so a pending catch-up never makes the page wrong.
+Closed UTC days are aggregated from ``instance_state_history`` into the daily
+rollup tables (per-alias rows and per-instance tick signatures) so status reads
+no longer scan 90 days of raw samples. The current UTC day is never materialized
+here: status reads compute it from raw history so availability stays live.
+Missing markers fall back to raw in the status read, so a pending catch-up never
+makes the page wrong.
 """
 
 import asyncio
