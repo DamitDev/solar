@@ -407,6 +407,10 @@ For example:
 
 The gateway automatically discovers which endpoints each instance supports when the model registry is refreshed.
 
+## Host DNS resolution
+
+Host health probes and the gateway's host HTTP polling resolve hostnames on a dedicated, bounded resolver instead of the event loop's shared `getaddrinfo` pool. Probe lookups and HTTP polls use separate DNS lanes, and in-flight lookups are deduplicated per lane: concurrent callers in one lane share a single `getaddrinfo` call, so a probe lookup and an HTTP poll for the same name can run two concurrent lookups (an HTTP poll must not queue behind a slow probe lookup). The result cache is shared by both lanes and keyed by hostname and address family, so the per-lane split costs at most one duplicate lookup per name and family per cache TTL.
+
 ## Project Structure
 
 ```
