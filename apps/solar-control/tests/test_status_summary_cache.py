@@ -217,6 +217,84 @@ async def test_expired_response_awaits_rebuild_and_serves_stale_only_in_flight(
 
 
 @pytest.mark.anyio
+async def test_expired_reader_wait_is_bounded_while_the_refresh_keeps_running(
+    monkeypatch,
+):
+    """A degraded rebuild must not park the first reader past its own wait."""
+    clock = [100.0]
+    monkeypatch.setattr("app.services.status_summary.time.monotonic", lambda: clock[0])
+    svc = StatusSummaryService()
+
+    # A cold reader has no previous payload to fall back to: it keeps waiting
+    # for the rebuild even past the reader wait.
+    cold_started = asyncio.Event()
+    cold_gate = asyncio.Event()
+
+    async def cold() -> _Payload:
+        cold_started.set()
+        await cold_gate.wait()
+        return _Payload("old")
+
+    with patch.object(svc, "_build", side_effect=cold):
+        cold_reader = asyncio.create_task(svc.build())
+        await cold_started.wait()
+        clock[0] += settings.status_reader_wait_s + 1
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert not cold_reader.done()
+        cold_gate.set()
+        assert (await cold_reader).value == "old"
+    await asyncio.sleep(0)
+    assert svc._refresh_task is None
+
+    clock[0] += 11
+    started = asyncio.Event()
+    gate = asyncio.Event()
+    calls = 0
+
+    async def slow() -> _Payload:
+        nonlocal calls
+        calls += 1
+        started.set()
+        await gate.wait()
+        return _Payload("new")
+
+    with patch.object(svc, "_build", side_effect=slow):
+        reader = asyncio.create_task(svc.build())
+        await started.wait()
+        assert calls == 1
+        # Inside the reader wait the reader is still parked on the rebuild.
+        assert not reader.done()
+        task = svc._refresh_task
+        assert task is not None
+
+        # Past the reader wait the reader is served the previous payload while
+        # the shared refresh keeps running; the timed-out wait must not cancel
+        # the shared build.
+        clock[0] += settings.status_reader_wait_s + 1
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert reader.done()
+        stale = await reader
+        assert stale.value == "old"
+        assert svc._refresh_task is task
+        assert not task.done()
+        assert calls == 1
+        assert svc._response is not None
+        assert svc._response.value == "old"
+
+        # The shared refresh still stores its result for the next reader.
+        gate.set()
+        assert (await task).value == "new"
+        await asyncio.sleep(0)
+    assert svc._refresh_task is None
+    assert svc._response is not None
+    assert svc._response.value == "new"
+    assert (await svc.build()).value == "new"
+    assert calls == 1
+
+
+@pytest.mark.anyio
 async def test_failed_expired_refresh_keeps_stale_and_retries(monkeypatch, caplog):
     clock = [100.0]
     monkeypatch.setattr("app.services.status_summary.time.monotonic", lambda: clock[0])

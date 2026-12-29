@@ -202,13 +202,23 @@ class Settings(BaseSettings):
     # Full status response cache (seconds): the whole payload is rebuilt on
     # every request otherwise, and a flood of unauthenticated reads would pay
     # that cost each time. This is the freshness window after a build; after
-    # it expires, the next reader awaits one shared rebuild and returns the
-    # fresh payload, while readers arriving during that rebuild get the
+    # it expires, the next reader awaits one shared rebuild (at most
+    # ``status_reader_wait_s`` when a previous payload exists) and returns
+    # the fresh payload, while readers arriving during that rebuild get the
     # previous payload. A failed rebuild keeps serving the previous payload
     # and the next reader retries. A status-message write invalidates the
     # writer replica explicitly; the other replicas serve the old payload
     # until their next successful refresh.
     status_response_cache_ttl_s: float = 10.0
+
+    # Bound on how long a /api/status reader waits for an expired rebuild
+    # (seconds) before it is served the previous payload. The shared refresh
+    # keeps running past this wait and stores its result for the next reader;
+    # this only caps how long the page can sit in its loading state behind a
+    # degraded Postgres, whose DB reads can queue up to the 30 s pool timeout.
+    # A cold reader has no previous payload and waits for the rebuild bound
+    # below.
+    status_reader_wait_s: float = Field(default=5.0, gt=0)
 
     # Bound on one shared /api/status rebuild (seconds). A build that hangs
     # rather than raises (e.g. a DB call with no statement timeout) is

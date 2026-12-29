@@ -499,6 +499,9 @@ class StateHistoryDB:
         self,
         session,
         days: list[datetime],
+        *,
+        aliases: Iterable[str] | None = None,
+        instance_ids: Iterable[str] | None = None,
     ) -> list[tuple[int, str, str, int]]:
         table = InstanceStateDailyRollupSignatureRow
         stmt = select(
@@ -507,6 +510,21 @@ class StateHistoryDB:
             table.signature,
             table.ticks,
         ).where(table.bucket_start.in_(days))
+        # A filtered read only needs the instances that have a filtered
+        # rollup row: every alias in a signature also has a rollup row for
+        # the same instance and day, so those instances carry a superset of
+        # the requested signatures without fetching every instance's rows.
+        rollup = InstanceStateDailyRollupRow
+        component_clause = _component_clause(
+            rollup.alias, rollup.instance_id, aliases, instance_ids
+        )
+        if component_clause is not None:
+            matching_instances = (
+                select(rollup.instance_id)
+                .where(rollup.bucket_start.in_(days), component_clause)
+                .distinct()
+            )
+            stmt = stmt.where(table.instance_id.in_(matching_instances))
         result = await session.execute(stmt)
         return [
             (
@@ -653,7 +671,7 @@ class StateHistoryDB:
                 ) in rollup_rows:
                     _add_bucket(by_alias.setdefault(alias, {}), epoch, ticks, ticks_up)
                 signature_rows = await self._rollup_signature_rows_in_session(
-                    session, materialized
+                    session, materialized, **rollup_kwargs
                 )
                 for epoch, instance_id, signature, ticks in signature_rows:
                     states = _filter_signature(

@@ -257,15 +257,18 @@ class StatusSummaryService:
         ``asyncio.shield`` so a request cancellation does not cancel the shared
         build. When the cached response expires, the first reader awaits one
         shared rebuild and returns the fresh payload, so a regular poll never
-        serves the previous poll's data; only readers that arrive while a
-        refresh is already in flight are served the previous response with a
-        fresh ``generated_at``. If that awaited rebuild fails – including a
-        build that runs past ``status_refresh_timeout_s`` and is cancelled –
-        an existing response is still served and logged rather than failing
-        the status page, and the next reader retries. A build that raced an
-        invalidation is returned but not stored. ``generated_at`` is
-        re-stamped on every response because the status page compares message
-        start times against it.
+        serves the previous poll's data; its wait is bounded by
+        ``status_reader_wait_s`` when a previous response exists, after which
+        it is served that response with a fresh ``generated_at`` while the
+        shared rebuild keeps running. Readers that arrive while a refresh is
+        already in flight are served the previous response the same way; a
+        cold reader has nothing to fall back to and waits for the rebuild. If
+        the awaited rebuild fails – including a build that runs past
+        ``status_refresh_timeout_s`` and is cancelled – an existing response is
+        still served and logged rather than failing the status page, and the
+        next reader retries. A build that raced an invalidation is returned
+        but not stored. ``generated_at`` is re-stamped on every response
+        because the status page compares message start times against it.
         """
         now = time.monotonic()
         if self._response is not None and now < self._response_expires_at:
@@ -282,8 +285,18 @@ class StatusSummaryService:
             # next reader starts a new one.
             return self._restamp(self._response)
         task = self._ensure_refresh()
+        # A reader with a previous response to fall back on waits only
+        # ``status_reader_wait_s``: a rebuild slowed by a degraded Postgres
+        # keeps running and stores its result for the next reader, while this
+        # one is served the previous payload instead of parking the page. A
+        # cold reader has nothing to serve and awaits the rebuild itself.
+        reader_wait = (
+            settings.status_reader_wait_s if self._response is not None else None
+        )
         try:
-            return self._restamp(await asyncio.shield(task))
+            return self._restamp(
+                await asyncio.wait_for(asyncio.shield(task), timeout=reader_wait)
+            )
         except Exception:
             if self._response is not None:
                 return self._restamp(self._response)

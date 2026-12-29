@@ -649,9 +649,19 @@ async def test_status_buckets_filters_rollup_and_raw_to_requested_components():
         )
     assert result == ({}, {})
     rollup_sql = _sql(session.statements[1], literal=True)
+    signature_sql = _sql(session.statements[2], literal=True)
     raw_sql = _sql(session.statements[3], literal=True)
     assert "instance_state_daily_rollup.alias IN ('core', 'wind')" in rollup_sql
     assert "instance_state_daily_rollup.instance_id IN ('i1', 'i2')" in rollup_sql
+    # The signature read carries the same component filter: it only needs the
+    # instances that have a filtered rollup row instead of every instance's
+    # signatures for all materialized days.
+    assert (
+        "instance_state_daily_rollup_signatures.instance_id IN (SELECT DISTINCT "
+        "instance_state_daily_rollup.instance_id"
+    ) in signature_sql
+    assert "instance_state_daily_rollup.alias IN ('core', 'wind')" in signature_sql
+    assert "instance_state_daily_rollup.instance_id IN ('i1', 'i2')" in signature_sql
     assert "instance_state_history.alias IN ('core', 'wind')" in raw_sql
     assert "instance_state_history.instance_id IN ('i1', 'i2')" in raw_sql
 
