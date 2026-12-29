@@ -86,7 +86,7 @@ def _warn_admission_failure(exc: Exception) -> None:
 
 
 def _warn_release_failure(exc: Exception, alias: str, actor: str) -> None:
-    """Log a failed lease release once per process; the counter TTL will reap it."""
+    """Log a failed lease release once per process; the counter TTL reaps it."""
     global _WARNED_RELEASE_FAILURE
     if _WARNED_RELEASE_FAILURE:
         return
@@ -119,7 +119,8 @@ class ConcurrencyLease:
         disconnect cancels the request handler while it is releasing in
         ``finally``, but the Redis decrement still finishes in the background.
         A release error is logged once and swallowed so it cannot mask the
-        request outcome; the counter's TTL is the final backstop.
+        request outcome; the counter's TTL, armed when the key was created, is
+        the final backstop.
         """
         if self.released or not self.active:
             self.released = True

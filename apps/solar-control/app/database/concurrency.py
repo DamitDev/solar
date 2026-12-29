@@ -63,11 +63,32 @@ def normalize_group_id(value: Any) -> str:
 def _is_concurrency_group_name_duplicate_error(exc: IntegrityError) -> bool:
     """Whether an IntegrityError is the concurrency group unique name.
 
-    Postgres reports the unique-name violation as ``duplicate key value
-    violates unique constraint "concurrency_groups_name_key"``. An unnamed
-    duplicate-key message (no constraint identifier) is also treated as that
-    violation; a message naming any other constraint is not.
+    When the driver exposes the structured Postgres error fields on
+    ``exc.orig`` (asyncpg sets ``sqlstate`` and ``constraint_name``), the
+    violation is classified from them: sqlstate ``23505`` on the
+    ``concurrency_groups_name_key`` constraint. SQLAlchemy's asyncpg adapter
+    copies only ``sqlstate`` onto its wrapper error and keeps the asyncpg error
+    carrying ``constraint_name`` as the wrapper's ``__cause__``, so the cause
+    is consulted when the wrapper lacks the field. Drivers and test doubles
+    without those attributes fall back to the rendered text: Postgres reports
+    the unique-name violation as ``duplicate key value violates unique
+    constraint "concurrency_groups_name_key"``. An unnamed duplicate-key
+    message (no constraint identifier) is also treated as that violation; a
+    message naming any other constraint is not.
     """
+    orig = getattr(exc, "orig", None)
+    sqlstate = getattr(orig, "sqlstate", None)
+    constraint_name = getattr(orig, "constraint_name", None)
+    if constraint_name is None:
+        cause = getattr(orig, "__cause__", None)
+        if sqlstate is None:
+            sqlstate = getattr(cause, "sqlstate", None)
+        constraint_name = getattr(cause, "constraint_name", None)
+    if sqlstate is not None:
+        if sqlstate != "23505":
+            return False
+        if constraint_name is not None:
+            return constraint_name == "concurrency_groups_name_key"
     text = str(exc).lower()
     if "concurrency_groups_name_key" in text:
         return True

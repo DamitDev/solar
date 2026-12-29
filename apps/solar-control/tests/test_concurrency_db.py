@@ -390,6 +390,151 @@ async def test_group_create_keeps_other_unique_constraint_errors():
     assert session.rollbacks == 1
 
 
+class _PgError(Exception):
+    """Test double for an asyncpg error with structured fields."""
+
+    def __init__(
+        self, message: str, *, sqlstate: str, constraint_name: str | None
+    ) -> None:
+        super().__init__(message)
+        self.sqlstate = sqlstate
+        self.constraint_name = constraint_name
+
+
+def _structured_integrity_error(
+    message: str, *, sqlstate: str, constraint_name: str | None
+) -> IntegrityError:
+    return IntegrityError(
+        "INSERT",
+        {},
+        _PgError(message, sqlstate=sqlstate, constraint_name=constraint_name),
+    )
+
+
+@pytest.mark.asyncio
+async def test_group_create_name_duplicate_structured_error_maps_to_value_error():
+    session = _FakeSession()
+    session.commit = _commit_raising(
+        _structured_integrity_error(
+            "unique violation",
+            sqlstate="23505",
+            constraint_name="concurrency_groups_name_key",
+        )
+    )
+    with (
+        _patched(session, "concurrency"),
+        pytest.raises(ValueError, match="already exists"),
+    ):
+        await ConcurrencyGroupDB().create("team-a", {"core": 2})
+    assert session.rollbacks == 1
+
+
+@pytest.mark.asyncio
+async def test_group_create_other_unique_structured_error_is_reraised():
+    session = _FakeSession()
+    session.commit = _commit_raising(
+        _structured_integrity_error(
+            "duplicate key value",
+            sqlstate="23505",
+            constraint_name="concurrency_groups_pkey",
+        )
+    )
+    with (
+        _patched(session, "concurrency"),
+        pytest.raises(IntegrityError, match="duplicate key value"),
+    ):
+        await ConcurrencyGroupDB().create("team-a", {"core": 2})
+    assert session.rollbacks == 1
+
+
+class _WrappedPgError(Exception):
+    """Stand-in for SQLAlchemy's asyncpg adapter wrapper error.
+
+    The adapter copies ``sqlstate`` onto its own error class and keeps the
+    asyncpg error, which carries ``constraint_name``, as the ``__cause__``.
+    """
+
+    def __init__(self, message: str, *, sqlstate: str, cause: Exception) -> None:
+        super().__init__(message)
+        self.sqlstate = sqlstate
+        self.__cause__ = cause
+
+
+@pytest.mark.asyncio
+async def test_group_create_wrapped_name_duplicate_maps_to_value_error():
+    session = _FakeSession()
+    session.commit = _commit_raising(
+        IntegrityError(
+            "INSERT",
+            {},
+            _WrappedPgError(
+                "unique violation",
+                sqlstate="23505",
+                cause=_PgError(
+                    "unique violation",
+                    sqlstate="23505",
+                    constraint_name="concurrency_groups_name_key",
+                ),
+            ),
+        )
+    )
+    with (
+        _patched(session, "concurrency"),
+        pytest.raises(ValueError, match="already exists"),
+    ):
+        await ConcurrencyGroupDB().create("team-a", {"core": 2})
+    assert session.rollbacks == 1
+
+
+@pytest.mark.asyncio
+async def test_group_create_wrapped_other_unique_is_reraised():
+    session = _FakeSession()
+    session.commit = _commit_raising(
+        IntegrityError(
+            "INSERT",
+            {},
+            _WrappedPgError(
+                "duplicate key value",
+                sqlstate="23505",
+                cause=_PgError(
+                    "duplicate key value",
+                    sqlstate="23505",
+                    constraint_name="concurrency_groups_pkey",
+                ),
+            ),
+        )
+    )
+    with (
+        _patched(session, "concurrency"),
+        pytest.raises(IntegrityError, match="duplicate key value"),
+    ):
+        await ConcurrencyGroupDB().create("team-a", {"core": 2})
+    assert session.rollbacks == 1
+
+
+@pytest.mark.asyncio
+async def test_group_update_name_duplicate_structured_error_maps_to_value_error():
+    updated = _group_row()
+    session = _FakeSession(results=[_FakeResult(scalar_one=updated)])
+    session.commit = _commit_raising(
+        IntegrityError(
+            "UPDATE",
+            {},
+            _PgError(
+                "unique violation",
+                sqlstate="23505",
+                constraint_name="concurrency_groups_name_key",
+            ),
+        )
+    )
+    with (
+        _patched(session, "concurrency"),
+        pytest.raises(ValueError, match="already exists"),
+    ):
+        await ConcurrencyGroupDB().update(str(updated.id), name="taken")
+    assert session.rollbacks == 1
+
+
 def _commit_raising(exc: Exception):
     async def _commit():
         raise exc

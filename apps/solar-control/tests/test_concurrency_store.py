@@ -54,10 +54,15 @@ class _FakeRedis:
             return [0, "user_limit", model_active, user_active]
         if ideal_raw != "" and model_active >= int(ideal_raw) and user_active > 0:
             return [0, "ideal", model_active, user_active]
+        model_created = model_key not in self.values
+        user_created = user_key not in self.values
         self.values[model_key] = str(model_active + 1)
         self.values[user_key] = str(user_active + 1)
-        self.ttls[model_key] = int(ttl_raw)
-        self.ttls[user_key] = int(ttl_raw)
+        # Redis arms the TTL only when the increment creates the key.
+        if model_created:
+            self.ttls[model_key] = int(ttl_raw)
+        if user_created:
+            self.ttls[user_key] = int(ttl_raw)
         return [1, "", model_active, user_active]
 
     def _release(self, numkeys: int, args: tuple[str, ...]) -> list[object]:
@@ -198,6 +203,44 @@ async def test_store_admit_passes_keys_arguments_and_ttl(fake_redis):
     assert fake_redis.ttls == {
         f"{MODEL_PREFIX}qwen3.6:35b": 3600,
         f"{USER_PREFIX}qwen3.6:35b:key-1": 3600,
+    }
+
+
+@pytest.mark.asyncio
+async def test_store_admit_does_not_rearm_ttl_on_later_admission(fake_redis):
+    store = ConcurrencyStore()
+    with _patched(fake_redis):
+        await store.try_admit("core", "key-a")
+        fake_redis.ttls = {
+            "solar:concurrency:model:core": 60,
+            "solar:concurrency:user:core:key-a": 60,
+        }
+        await store.try_admit("core", "key-a")
+
+    assert fake_redis.values == {
+        "solar:concurrency:model:core": "2",
+        "solar:concurrency:user:core:key-a": "2",
+    }
+    # The TTL is armed when a key is created and never re-armed, so a leaked
+    # counter is reaped within one TTL of its creation.
+    assert fake_redis.ttls == {
+        "solar:concurrency:model:core": 60,
+        "solar:concurrency:user:core:key-a": 60,
+    }
+
+
+@pytest.mark.asyncio
+async def test_store_admit_arms_ttl_only_for_the_newly_created_actor_key(fake_redis):
+    store = ConcurrencyStore()
+    with _patched(fake_redis):
+        await store.try_admit("core", "key-a")
+        fake_redis.ttls["solar:concurrency:model:core"] = 60
+        await store.try_admit("core", "key-b")
+
+    assert fake_redis.ttls == {
+        "solar:concurrency:model:core": 60,
+        "solar:concurrency:user:core:key-a": 3600,
+        "solar:concurrency:user:core:key-b": 3600,
     }
 
 
