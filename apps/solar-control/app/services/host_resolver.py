@@ -351,6 +351,15 @@ def reset_host_resolver_cache() -> None:
             _inflight.pop(key, None)
 
 
+def _has_inflight_lookup(cache_key: tuple[str, int]) -> bool:
+    """Whether any lane has a lookup in flight for *(hostname, family)*."""
+    hostname, family = cache_key
+    return any(
+        inflight_key[0] == hostname and inflight_key[1] == family
+        for inflight_key in _inflight
+    )
+
+
 def invalidate_host(hostname: str, *, family: int = 0) -> None:
     """Drop a cached result so the next probe resolves *hostname* afresh.
 
@@ -382,12 +391,18 @@ def invalidate_host(hostname: str, *, family: int = 0) -> None:
         return
     _invalidated_at[key] = now
     _invalidation_generation[key] = _invalidation_generation.get(key, 0) + 1
-    # Records older than the throttle window block nothing anymore.
+    # Records older than the throttle window block nothing anymore. A key
+    # with a lookup still in flight keeps both records: dropping its
+    # generation would let that lookup match the absent default (0) again
+    # and re-publish the address the invalidation dropped.
     expired = [
-        old for old, when in _invalidated_at.items() if now - when >= _SUCCESS_TTL_S
+        old
+        for old, when in _invalidated_at.items()
+        if now - when >= _SUCCESS_TTL_S and not _has_inflight_lookup(old)
     ]
     for old in expired:
         _invalidated_at.pop(old, None)
+        _invalidation_generation.pop(old, None)
 
 
 def _drop_inflight(
@@ -502,7 +517,6 @@ async def _run_lookup(
     hostname: str,
     family: int,
     *,
-    cache_result: bool = True,
     lane: str = "probe",
 ) -> _LookupResult:
     cache_key = (hostname, family)
@@ -542,8 +556,7 @@ async def _run_lookup(
     # started before invalidate_host() dropped the entry re-publish its stale
     # address once the key's invalidation generation has moved.
     if (
-        cache_result
-        and _inflight.get(key) is asyncio.current_task()
+        _inflight.get(key) is asyncio.current_task()
         and _invalidation_generation.get(cache_key, 0) == invalidation_generation
     ):
         _store_cache(cache_key, addresses, _now())

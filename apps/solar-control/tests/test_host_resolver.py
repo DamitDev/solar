@@ -425,6 +425,88 @@ def test_invalidate_host_without_cached_entry_does_not_start_throttle(monkeypatc
     assert key not in host_resolver._cache
 
 
+def test_invalidation_sweep_prunes_stale_invalidation_generations(monkeypatch):
+    """The expiry sweep must drop _invalidation_generation with _invalidated_at.
+
+    A long-lived process would otherwise keep one generation entry per
+    hostname ever invalidated, even after the throttle record was swept.
+    """
+    now = [1000.0]
+    monkeypatch.setattr(host_resolver, "_now", lambda: now[0])
+    stale = ("stale.dc1.local", 0)
+    host_resolver._invalidated_at[stale] = now[0] - host_resolver._SUCCESS_TTL_S - 1.0
+    host_resolver._invalidation_generation[stale] = 3
+
+    fresh = ("gpu.dc1.local", 0)
+    host_resolver._cache[fresh] = (now[0] + 10.0, (_address("10.0.0.7"),))
+    host_resolver.invalidate_host("gpu.dc1.local")
+
+    assert stale not in host_resolver._invalidated_at
+    assert stale not in host_resolver._invalidation_generation
+
+
+@pytest.mark.anyio
+async def test_invalidation_generation_prune_never_unblocks_inflight_republish(
+    monkeypatch,
+):
+    """Pruning old records must not let a pre-invalidation lookup store its result.
+
+    The sweep prunes an expired key, and a later invalidation then re-creates
+    its generation at the value a still in-flight lookup captured; clearing
+    the record while that lookup was in flight would let it match the absent
+    default (0) again and re-publish the address an invalidation dropped.
+    """
+    now = [1000.0]
+    monkeypatch.setattr(host_resolver, "_now", lambda: now[0])
+    key = ("gpu.dc1.local", 0)
+    # An earlier invalidation left an expired throttle record and generation.
+    host_resolver._invalidated_at[key] = now[0] - host_resolver._SUCCESS_TTL_S - 1.0
+    host_resolver._invalidation_generation[key] = 1
+    started = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    def lookup(hostname, family):
+        calls.append((hostname, family))
+        if len(calls) == 1:
+            started.set()
+            assert release.wait(timeout=5)
+            return (_address("10.0.0.7"),)
+        return (_address("10.0.0.9"),)
+
+    monkeypatch.setattr(host_resolver, "_lookup_sync", lookup)
+    probe = asyncio.create_task(resolve_host("gpu.dc1.local", 8001))
+    try:
+        for _ in range(500):
+            if started.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert started.is_set()
+
+        # Another host's invalidation triggers the expiry sweep while the
+        # probe lookup (which captured generation 1) is still in flight.
+        host_resolver._cache[("other.dc1.local", 0)] = (
+            now[0] + 10.0,
+            (_address("10.0.0.8"),),
+        )
+        host_resolver.invalidate_host("other.dc1.local")
+
+        # A new invalidation for the key pops a fresh entry and, were the
+        # generation pruned, would re-create it at the captured value 1.
+        host_resolver._cache[key] = (now[0] + 10.0, (_address("10.0.0.5"),))
+        host_resolver.invalidate_host("gpu.dc1.local")
+
+        release.set()
+        result = await probe
+        await _wait_for_inflight_cleanup()
+
+        assert result[0].host == "10.0.0.7"
+        assert key not in host_resolver._cache
+    finally:
+        release.set()
+        await _finish_test_tasks(probe)
+
+
 @pytest.mark.anyio
 async def test_resolve_host_caches_negative_result_until_failure_ttl(monkeypatch):
     now = [1000.0]
