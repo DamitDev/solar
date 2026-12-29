@@ -1,5 +1,6 @@
 import asyncio
 import concurrent.futures
+import logging
 import socket
 import threading
 
@@ -332,6 +333,44 @@ async def test_resolve_host_refreshes_success_after_success_ttl(monkeypatch):
     refreshed = await resolve_host("gpu.dc1.local", 8001)
     assert refreshed[0].host == "10.0.0.2"
     assert len(calls) == 2
+
+
+@pytest.mark.anyio
+async def test_late_lookup_failure_does_not_replace_fresher_success(monkeypatch):
+    probe_release = threading.Event()
+    calls: list[str] = []
+
+    def lookup(hostname, family):
+        thread = threading.current_thread().name
+        calls.append(thread)
+        if thread.startswith("solar-host-dns-http"):
+            return (_address("10.0.0.8"),)
+        assert probe_release.wait(timeout=5)
+        return None
+
+    monkeypatch.setattr(host_resolver, "_lookup_sync", lookup)
+    probe = asyncio.create_task(resolve_host("gpu.dc1.local", 8001))
+    try:
+        for _ in range(200):
+            if calls:
+                break
+            await asyncio.sleep(0.01)
+        assert len(calls) == 1
+
+        http_result = await asyncio.wait_for(
+            resolve_host("gpu.dc1.local", 8002, lane="http"), timeout=2.0
+        )
+        assert http_result[0].sockaddr == ("10.0.0.8", 8002)
+        assert host_resolver._cache[("gpu.dc1.local", 0)][1] == (_address("10.0.0.8"),)
+
+        probe_release.set()
+        assert await probe == []
+        await _wait_for_inflight_cleanup()
+
+        assert host_resolver._cache[("gpu.dc1.local", 0)][1] == (_address("10.0.0.8"),)
+    finally:
+        probe_release.set()
+        await _finish_test_tasks(probe)
 
 
 @pytest.mark.anyio
@@ -1368,3 +1407,73 @@ async def test_resolve_host_fails_fast_when_probe_lanes_are_saturated(monkeypatc
     after = await resolve_host("healthy.dc1.local", 8001)
     assert after == []
     assert "healthy.dc1.local" in started
+
+
+def test_submit_lookup_logs_debug_when_probe_lanes_are_saturated(monkeypatch, caplog):
+    monkeypatch.setattr(
+        host_resolver, "_probe_primary_active", host_resolver._EXECUTOR_WORKERS
+    )
+    monkeypatch.setattr(
+        host_resolver, "_probe_reserve_active", host_resolver._RESERVED_PROBE_WORKERS
+    )
+
+    with caplog.at_level(logging.DEBUG, logger="app.services.host_resolver"):
+        assert host_resolver._submit_lookup("probe", "gpu.dc1.local", 0) is None
+
+    records = [
+        record
+        for record in caplog.records
+        if record.name == "app.services.host_resolver"
+        and record.levelno == logging.DEBUG
+    ]
+    assert len(records) == 1
+    message = records[0].getMessage()
+    assert "saturated" in message
+    assert "gpu.dc1.local" in message
+
+
+@pytest.mark.anyio
+async def test_probe_lanes_admit_a_full_probe_pass(monkeypatch):
+    # _probe_all_instances_once runs asyncio.Semaphore(20): a pass can have up
+    # to 20 concurrent lookups, and both probe lanes together must admit that
+    # many before the fail-fast busy path engages.
+    probe_pass_width = 20
+    release = threading.Event()
+    started: list[str] = []
+    started_lock = threading.Lock()
+
+    def lookup(hostname, family):
+        with started_lock:
+            started.append(hostname)
+        release.wait(timeout=10.0)
+
+    monkeypatch.setattr(host_resolver, "_lookup_sync", lookup)
+    tasks = [
+        asyncio.create_task(resolve_host(f"slow-{index}.dc1.local", 8001))
+        for index in range(probe_pass_width)
+    ]
+    try:
+        for _ in range(200):
+            with started_lock:
+                if len(started) == probe_pass_width:
+                    break
+            await asyncio.sleep(0.01)
+        with started_lock:
+            assert len(started) == probe_pass_width
+        assert (
+            host_resolver._probe_primary_active + host_resolver._probe_reserve_active
+            == probe_pass_width
+        )
+    finally:
+        release.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        for _ in range(200):
+            if (
+                host_resolver._probe_primary_active == 0
+                and host_resolver._probe_reserve_active == 0
+            ):
+                break
+            await asyncio.sleep(0.01)
+        assert host_resolver._probe_primary_active == 0
+        assert host_resolver._probe_reserve_active == 0
+        await _wait_for_inflight_cleanup()

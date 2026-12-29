@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import atexit
 import ipaddress
+import logging
 import socket
 import threading
 import time
@@ -25,14 +26,18 @@ from typing import Any
 
 from aiohttp.abc import AbstractResolver, ResolveResult
 
+logger = logging.getLogger(__name__)
+
 # Large enough for a fleet's distinct probe hostnames, small enough that a DNS
 # outage cannot create unbounded threads. Probe lookups overflow into the
-# reserved probe lane once the base executor is occupied; gateway HTTP polling
-# uses its own lane so probe DNS saturation cannot delay registry refreshes.
-# When both probe lanes are full a new lookup fails fast as busy instead of
-# queueing behind multi-second getaddrinfo calls.
+# reserved probe lane once the base executor is occupied; the two probe lanes
+# together admit the 20 concurrent lookups a gateway probe pass can launch, so
+# slow hostnames cannot push a healthy lookup into the fail-fast busy path.
+# Gateway HTTP polling uses its own lane so probe DNS saturation cannot delay
+# registry refreshes. When both probe lanes are full a new lookup fails fast as
+# busy instead of queueing behind multi-second getaddrinfo calls.
 _EXECUTOR_WORKERS = 8
-_RESERVED_PROBE_WORKERS = 8
+_RESERVED_PROBE_WORKERS = 12
 _HTTP_EXECUTOR_WORKERS = 8
 
 # Repeated health probes and registry polls reuse results for the success TTL;
@@ -178,6 +183,10 @@ def _submit_lookup(
     else:
         # Both probe lanes are saturated: fail fast and let the caller report
         # busy instead of queueing unbounded behind slow lookups.
+        logger.debug(
+            "Host probe DNS lanes saturated; failing lookup for %s fast as busy",
+            hostname,
+        )
         return None
     try:
         future = executor.submit(_lookup_sync, hostname, family)
@@ -247,6 +256,14 @@ def _store_cache(
     addresses: _LookupResult,
     now: float,
 ) -> None:
+    existing = _cache.get(key)
+    if existing is not None:
+        expires_at, existing_addresses = existing
+        # In-flight lookups dedupe per lane, so a probe lookup and an HTTP poll
+        # for the same name can finish out of order. Keep a still-valid success
+        # rather than let a late lookup overwrite it with a negative entry.
+        if existing_addresses and now < expires_at:
+            return
     ttl = _SUCCESS_TTL_S if addresses else _FAILURE_TTL_S
     _cache.pop(key, None)
     _cache[key] = (now + ttl, addresses)
