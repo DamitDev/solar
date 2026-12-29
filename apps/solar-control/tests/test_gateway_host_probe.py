@@ -1,7 +1,7 @@
 import asyncio
 import errno
 import socket
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from unittest.mock import AsyncMock
 
 import aiohttp
@@ -1227,3 +1227,111 @@ async def test_last_generation_probe_uses_isolated_poll_lane(monkeypatch):
     assert metrics is not None
     assert metrics["cached_tokens"] == 5
     assert [call[0] for call in lookup_calls] == ["telemetry-probe.dc1.local"]
+
+
+@pytest.mark.anyio
+async def test_refresh_model_registry_skips_a_busy_dns_lookup(monkeypatch):
+    host = Host(
+        id="host-busy",
+        name="Busy Host",
+        url="http://busy.dc1.local:8001",
+        api_key="host-key",
+        status=HostStatus.ONLINE,
+    )
+    previous = {
+        "model-old": [
+            RegistryEntry(
+                host_id="host-busy",
+                instance_id="inst-old",
+                url="http://busy.dc1.local:3500",
+                api_key="key",
+                model_alias="model-old",
+            )
+        ]
+    }
+    # Saturate the HTTP DNS lane: the poll lookup fails fast as busy.
+    monkeypatch.setattr(
+        host_resolver, "_http_active", host_resolver._HTTP_EXECUTOR_WORKERS
+    )
+    mocks = _patch_refresh(
+        monkeypatch, host, cached_instances=[], previous_registry=previous
+    )
+    gw = gateway.OpenAIGateway()
+    try:
+        await gw.refresh_model_registry()
+    finally:
+        await gw.close()
+
+    mocks["set_host_instances"].assert_not_awaited()
+    # A skipped poll says nothing about the host: it must not be marked
+    # OFFLINE just because the lane was busy.
+    mocks["update_host_status"].assert_not_awaited()
+    mocks["set_registry"].assert_awaited_once()
+    registry = mocks["set_registry"].await_args.args[0]
+    assert [entry.instance_id for entry in registry["model-old"]] == ["inst-old"]
+
+
+@pytest.mark.anyio
+async def test_refresh_model_registry_bounds_concurrent_host_polls(monkeypatch):
+    from app.socketio_app import host_handlers
+
+    limit = gateway._HOST_POLL_CONCURRENCY
+    host_count = limit + 4
+    in_flight = 0
+    max_in_flight = 0
+    all_arrived = asyncio.Event()
+
+    async def handle_instances(request):
+        nonlocal in_flight, max_in_flight
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        if in_flight >= host_count:
+            all_arrived.set()
+        try:
+            # Hold the handlers open long enough for an unbounded fan-out to
+            # overlap completely; a bounded fan-out hits the timeout instead.
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(all_arrived.wait(), timeout=0.2)
+        finally:
+            in_flight -= 1
+        return web.json_response([])
+
+    app = web.Application()
+    app.router.add_get("/instances", handle_instances)
+    server = TestServer(app, host="127.0.0.1")
+    await server.start_server()
+    try:
+        hosts = [
+            Host(
+                id=f"host-{index}",
+                name=f"Host {index}",
+                url=f"http://127.0.0.1:{server.port}",
+                api_key="host-key",
+                status=HostStatus.ONLINE,
+            )
+            for index in range(host_count)
+        ]
+        monkeypatch.setattr(
+            gateway.host_db, "get_all_hosts", AsyncMock(return_value=hosts)
+        )
+        monkeypatch.setattr(gateway.host_db, "update_host_status", AsyncMock())
+        monkeypatch.setattr(
+            host_handlers, "is_host_connected", AsyncMock(return_value=False)
+        )
+        monkeypatch.setattr(
+            gateway.host_store, "get_disconnect_time", AsyncMock(return_value=None)
+        )
+        monkeypatch.setattr(gateway.host_store, "set_host_instances", AsyncMock())
+        monkeypatch.setattr(
+            gateway.registry_store, "get_registry", AsyncMock(return_value={})
+        )
+        monkeypatch.setattr(gateway.registry_store, "set_registry", AsyncMock())
+        gw = gateway.OpenAIGateway()
+        try:
+            await gw.refresh_model_registry()
+        finally:
+            await gw.close()
+    finally:
+        await server.close()
+
+    assert max_in_flight == limit

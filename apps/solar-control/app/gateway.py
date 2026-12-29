@@ -34,6 +34,7 @@ from app.services.concurrency_limit import (
 )
 from app.services.host_resolver import (
     HostnameResolver,
+    HostResolverBusyError,
     ResolvedAddress,
     invalidate_host,
     probe_lane_capacity,
@@ -52,6 +53,25 @@ logger = logging.getLogger(__name__)
 # terminal path is covered — including str(e) and Failed to connect ... —
 # while the raised error keeps the full upstream text.
 _MAX_UPSTREAM_ERROR_CHARS = 200
+
+# Registry refreshes poll every disconnected host over HTTP. Bound that
+# fan-out: host_resolver._HTTP_EXECUTOR_WORKERS is sized above this bound plus
+# the /v1/models fan-out concurrency, so registry polls and model fan-out
+# probes cannot push each other onto the resolver's fail-fast busy path.
+_HOST_POLL_CONCURRENCY = 8
+
+
+def _dns_lane_busy(exc: BaseException) -> bool:
+    """True when *exc* is a poll skipped because the HTTP DNS lane was full.
+
+    The resolver fails a lookup fast as busy when its lane is saturated; aiohttp
+    wraps that resolver error in ``ClientConnectorDNSError`` and keeps it on
+    ``os_error``. A skipped lookup says nothing about the host: nothing was
+    resolved and nothing was cached.
+    """
+    return isinstance(exc, aiohttp.ClientConnectorDNSError) and isinstance(
+        exc.os_error, HostResolverBusyError
+    )
 
 
 def _abandon_reason(exc: BaseException | None) -> str:
@@ -473,17 +493,25 @@ class OpenAIGateway:
                             new_model_map[entry.model_alias].append(entry)
 
             if poll_hosts:
+                # One HTTP poll per disconnected host. Bound the fan-out so a
+                # large disconnected fleet cannot occupy more of the shared
+                # HTTP DNS lane than it has room for: the lane is sized above
+                # this bound plus the /v1/models fan-out concurrency.
+                poll_semaphore = asyncio.Semaphore(_HOST_POLL_CONCURRENCY)
 
                 async def poll_host(host):
                     result_entries: list[RegistryEntry] = []
                     try:
                         url = f"{host.url}/instances"
                         headers = {"X-API-Key": host.api_key}
-                        async with self._poll_session.get(
-                            url,
-                            headers=headers,
-                            timeout=aiohttp.ClientTimeout(total=5),
-                        ) as response:
+                        async with (
+                            poll_semaphore,
+                            self._poll_session.get(
+                                url,
+                                headers=headers,
+                                timeout=aiohttp.ClientTimeout(total=5),
+                            ) as response,
+                        ):
                             if response.status == 200:
                                 instances = await response.json()
                                 await host_store.set_host_instances(
@@ -499,7 +527,10 @@ class OpenAIGateway:
                                 for instance in instances:
                                     if instance.get("status") == "running":
                                         entry = RegistryEntry.from_http_instance(
-                                            host.id, host.url, host.api_key, instance
+                                            host.id,
+                                            host.url,
+                                            host.api_key,
+                                            instance,
                                         )
                                         if entry:
                                             result_entries.append(entry)
@@ -508,8 +539,15 @@ class OpenAIGateway:
                                 await host_db.update_host_status(
                                     host.id, HostStatus.ERROR
                                 )
-                    except Exception:  # noqa: BLE001
+                    except Exception as exc:  # noqa: BLE001
                         failed_host_ids.add(host.id)
+                        # A busy HTTP DNS lane is a skipped poll, not a DNS
+                        # failure: nothing was resolved or cached, so keep the
+                        # host's last known status instead of marking a
+                        # resolvable host OFFLINE. failed_host_ids still
+                        # carries its registry entries forward until a poll
+                        # succeeds.
+                        skipped = _dns_lane_busy(exc)
                         cached = await get_host_instances(host.id)
                         if cached:
                             for instance in cached:
@@ -519,6 +557,11 @@ class OpenAIGateway:
                                     )
                                     if entry:
                                         result_entries.append(entry)
+                        elif skipped:
+                            logger.debug(
+                                "Skipped HTTP poll for host %s: DNS lane busy",
+                                host.id,
+                            )
                         else:
                             await host_db.update_host_status(
                                 host.id, HostStatus.OFFLINE

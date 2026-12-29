@@ -43,14 +43,33 @@ logger = logging.getLogger(__name__)
 # registry refreshes. Every lane is bounded: when a lookup's lane is full (both
 # probe lanes, or the HTTP lane) it fails fast as busy instead of queueing
 # behind multi-second getaddrinfo calls.
+# The HTTP lane serves two known concurrency bounds at once: registry polls for
+# disconnected hosts (bounded to gateway._HOST_POLL_CONCURRENCY, 8) and the
+# /v1/models alias fan-out (settings.models_fanout_concurrency, default 8). It
+# admits their sum plus headroom for reconnect posts, so neither workload can
+# push the other onto the fail-fast busy path.
 _EXECUTOR_WORKERS = 8
 _RESERVED_PROBE_WORKERS = 12
-_HTTP_EXECUTOR_WORKERS = 8
+_HTTP_EXECUTOR_WORKERS = 24
 
 
 def probe_lane_capacity() -> int:
     """Concurrent probe lookups the two probe lanes admit together."""
     return _EXECUTOR_WORKERS + _RESERVED_PROBE_WORKERS
+
+
+class HostResolverBusyError(OSError):
+    """A lookup was skipped because its DNS lane was saturated.
+
+    Not a DNS failure: the name was never looked up and nothing was cached, so
+    an HTTP caller can treat the poll as skipped instead of as an unresolvable
+    host.
+    """
+
+    def __init__(self, hostname: str) -> None:
+        message = f"Host DNS lane saturated; lookup skipped: {hostname}"
+        super().__init__(message)
+        self.strerror = message
 
 
 # Repeated health probes and registry polls reuse results for the success TTL;
@@ -368,6 +387,11 @@ def _drop_inflight(
 ) -> None:
     if _inflight.get(key) is task:
         _inflight.pop(key, None)
+    if task.done() and not task.cancelled():
+        # A busy lookup raises inside its task; when the awaiting caller was
+        # cancelled or timed out first nobody else retrieves the exception and
+        # the loop would report it as never retrieved.
+        task.exception()
 
 
 def _prune_cache(now: float) -> None:
@@ -483,7 +507,7 @@ async def _run_lookup(
         if future is None:
             # The lookup's lane is saturated: report busy without queueing
             # behind slow lookups and without caching a negative answer.
-            return None
+            raise HostResolverBusyError(hostname)
         try:
             addresses = await asyncio.wrap_future(future, loop=loop)
         except asyncio.CancelledError:
@@ -493,6 +517,10 @@ async def _run_lookup(
                 # treat it like the submit RuntimeError path above.
                 return None
             raise
+    except HostResolverBusyError:
+        # Busy is not a resolution failure: let the caller decide whether to
+        # skip the probe or report an empty result.
+        raise
     except Exception:  # noqa: BLE001 - resolver failure means unreachable probe
         addresses = None
     # A task replaced by another loop must not overwrite the newer owner's
@@ -508,8 +536,14 @@ async def resolve_host(
     *,
     family: int = 0,
     lane: str = "probe",
+    raise_on_busy: bool = False,
 ) -> list[ResolvedAddress]:
-    """Resolve *hostname* for a probe without using the loop's DNS pool."""
+    """Resolve *hostname* for a probe without using the loop's DNS pool.
+
+    A lookup skipped because its lane was saturated returns an empty list,
+    unless *raise_on_busy* is set: then it raises :class:`HostResolverBusyError`
+    so the caller can tell the skipped lookup from a name that did not resolve.
+    """
     try:
         literal = ipaddress.ip_address(hostname)
     except ValueError:
@@ -571,6 +605,10 @@ async def resolve_host(
         task.add_done_callback(lambda done, key=inflight_key: _drop_inflight(key, done))
     try:
         addresses = await asyncio.shield(task)
+    except HostResolverBusyError:
+        if raise_on_busy:
+            raise
+        return []
     except Exception:  # noqa: BLE001 - keep probe path failure-safe
         return []
     return _with_port(addresses, port)
@@ -585,6 +623,11 @@ class HostnameResolver(AbstractResolver):
     connection attempt would re-resolve through ``loop.getaddrinfo`` on the
     shared libuv pool. The probe path connects those addresses directly via
     ``gateway._connect_scoped_address`` instead.
+
+    A lookup skipped because the HTTP DNS lane is saturated raises
+    :class:`HostResolverBusyError`, not a name-resolution error: the name was
+    never looked up, so the caller can skip the poll instead of treating a
+    resolvable host as unreachable.
     """
 
     async def resolve(
@@ -593,7 +636,13 @@ class HostnameResolver(AbstractResolver):
         port: int = 0,
         family: int = socket.AF_INET,
     ) -> list[ResolveResult]:
-        addresses = await resolve_host(host, port, family=int(family), lane="http")
+        addresses = await resolve_host(
+            host,
+            port,
+            family=int(family),
+            lane="http",
+            raise_on_busy=True,
+        )
         # aiohttp's _convert_hosts_to_addr_infos drops sockaddr[3] and puts the
         # %-suffixed host into a (host, port, 0, 0) tuple; uvloop's uv_ip6_addr
         # rejects that host form, so the connect would fall back to

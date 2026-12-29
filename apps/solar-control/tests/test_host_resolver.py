@@ -8,7 +8,12 @@ import pytest
 from aiohttp.abc import AbstractResolver
 
 from app.services import host_resolver
-from app.services.host_resolver import HostnameResolver, ResolvedAddress, resolve_host
+from app.services.host_resolver import (
+    HostnameResolver,
+    HostResolverBusyError,
+    ResolvedAddress,
+    resolve_host,
+)
 
 
 def _address(ip: str, port: int = 0) -> ResolvedAddress:
@@ -1421,11 +1426,49 @@ async def test_healthy_lookup_completes_when_base_probe_workers_are_blocked(
 
 
 @pytest.mark.anyio
+async def test_hostname_resolver_raises_busy_instead_of_dns_failure_when_lane_full(
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        host_resolver, "_http_active", host_resolver._HTTP_EXECUTOR_WORKERS
+    )
+    resolver = HostnameResolver()
+
+    with pytest.raises(HostResolverBusyError) as exc_info:
+        await resolver.resolve("gpu.dc1.local", 8001)
+
+    assert isinstance(exc_info.value, OSError)
+    assert exc_info.value.errno is None
+    assert exc_info.value.strerror == str(exc_info.value)
+    assert "gpu.dc1.local" in str(exc_info.value)
+    assert "Name or service not known" not in str(exc_info.value)
+    assert ("gpu.dc1.local", socket.AF_INET) not in host_resolver._cache
+
+
+@pytest.mark.anyio
+async def test_resolve_host_raises_busy_only_when_asked(monkeypatch):
+    monkeypatch.setattr(
+        host_resolver, "_http_active", host_resolver._HTTP_EXECUTOR_WORKERS
+    )
+
+    # The probe/default contract is unchanged: a skipped lookup is an empty
+    # result and never a cached negative answer.
+    assert await resolve_host("gpu.dc1.local", 8001, lane="http") == []
+    assert ("gpu.dc1.local", 0) not in host_resolver._cache
+
+    with pytest.raises(HostResolverBusyError):
+        await resolve_host("gpu.dc1.local", 8001, lane="http", raise_on_busy=True)
+    assert ("gpu.dc1.local", 0) not in host_resolver._cache
+
+
+@pytest.mark.anyio
 async def test_hostname_resolver_uses_http_lane(monkeypatch):
     calls = []
 
-    async def spy_resolve(hostname, port, *, family=0, lane="probe"):
-        calls.append((hostname, port, family, lane))
+    async def spy_resolve(
+        hostname, port, *, family=0, lane="probe", raise_on_busy=False
+    ):
+        calls.append((hostname, port, family, lane, raise_on_busy))
         return [_address("10.0.0.7", port)]
 
     monkeypatch.setattr(host_resolver, "resolve_host", spy_resolve)
@@ -1433,7 +1476,7 @@ async def test_hostname_resolver_uses_http_lane(monkeypatch):
 
     records = await resolver.resolve("gpu.dc1.local", 8001, family=socket.AF_INET6)
 
-    assert calls == [("gpu.dc1.local", 8001, socket.AF_INET6, "http")]
+    assert calls == [("gpu.dc1.local", 8001, socket.AF_INET6, "http", True)]
     assert records[0]["host"] == "10.0.0.7"
 
 
