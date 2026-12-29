@@ -59,6 +59,18 @@ def _abandon_reason(exc: BaseException | None) -> str:
     return f"{type(exc).__name__}: {exc}"
 
 
+_WARNED_ADMIT_ALIAS_FAILURE = False
+
+
+def _warn_admit_alias_failure(exc: Exception) -> None:
+    """Log the alias-resolution fail-open path once per process, not per request."""
+    global _WARNED_ADMIT_ALIAS_FAILURE
+    if _WARNED_ADMIT_ALIAS_FAILURE:
+        return
+    _WARNED_ADMIT_ALIAS_FAILURE = True
+    logger.warning("Concurrency admission skipped; alias resolution failed: %s", exc)
+
+
 class SystemOneAssetConflictError(ValueError):
     """A System One asset cannot be translated for a llama.cpp target.
 
@@ -2507,9 +2519,7 @@ class OpenAIGateway:
             else:
                 alias = await self._resolve_model_name(model, model_patterns)
         except Exception as exc:  # noqa: BLE001 - lookup failure skips admission
-            logger.debug(
-                "Concurrency admission skipped; alias resolution failed: %s", exc
-            )
+            _warn_admit_alias_failure(exc)
             return None
         if alias is None:
             return None

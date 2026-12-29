@@ -42,6 +42,7 @@ def _reset_warning_flags(monkeypatch):
     monkeypatch.setattr(concurrency_limit, "_WARNED_RELEASE_FAILURE", False)
     monkeypatch.setattr(concurrency_policy, "_WARNED_FAILURE", False)
     monkeypatch.setattr(concurrency_policy, "_WARNED_CACHE_WRITE_FAILURE", False)
+    monkeypatch.setattr("app.gateway._WARNED_ADMIT_ALIAS_FAILURE", False, raising=False)
     yield
 
 
@@ -743,6 +744,32 @@ class TestGatewayAdmit:
             result = await gateway.admit("core", model_patterns=None, api_key_id="k1")
         assert result is None
         acquire.assert_not_awaited()
+
+    async def test_registry_lookup_failure_warns_once_across_requests(self, caplog):
+        caplog.set_level(logging.WARNING, logger="app.gateway")
+        gateway = OpenAIGateway()
+        acquire = AsyncMock()
+        with (
+            patch(
+                "app.gateway.registry_store.get_registry",
+                AsyncMock(side_effect=RuntimeError("redis down")),
+            ),
+            patch("app.gateway.acquire_lease", acquire),
+        ):
+            first = await gateway.admit("core", model_patterns=None, api_key_id="k1")
+            second = await gateway.admit("wind", model_patterns=None, api_key_id="k2")
+        assert first is None
+        assert second is None
+        acquire.assert_not_awaited()
+        warnings = [
+            record
+            for record in caplog.records
+            if record.levelno == logging.WARNING and record.name == "app.gateway"
+        ]
+        assert len(warnings) == 1
+        message = warnings[0].getMessage()
+        assert "Concurrency admission skipped; alias resolution failed" in message
+        assert "redis down" in message
 
     async def test_virtual_model_is_admitted_under_resolved_target_alias(self):
         gateway = OpenAIGateway()

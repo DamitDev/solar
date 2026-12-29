@@ -102,7 +102,7 @@ Admission is hooked into the gateway at a single point per request, before `requ
 
 - A virtual model name resolves to the first available target alias; if no target is available because of routing reasons, admission is skipped (`null`) and the normal routing error path handles the request.
 - A regular model name uses the same exact-then-prefix registry resolution as placement.
-- If alias resolution fails or finds no alias, admission is skipped so the existing `404`/`503` behavior remains unchanged and no counter is touched.
+- If alias resolution fails or finds no alias, admission is skipped so the existing `404`/`503` behavior remains unchanged and no counter is touched. An alias-resolution failure is logged at warning level once per process, matching the limiter's other fail-open warnings; a missing alias is not a failure and logs nothing.
 
 The admission actor is the API key id. If no API key identity exists, the actor is the shared `anonymous` bucket. The first-request exception described below applies per actor, so concurrent management-key requests share one anonymous actor.
 

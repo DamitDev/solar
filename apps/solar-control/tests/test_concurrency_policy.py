@@ -1,6 +1,7 @@
 """Tests for effective concurrency policy resolution and its Redis cache."""
 
 import json
+import logging
 from contextlib import contextmanager
 from fnmatch import fnmatchcase
 from unittest.mock import AsyncMock, patch
@@ -361,6 +362,28 @@ async def test_redis_failure_fails_open_and_logs_once(monkeypatch):
     key_get.assert_not_awaited()
     group_get.assert_not_awaited()
     assert warning.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_fail_open_warning_records_exception_info(monkeypatch, caplog):
+    monkeypatch.setattr(concurrency_policy, "_WARNED_FAILURE", False)
+    fake = _FakeRedis(fail_get=True)
+    with (
+        patch("app.services.concurrency_policy.redis_client", return_value=fake),
+        caplog.at_level(logging.WARNING, logger="app.services.concurrency_policy"),
+    ):
+        policy = await resolve_policy("key-1", "core")
+
+    assert policy == EffectivePolicy(ideal=None, user_limit=None)
+    records = [
+        record
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+        and record.name == "app.services.concurrency_policy"
+    ]
+    assert len(records) == 1
+    assert "Concurrency policy unavailable" in records[0].getMessage()
+    assert records[0].exc_info is not None
 
 
 @pytest.mark.asyncio

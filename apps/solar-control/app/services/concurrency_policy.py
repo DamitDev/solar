@@ -79,7 +79,9 @@ def _warn_policy_failure(exc: Exception) -> None:
     if _WARNED_FAILURE:
         return
     _WARNED_FAILURE = True
-    logger.warning("Concurrency policy unavailable, allowing requests: %s", exc)
+    logger.warning(
+        "Concurrency policy unavailable, allowing requests: %s", exc, exc_info=exc
+    )
 
 
 def _warn_cache_write_failure(exc: Exception) -> None:
