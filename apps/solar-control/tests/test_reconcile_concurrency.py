@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+from redis.exceptions import TimeoutError as RedisTimeoutError
 from test_reconciliation import (
     _HostStub,
     _make_intent,
@@ -593,6 +594,50 @@ async def test_acquire_timeout_cleans_up_an_applied_key(monkeypatch):
     key = "solar:reconcile:lock:timed-out-acquire"
     with pytest.raises(asyncio.TimeoutError):
         await RedisLease.acquire(key, 0.15)
+    assert client.entries == {}
+    assert client.eval_calls == 1
+
+
+class _ApplyThenRedisTimeoutSetClient:
+    """Redis double that applies SET, then raises redis-py's socket timeout.
+
+    ``redis.exceptions.TimeoutError`` is a ``RedisError``, not the builtin
+    ``TimeoutError`` that ``asyncio.wait_for`` raises.
+    """
+
+    def __init__(self) -> None:
+        self.entries: dict[str, str] = {}
+        self.eval_calls = 0
+
+    async def set(self, key, value, nx=False, px=None):
+        self.entries[key] = value
+        raise RedisTimeoutError("Timeout reading from socket")
+
+    async def get(self, key):
+        return self.entries.get(key)
+
+    async def eval(self, script, numkeys, key, *args):
+        self.eval_calls += 1
+        if script == RELEASE_SCRIPT and self.entries.get(key) == args[0]:
+            del self.entries[key]
+            return 1
+        return 0
+
+
+@pytest.mark.anyio
+async def test_acquire_redis_socket_timeout_cleans_up_an_applied_key(monkeypatch):
+    """A redis-py socket timeout must still compare-delete the applied key.
+
+    The acquire wait_for bound equals socket_timeout (5 s), so redis-py can
+    abort the SET with redis.exceptions.TimeoutError (a RedisError, not
+    asyncio.TimeoutError). The server may already hold our token, so the
+    acquire path must run the compare-delete on that error too.
+    """
+    client = _ApplyThenRedisTimeoutSetClient()
+    monkeypatch.setattr("app.services.reconcile_lease.redis_client", lambda: client)
+    key = "solar:reconcile:lock:redis-timeout-acquire"
+    with pytest.raises(RedisTimeoutError):
+        await RedisLease.acquire(key, 30)
     assert client.entries == {}
     assert client.eval_calls == 1
 

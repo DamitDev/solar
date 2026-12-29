@@ -884,12 +884,98 @@ async def test_migrate_happy_path(source_host, target_host, instance_config):
         assert put_kwargs["json"]["managed_by"] is None
         assert put_kwargs["json"]["intent_id"] is None
 
-        # The owning intent is settled before the destructive steps and
-        # refreshed after the target is created (D-017 duplicate-CREATE
-        # protection — a tick between disown and the target's WS push
-        # would otherwise see a shortfall and race a duplicate CREATE).
-        assert mock_settle.await_count == 2
+        # The owning intent is settled before the destructive steps,
+        # refreshed after the model pull, and refreshed again after the
+        # target is created (D-017 duplicate-CREATE protection — a tick
+        # between disown and the target's WS push would otherwise see a
+        # shortfall and race a duplicate CREATE).
+        assert mock_settle.await_count == 3
         assert all(call.args[0] == "intent-1" for call in mock_settle.call_args_list)
+
+
+@pytest.mark.anyio
+async def test_migrate_refreshes_settle_after_the_model_pull_before_stop(
+    source_host, target_host, instance_config
+):
+    """A slow pull outlasts the pre-migration settle; refresh it before stop.
+
+    The pre-migration settle expires while the target pulls the model
+    (minutes), and with independent intents reconciled concurrently the
+    displaced intent's own task can then see the disowned source as a
+    shortfall and duplicate-CREATE the target (D-017). The refresh must
+    land after ensure_model_on_target and before the source is stopped.
+    """
+    from app.services.reconciliation import reconciler
+
+    events: list[str] = []
+
+    async def record_ensure(*_args, **_kwargs):
+        events.append("ensure_model")
+        return "/models/repo--test--v1", False
+
+    async def record_stop(*_args, **_kwargs):
+        events.append("stop_source")
+        return {"status": "stopped"}
+
+    async def record_settle(intent_id: str, seconds: float) -> None:
+        events.append("settle")
+
+    with (
+        patch("app.services.migration.host_db") as mock_db,
+        patch("app.services.migration.host_store") as mock_store,
+        patch("app.services.migration.check_no_active_training") as mock_train_check,
+        patch("app.services.migration.ensure_model_on_target") as mock_ensure,
+        patch("app.services.migration.stop_source_instance") as mock_stop,
+        patch("app.services.migration.create_instance_on_host") as mock_create,
+        patch("aiohttp.ClientSession.get") as mock_get,
+        patch("aiohttp.ClientSession.put") as mock_put,
+        patch("app.database.intents.intent_db") as mock_intent_db,
+        patch.object(reconciler, "settle_intent", new=record_settle),
+    ):
+        mock_db.get_host = AsyncMock(
+            side_effect=lambda hid: (
+                source_host
+                if hid == "host-src"
+                else target_host if hid == "host-tgt" else None
+            )
+        )
+        mock_store.get_host_instances = AsyncMock(
+            side_effect=lambda hid: [instance_config] if hid == "host-src" else []
+        )
+        mock_store.set_host_instances = AsyncMock()
+        mock_train_check.return_value = None
+        mock_intent_db.get_intent_by_alias = AsyncMock(
+            return_value=SimpleNamespace(id="intent-1")
+        )
+        mock_resp = AsyncMock()
+        mock_resp.status = 200
+        mock_resp.json = AsyncMock(return_value={"disk": {"available_gb": 100.0}})
+        mock_get.return_value.__aenter__.return_value = mock_resp
+        put_resp = AsyncMock()
+        put_resp.status = 200
+        mock_put.return_value.__aenter__.return_value = put_resp
+        mock_ensure.side_effect = record_ensure
+        mock_stop.side_effect = record_stop
+        mock_create.return_value = {
+            "instance": {"id": "new-inst", "status": "stopped"},
+            "message": "created",
+        }
+
+        result = await execute_migration(
+            instance_id="inst-1",
+            source_host_id="host-src",
+            target_host_id="host-tgt",
+        )
+
+    assert result.status == "completed"
+    # Pre-migration settle, refresh after the pull, post-create refresh.
+    assert events == [
+        "settle",
+        "ensure_model",
+        "settle",
+        "stop_source",
+        "settle",
+    ]
 
 
 # ── S-058: gpu_ids on the migration target ─────────────────────────

@@ -141,6 +141,14 @@ class RedisLease:
         except asyncio.TimeoutError:
             await _best_effort_delete_token(client, key, token, timeout_s)
             raise
+        except Exception:
+            # redis-py aborts the SET at its own socket_timeout (equal to the
+            # wait_for bound above) with redis.exceptions.TimeoutError — a
+            # RedisError, not asyncio.TimeoutError. The server may have
+            # applied the SET already, so compare-delete our token before
+            # re-raising so the key cannot outlive the caller.
+            await _best_effort_delete_token(client, key, token, timeout_s)
+            raise
         if not acquired:
             return None
 

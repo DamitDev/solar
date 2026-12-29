@@ -1221,6 +1221,13 @@ async def _execute_migration_impl(
             error=f"Ensure model failed: {e.detail}",
         )
 
+    # Refresh the settle after the (potentially multi-minute) model pull:
+    # the pre-migration window expires while the target pulls, and with
+    # independent intents reconciled concurrently the displaced intent's
+    # own task can otherwise see the disowned source as a shortfall and
+    # duplicate-CREATE the target before the WS push lands (D-017).
+    await _settle_owning_intent(alias)
+
     # ── 6. Stop source instance ─────────────────────────────────
     try:
         await stop_source_instance(source_host, instance_id)
