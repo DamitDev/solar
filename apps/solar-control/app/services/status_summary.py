@@ -34,6 +34,7 @@ from app.database.intents import intent_db
 from app.database.logs import TIMESERIES_BUCKETS, fill_buckets, resolve_bucket
 from app.database.state_history import (
     STATE_RUNNING,
+    STATUS_WINDOW_DAYS,
     StateSample,
     StatusBuckets,
     state_history_db,
@@ -58,7 +59,6 @@ from app.services.virtual_model_contract import enrich_target_status
 
 logger = logging.getLogger(__name__)
 
-WINDOW_DAYS = 90
 BUCKET = "1d"
 # Intent listing page size; far above any realistic number of intents.
 _INTENT_LIMIT = 10_000
@@ -82,7 +82,9 @@ def window_start(now: datetime) -> datetime:
     """Start of the oldest 1d bucket so the window spans exactly 90 buckets."""
     bucket_s = TIMESERIES_BUCKETS[resolve_bucket(now, now, BUCKET)]
     today = int(now.timestamp()) // bucket_s * bucket_s
-    return datetime.fromtimestamp(today - (WINDOW_DAYS - 1) * bucket_s, tz=timezone.utc)
+    return datetime.fromtimestamp(
+        today - (STATUS_WINDOW_DAYS - 1) * bucket_s, tz=timezone.utc
+    )
 
 
 def uptime_series(
@@ -213,11 +215,19 @@ class StatusSummaryService:
             )
 
     async def _refresh(self, generation: int) -> StatusSummary:
-        """Build one shared response and store it if still current."""
+        """Build one shared response and store it if still current.
+
+        The build is bounded by ``status_refresh_timeout_s``: a source that
+        hangs rather than raising (e.g. a DB call with no statement timeout)
+        times out and fails this refresh like any other error, so a stuck
+        build cannot pin the previous payload indefinitely; the next reader
+        retries.
+        """
         now = time.monotonic()
         if self._response is not None and now < self._response_expires_at:
             return self._response
-        result = self._restamp(await self._build())
+        async with asyncio.timeout(settings.status_refresh_timeout_s):
+            result = self._restamp(await self._build())
         if generation == self._generation:
             self._response = result
             self._response_expires_at = (
@@ -249,12 +259,13 @@ class StatusSummaryService:
         shared rebuild and returns the fresh payload, so a regular poll never
         serves the previous poll's data; only readers that arrive while a
         refresh is already in flight are served the previous response with a
-        fresh ``generated_at``. If that awaited rebuild fails, an existing
-        response is still served and logged rather than failing the status
-        page, and the next reader retries. A build that raced an invalidation
-        is returned but not stored. ``generated_at`` is re-stamped on every
-        response because the status page compares message start times against
-        it.
+        fresh ``generated_at``. If that awaited rebuild fails – including a
+        build that runs past ``status_refresh_timeout_s`` and is cancelled –
+        an existing response is still served and logged rather than failing
+        the status page, and the next reader retries. A build that raced an
+        invalidation is returned but not stored. ``generated_at`` is
+        re-stamped on every response because the status page compares message
+        start times against it.
         """
         now = time.monotonic()
         if self._response is not None and now < self._response_expires_at:
@@ -265,6 +276,10 @@ class StatusSummaryService:
             and in_flight is not None
             and not in_flight.done()
         ):
+            # In-flight refreshes are bounded by ``status_refresh_timeout_s``
+            # (see ``_refresh``), so serving the previous response here cannot
+            # pin stale data forever: the task fails at the deadline and the
+            # next reader starts a new one.
             return self._restamp(self._response)
         task = self._ensure_refresh()
         try:
@@ -511,7 +526,7 @@ class StatusSummaryService:
 
         return StatusSummary(
             generated_at=now.isoformat(),
-            window_days=WINDOW_DAYS,
+            window_days=STATUS_WINDOW_DAYS,
             bucket=BUCKET,
             virtual_models=virtual_models,
             aliases=aliases,
@@ -621,46 +636,31 @@ def _combine_target_buckets(
 ) -> Buckets | None:
     """Sum the per-tick buckets of a virtual model's targets per day.
 
-    ``None`` when history is unreadable. When per-instance tick signatures are
-    available, a same-timestamp instance tick reported under two target aliases
-    counts once for the union (with ``up`` from the ``bool_or`` of the matched
-    aliases), matching the legacy ``alias IN (...)`` query; duplicate targets
-    collapse the same way. Plain two-tuple histories (tests/mocks) fall back to
-    summing the unique target aliases.
+    ``None`` when history is unreadable. A same-timestamp instance tick
+    reported under two target aliases counts once for the union (with ``up``
+    from the ``bool_or`` of the matched aliases), matching the legacy
+    ``alias IN (...)`` query; duplicate targets collapse the same way. The
+    per-instance tick signatures are the only source: summing the per-alias
+    buckets would double-count a same-timestamp cross-alias tick.
     """
     if history is None:
         return None
-    signatures = getattr(history, "signatures", None)
-    if signatures is not None:
-        target_set = set(targets)
-        combined: Buckets = {}
-        for (epoch, signature), ticks in signatures.items():
-            states = json.loads(signature)
-            matched = [up for alias, up in states.items() if alias in target_set]
-            if not matched:
-                continue
-            previous = combined.get(epoch)
-            entry = (ticks, ticks if any(matched) else 0)
-            if previous is None:
-                combined[epoch] = entry
-            else:
-                combined[epoch] = (
-                    previous[0] + entry[0],
-                    previous[1] + entry[1],
-                )
-        return combined
-    by_alias = history[0]
-    combined = {}
-    for target in dict.fromkeys(targets):
-        for epoch, (ticks, ticks_up) in by_alias.get(target, {}).items():
-            previous = combined.get(epoch)
-            if previous is None:
-                combined[epoch] = (ticks, ticks_up)
-            else:
-                combined[epoch] = (
-                    previous[0] + ticks,
-                    previous[1] + ticks_up,
-                )
+    target_set = set(targets)
+    combined: Buckets = {}
+    for (epoch, signature), ticks in history.signatures.items():
+        states = json.loads(signature)
+        matched = [up for alias, up in states.items() if alias in target_set]
+        if not matched:
+            continue
+        previous = combined.get(epoch)
+        entry = (ticks, ticks if any(matched) else 0)
+        if previous is None:
+            combined[epoch] = entry
+        else:
+            combined[epoch] = (
+                previous[0] + entry[0],
+                previous[1] + entry[1],
+            )
     return combined
 
 

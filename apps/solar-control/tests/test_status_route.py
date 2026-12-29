@@ -5,6 +5,7 @@ requiring the management key. Data sources are patched so the response shape
 and the auth boundary are pinned without Redis or Postgres.
 """
 
+import json
 from datetime import datetime, timedelta, timezone
 from itertools import pairwise
 from types import SimpleNamespace
@@ -14,6 +15,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.config import settings
+from app.database.state_history import StatusBuckets
 from app.models.gateway import RegistryEntry
 from app.models.intent import IntentPhase
 from app.models.status_message import StatusMessageResponse
@@ -67,6 +69,26 @@ def _day_epoch(days_ago: int) -> int:
     return today - days_ago * 86400
 
 
+def _status_buckets(by_alias, by_instance):
+    """Bundle test alias/instance buckets as the rollup read returns them.
+
+    The response carries per-instance tick signatures too; mirror each
+    per-alias count as one up and one down signature so the virtual-model
+    target union built from them matches the per-alias sums.
+    """
+    signatures = {}
+    for alias, buckets in by_alias.items():
+        for epoch, (ticks, ticks_up) in buckets.items():
+            for up, count in ((True, ticks_up), (False, ticks - ticks_up)):
+                if count:
+                    key = (
+                        epoch,
+                        json.dumps({alias: up}, sort_keys=True, separators=(",", ":")),
+                    )
+                    signatures[key] = signatures.get(key, 0) + count
+    return StatusBuckets(by_alias, by_instance, signatures)
+
+
 def _patched(
     registry,
     *,
@@ -85,7 +107,7 @@ def _patched(
     async def status_buckets(start, end, *, now=None, aliases=None, instance_ids=None):
         assert now == end
         assert start <= end
-        return dict(alias_buckets), dict(instance_buckets)
+        return _status_buckets(dict(alias_buckets), dict(instance_buckets))
 
     cached = cached_instances or {}
     sources = {

@@ -16,11 +16,11 @@ from datetime import datetime, timedelta, timezone
 from app.database.state_history import (
     CLOSE_GRACE_SECONDS,
     DAY_SECONDS,
+    STATUS_WINDOW_DAYS,
     state_history_db,
     utc_day_start,
 )
 from app.redis_state.connection import redis_client
-from app.services.status_summary import WINDOW_DAYS as ROLLUP_WINDOW_DAYS
 
 logger = logging.getLogger(__name__)
 
@@ -61,7 +61,7 @@ class StatusRollup:
         self._task = asyncio.create_task(self._loop())
         logger.info(
             "Status daily rollup started (window=%dd, check=%.0fs)",
-            ROLLUP_WINDOW_DAYS,
+            STATUS_WINDOW_DAYS,
             _CHECK_INTERVAL_SECONDS,
         )
 
@@ -135,7 +135,7 @@ class StatusRollup:
         """
         now = now or datetime.now(timezone.utc)
         today_start = utc_day_start(now)
-        window_start = today_start - timedelta(days=ROLLUP_WINDOW_DAYS - 1)
+        window_start = today_start - timedelta(days=STATUS_WINDOW_DAYS - 1)
         if today_start <= window_start:
             return 0
         markers = await state_history_db.rollup_day_markers(window_start, today_start)

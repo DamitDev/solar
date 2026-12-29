@@ -34,6 +34,9 @@ STATE_OFFLINE = "offline"
 DAY_SECONDS = 86400
 # Let a tick written just before UTC midnight land before closing the day.
 CLOSE_GRACE_SECONDS = 300.0
+# Status page uptime window: today plus the previous 89 closed UTC days. Shared
+# by the read side and the daily rollup materializer.
+STATUS_WINDOW_DAYS = 90
 
 Buckets = dict[int, tuple[int, int]]
 Signatures = dict[tuple[int, str], int]

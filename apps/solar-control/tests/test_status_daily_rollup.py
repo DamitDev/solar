@@ -15,6 +15,7 @@ from sqlalchemy.dialects import postgresql
 
 from app.database.state_history import (
     DAY_SECONDS,
+    STATUS_WINDOW_DAYS,
     StateHistoryDB,
     _merge_windows,
     utc_day_start,
@@ -22,7 +23,6 @@ from app.database.state_history import (
 from app.database.tables import Base
 from app.services import status_rollup as rollup_module
 from app.services.status_rollup import StatusRollup
-from app.services.status_summary import WINDOW_DAYS as STATUS_WINDOW_DAYS
 
 NOW = datetime(2026, 10, 10, 12, 0, tzinfo=timezone.utc)
 TODAY = datetime(2026, 10, 10, tzinfo=timezone.utc)
@@ -268,7 +268,7 @@ def test_migration_downgrade_drops_only_existing_tables():
 
 
 def test_rollup_window_matches_status_summary_window():
-    assert rollup_module.ROLLUP_WINDOW_DAYS == STATUS_WINDOW_DAYS
+    assert rollup_module.STATUS_WINDOW_DAYS == STATUS_WINDOW_DAYS
 
 
 def test_utc_day_start_and_merge_windows(monkeypatch):
@@ -764,7 +764,7 @@ class _FakeDB:
 
 @pytest.mark.asyncio
 async def test_run_once_materializes_only_due_missing_days(monkeypatch):
-    monkeypatch.setattr(rollup_module, "ROLLUP_WINDOW_DAYS", 4)
+    monkeypatch.setattr(rollup_module, "STATUS_WINDOW_DAYS", 4)
     fake = _FakeDB(markers={_day(3)})
     with patch.object(rollup_module, "state_history_db", fake):
         processed = await StatusRollup().run_once(NOW)
@@ -778,7 +778,7 @@ async def test_run_once_materializes_only_due_missing_days(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_run_once_respects_midnight_grace_window(monkeypatch):
-    monkeypatch.setattr(rollup_module, "ROLLUP_WINDOW_DAYS", 3)
+    monkeypatch.setattr(rollup_module, "STATUS_WINDOW_DAYS", 3)
     just_before = TODAY + timedelta(minutes=5) - timedelta(seconds=1)
     fake_before = _FakeDB()
     with patch.object(rollup_module, "state_history_db", fake_before):
@@ -799,7 +799,7 @@ async def test_run_once_respects_midnight_grace_window(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_run_once_never_materializes_current_day(monkeypatch):
-    monkeypatch.setattr(rollup_module, "ROLLUP_WINDOW_DAYS", 2)
+    monkeypatch.setattr(rollup_module, "STATUS_WINDOW_DAYS", 2)
     fake = _FakeDB()
     with patch.object(rollup_module, "state_history_db", fake):
         await StatusRollup().run_once(NOW)
@@ -810,7 +810,7 @@ async def test_run_once_never_materializes_current_day(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_run_once_skips_when_all_days_are_marked(monkeypatch):
-    monkeypatch.setattr(rollup_module, "ROLLUP_WINDOW_DAYS", 4)
+    monkeypatch.setattr(rollup_module, "STATUS_WINDOW_DAYS", 4)
     fake = _FakeDB(markers={_day(3), _day(2), _day(1)})
     with patch.object(rollup_module, "state_history_db", fake):
         processed = await StatusRollup().run_once(NOW)
@@ -820,7 +820,7 @@ async def test_run_once_skips_when_all_days_are_marked(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_run_once_continues_after_one_day_fails(monkeypatch):
-    monkeypatch.setattr(rollup_module, "ROLLUP_WINDOW_DAYS", 4)
+    monkeypatch.setattr(rollup_module, "STATUS_WINDOW_DAYS", 4)
     fake = _FakeDB(markers={_day(3)}, fail_days={_day(2)})
     with patch.object(rollup_module, "state_history_db", fake):
         processed = await StatusRollup().run_once(NOW)

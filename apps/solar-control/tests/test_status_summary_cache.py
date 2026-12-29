@@ -285,6 +285,64 @@ async def test_cold_waiters_share_one_failed_refresh_and_retry_later():
 
 
 @pytest.mark.anyio
+async def test_a_hung_refresh_is_bounded_and_the_next_reader_retries(
+    monkeypatch, caplog
+):
+    """A build that never returns must not pin the stale payload forever."""
+    clock = [100.0]
+    monkeypatch.setattr("app.services.status_summary.time.monotonic", lambda: clock[0])
+    svc = StatusSummaryService()
+    with patch.object(svc, "_build", AsyncMock(return_value=_Payload("old"))):
+        assert (await svc.build()).value == "old"
+    await asyncio.sleep(0)
+
+    clock[0] += 11
+    started = asyncio.Event()
+    never = asyncio.Event()
+    calls = 0
+
+    async def hung() -> _Payload:
+        nonlocal calls
+        calls += 1
+        started.set()
+        await never.wait()
+        return _Payload("hung")
+
+    with (
+        caplog.at_level(logging.WARNING),
+        patch.object(svc, "_build", side_effect=hung),
+    ):
+        reader = asyncio.create_task(svc.build())
+        await started.wait()
+        # Inside the bound the hung refresh behaves as before: other readers
+        # are served the previous payload and no second build starts.
+        assert (await svc.build()).value == "old"
+        assert calls == 1
+
+        # The hung build overruns the bound: it is cancelled, the waiting
+        # reader falls back to the previous payload, and the shared slot is
+        # freed so the next reader starts a fresh refresh.
+        clock[0] += 10_000
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert svc._refresh_task is None
+        assert "Status summary: refresh failed" in caplog.text
+        assert (await reader).value == "old"
+        assert svc._response is not None
+        assert svc._response.value == "old"
+
+    retry = AsyncMock(return_value=_Payload("new"))
+    with patch.object(svc, "_build", retry):
+        fresh = await svc.build()
+    assert fresh.value == "new"
+    assert retry.await_count == 1
+    await asyncio.sleep(0)
+    assert svc._refresh_task is None
+    assert svc._response is not None
+    assert svc._response.value == "new"
+
+
+@pytest.mark.anyio
 async def test_stop_cancels_current_and_detached_refresh_tasks():
     svc = StatusSummaryService()
     first_started = asyncio.Event()

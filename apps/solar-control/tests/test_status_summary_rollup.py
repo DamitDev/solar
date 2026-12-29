@@ -2,6 +2,7 @@
 
 import asyncio
 import copy
+import json
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -10,7 +11,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from app.database.state_history import StateSample
+from app.database.state_history import StateSample, StatusBuckets
 from app.models.gateway import RegistryEntry
 from app.models.intent import IntentPhase
 from app.models.status_message import StatusMessageResponse
@@ -71,6 +72,26 @@ def _day_epoch(days_ago: int) -> int:
     return today - days_ago * 86400
 
 
+def _status_buckets(by_alias, by_instance):
+    """Wire test alias/instance buckets into a ``StatusBuckets`` result.
+
+    The real read carries per-instance tick signatures, which the virtual-model
+    target union is summed from; mirror each per-alias count as one up and one
+    down signature for that alias so the union matches the per-alias sums.
+    """
+    signatures = {}
+    for alias, buckets in by_alias.items():
+        for epoch, (ticks, ticks_up) in buckets.items():
+            for up, count in ((True, ticks_up), (False, ticks - ticks_up)):
+                if count:
+                    key = (
+                        epoch,
+                        json.dumps({alias: up}, sort_keys=True, separators=(",", ":")),
+                    )
+                    signatures[key] = signatures.get(key, 0) + count
+    return StatusBuckets(by_alias, by_instance, signatures)
+
+
 @contextmanager
 def _sources(
     *,
@@ -105,7 +126,7 @@ def _sources(
         buckets_mock = AsyncMock(side_effect=status_buckets_error)
     else:
         buckets_mock = AsyncMock(
-            side_effect=lambda *args, **kwargs: (
+            side_effect=lambda *args, **kwargs: _status_buckets(
                 copy.deepcopy(by_alias),
                 copy.deepcopy(by_instance),
             )
@@ -451,7 +472,7 @@ async def test_failed_history_read_is_not_cached_and_retries(monkeypatch):
         intents=intents,
         status_buckets_effects=[
             RuntimeError("postgres unavailable"),
-            (by_alias, {}),
+            _status_buckets(by_alias, {}),
         ],
     ) as mocks:
         svc = StatusSummaryService()
