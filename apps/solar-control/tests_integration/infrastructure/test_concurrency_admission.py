@@ -138,7 +138,7 @@ async def test_release_deletes_zero_and_ignores_missing_keys(stack):
         await close_redis()
 
 
-async def test_ttl_is_armed_at_key_creation_and_not_rearmed(stack):
+async def test_ttl_refreshes_on_allowed_admission_and_not_on_denied(stack):
     from app.redis_state import close_redis, init_redis, redis_client
     from app.redis_state.concurrency import (
         COUNTER_TTL_S,
@@ -156,20 +156,14 @@ async def test_ttl_is_armed_at_key_creation_and_not_rearmed(stack):
 
         first = await store.try_admit("core", "key-a")
         assert first.allowed is True
-        for key in (model_key, actor_key):
-            ttl = await r.ttl(key)
-            assert COUNTER_TTL_S - 60 <= ttl <= COUNTER_TTL_S
-
         await r.expire(model_key, 30)
         await r.expire(actor_key, 30)
 
-        # A later admission increments the existing keys without re-arming
-        # their TTLs, so a leaked counter is reaped within one TTL of creation.
         second = await store.try_admit("core", "key-a")
         assert second.allowed is True
         for key in (model_key, actor_key):
             ttl = await r.ttl(key)
-            assert 0 < ttl <= 30
+            assert COUNTER_TTL_S - 60 <= ttl <= COUNTER_TTL_S
 
         await r.expire(model_key, 30)
         await r.expire(actor_key, 30)

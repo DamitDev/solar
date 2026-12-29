@@ -5,10 +5,12 @@ alias and the actor bucket for the calling API key (or the shared anonymous
 actor). Admission runs as a single Lua script so two replicas cannot both take
 the same last slot. An actor with zero active calls is still admitted when the
 model is at its ideal load, so a fresh caller is not starved by traffic that is
-already in flight. Each counter key carries a TTL armed when the key is created
-and never re-armed by later admissions, so a crashed replica's leaked admission
-is reaped within at most one TTL of its creation even while the alias keeps
-receiving traffic.
+already in flight. Every admitted request sets both counter keys to expire
+after COUNTER_TTL_S seconds on admission. The TTL is longer than the 1860 s
+audio route timeout so a live request's lease cannot expire mid-flight; it is
+an idle-time backstop, so a leaked counter (a replica crash mid-request or a
+failed release) is reaped once the key receives no admissions for one TTL, and
+while the alias keeps receiving traffic a leaked increment persists.
 """
 
 from dataclasses import dataclass
@@ -19,23 +21,16 @@ MODEL_PREFIX = "solar:concurrency:model:"
 USER_PREFIX = "solar:concurrency:user:"
 ANONYMOUS_ACTOR = "anonymous"
 
-# Armed when a counter key is created, and longer than the 1860 s audio route
-# timeout so the lease of the request that created the key cannot expire
-# mid-flight. The TTL is never re-armed by later admissions, so a leaked
-# counter is reaped within one TTL of its creation even under continuous
-# traffic.
+# Set on both counter keys on every admitted request, and longer than the
+# 1860 s audio route timeout so a live request's lease cannot expire mid-flight.
+# The TTL is an idle-time backstop: a leaked counter (a replica crash
+# mid-request or a failed release) is reaped once the key receives no
+# admissions for one TTL, while a leaked increment persists as long as the
+# alias keeps receiving traffic.
 COUNTER_TTL_S = 3600
 
 REASON_USER_LIMIT = "user_limit"
 REASON_IDEAL = "ideal"
-
-
-@dataclass(frozen=True)
-class AdmissionDecision:
-    """Pure admission result used to mirror the Lua script in Python."""
-
-    allowed: bool
-    reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -50,24 +45,6 @@ class AdmissionResult:
     reason: str | None = None
     model_active: int = 0
     user_active: int = 0
-
-
-def evaluate_admission(
-    model_active: int,
-    user_active: int,
-    ideal: int | None,
-    user_limit: int | None,
-) -> AdmissionDecision:
-    """Apply the user check then the model ideal check.
-
-    ``None`` disables a check. When the model is at or above its ideal, an
-    actor with zero active calls is still admitted (first-request rule).
-    """
-    if user_limit is not None and user_active >= user_limit:
-        return AdmissionDecision(allowed=False, reason=REASON_USER_LIMIT)
-    if ideal is not None and model_active >= ideal and user_active > 0:
-        return AdmissionDecision(allowed=False, reason=REASON_IDEAL)
-    return AdmissionDecision(allowed=True)
 
 
 def _model_key(alias: str) -> str:
@@ -94,13 +71,11 @@ if ideal ~= '' and model_active >= tonumber(ideal) and user_active > 0 then
     return {{0, '{REASON_IDEAL}', model_active, user_active}}
 end
 
+redis.call('incr', KEYS[1])
+redis.call('incr', KEYS[2])
 local ttl = tonumber(ARGV[3])
-if redis.call('incr', KEYS[1]) == 1 then
-    redis.call('expire', KEYS[1], ttl)
-end
-if redis.call('incr', KEYS[2]) == 1 then
-    redis.call('expire', KEYS[2], ttl)
-end
+redis.call('expire', KEYS[1], ttl)
+redis.call('expire', KEYS[2], ttl)
 return {{1, '', model_active, user_active}}
 """
 

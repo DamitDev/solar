@@ -1,6 +1,8 @@
 """Tests for the Redis concurrency admission store.
 
-Pure ``evaluate_admission`` tests cover the policy walk-through and boundaries.
+Pure ``evaluate_admission`` tests cover the policy walk-through and boundaries;
+``AdmissionDecision`` and ``evaluate_admission`` are a test-only mirror of the
+Lua admission rule kept here so the production module holds no unused copy.
 Store tests run against a dict-based fake Redis that records the exact Lua
 script, keys and arguments and mirrors the script's counter semantics; the real
 Lua scripts are exercised against Redis in
@@ -8,6 +10,7 @@ Lua scripts are exercised against Redis in
 """
 
 from collections import defaultdict
+from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from unittest.mock import patch
 
@@ -19,12 +22,38 @@ from app.redis_state.concurrency import (
     ANONYMOUS_ACTOR,
     COUNTER_TTL_S,
     MODEL_PREFIX,
+    REASON_IDEAL,
+    REASON_USER_LIMIT,
     USER_PREFIX,
-    AdmissionDecision,
     AdmissionResult,
     ConcurrencyStore,
-    evaluate_admission,
 )
+
+
+@dataclass(frozen=True)
+class AdmissionDecision:
+    """Pure admission result mirroring the Lua admission rule in Python."""
+
+    allowed: bool
+    reason: str | None = None
+
+
+def evaluate_admission(
+    model_active: int,
+    user_active: int,
+    ideal: int | None,
+    user_limit: int | None,
+) -> AdmissionDecision:
+    """Apply the user check then the model ideal check.
+
+    ``None`` disables a check. When the model is at or above its ideal, an
+    actor with zero active calls is still admitted (first-request rule).
+    """
+    if user_limit is not None and user_active >= user_limit:
+        return AdmissionDecision(allowed=False, reason=REASON_USER_LIMIT)
+    if ideal is not None and model_active >= ideal and user_active > 0:
+        return AdmissionDecision(allowed=False, reason=REASON_IDEAL)
+    return AdmissionDecision(allowed=True)
 
 
 class _FakeRedis:
@@ -54,15 +83,11 @@ class _FakeRedis:
             return [0, "user_limit", model_active, user_active]
         if ideal_raw != "" and model_active >= int(ideal_raw) and user_active > 0:
             return [0, "ideal", model_active, user_active]
-        model_created = model_key not in self.values
-        user_created = user_key not in self.values
         self.values[model_key] = str(model_active + 1)
         self.values[user_key] = str(user_active + 1)
-        # Redis arms the TTL only when the increment creates the key.
-        if model_created:
-            self.ttls[model_key] = int(ttl_raw)
-        if user_created:
-            self.ttls[user_key] = int(ttl_raw)
+        # Every allowed admission arms both TTLs, matching the Lua script.
+        self.ttls[model_key] = int(ttl_raw)
+        self.ttls[user_key] = int(ttl_raw)
         return [1, "", model_active, user_active]
 
     def _release(self, numkeys: int, args: tuple[str, ...]) -> list[object]:
@@ -207,41 +232,74 @@ async def test_store_admit_passes_keys_arguments_and_ttl(fake_redis):
 
 
 @pytest.mark.asyncio
-async def test_store_admit_does_not_rearm_ttl_on_later_admission(fake_redis):
+async def test_store_admit_refreshes_both_ttls_on_allowed_and_not_on_denied(fake_redis):
     store = ConcurrencyStore()
+    model_key = "solar:concurrency:model:core"
+    actor_key = "solar:concurrency:user:core:key-a"
     with _patched(fake_redis):
-        await store.try_admit("core", "key-a")
-        fake_redis.ttls = {
-            "solar:concurrency:model:core": 60,
-            "solar:concurrency:user:core:key-a": 60,
-        }
-        await store.try_admit("core", "key-a")
+        first = await store.try_admit("core", "key-a")
+        assert first.allowed is True
+        # Age both keys so a refreshed TTL is distinct from the creation TTL.
+        fake_redis.ttls = {model_key: 60, actor_key: 60}
 
-    assert fake_redis.values == {
-        "solar:concurrency:model:core": "2",
-        "solar:concurrency:user:core:key-a": "2",
-    }
-    # The TTL is armed when a key is created and never re-armed, so a leaked
-    # counter is reaped within one TTL of its creation.
-    assert fake_redis.ttls == {
-        "solar:concurrency:model:core": 60,
-        "solar:concurrency:user:core:key-a": 60,
-    }
+        second = await store.try_admit("core", "key-a")
+        assert second.allowed is True
+        assert fake_redis.ttls == {model_key: 3600, actor_key: 3600}
+
+        fake_redis.ttls = {model_key: 60, actor_key: 60}
+        denied = await store.try_admit("core", "key-a", ideal=1)
+        assert denied.allowed is False
+        assert denied.reason == "ideal"
+        # A denied admission neither increments nor re-arms the TTLs.
+        assert fake_redis.ttls == {model_key: 60, actor_key: 60}
+
+    assert fake_redis.values == {model_key: "2", actor_key: "2"}
 
 
 @pytest.mark.asyncio
-async def test_store_admit_arms_ttl_only_for_the_newly_created_actor_key(fake_redis):
+async def test_store_walkthrough_ideal_eight_through_admission(fake_redis):
+    """Issue walk-through driven through the store, mirroring the Lua script."""
     store = ConcurrencyStore()
     with _patched(fake_redis):
-        await store.try_admit("core", "key-a")
-        fake_redis.ttls["solar:concurrency:model:core"] = 60
-        await store.try_admit("core", "key-b")
+        for actor in ("u1", "u2", "u3", "u4"):
+            result = await store.try_admit("core", actor, ideal=8)
+            assert result.allowed is True
+            assert result.reason is None
+        assert await store.get_model_active("core") == 4
 
-    assert fake_redis.ttls == {
-        "solar:concurrency:model:core": 60,
-        "solar:concurrency:user:core:key-a": 3600,
-        "solar:concurrency:user:core:key-b": 3600,
-    }
+        for index in range(3):
+            result = await store.try_admit("core", "u5", ideal=8)
+            assert result.allowed is True
+            assert result.model_active == 4 + index
+        assert await store.get_model_active("core") == 7
+        assert await store.get_user_active("core", "u5") == 3
+
+        first = await store.try_admit("core", "u6", ideal=8)
+        second = await store.try_admit("core", "u6", ideal=8)
+        assert first == AdmissionResult(
+            allowed=True, reason=None, model_active=7, user_active=0
+        )
+        assert second == AdmissionResult(
+            allowed=False, reason="ideal", model_active=8, user_active=1
+        )
+
+        seventh = await store.try_admit("core", "u7", ideal=8)
+        assert seventh == AdmissionResult(
+            allowed=True, reason=None, model_active=8, user_active=0
+        )
+        assert await store.get_model_active("core") == 9
+
+        # At 9 active, a zero-active key still gets its first request admitted.
+        zero_active = await store.try_admit("core", "u8", ideal=8)
+        assert zero_active == AdmissionResult(
+            allowed=True, reason=None, model_active=9, user_active=0
+        )
+        # Keys with active calls are denied at or above the ideal.
+        denied_active = await store.try_admit("core", "u7", ideal=8)
+        assert denied_active == AdmissionResult(
+            allowed=False, reason="ideal", model_active=10, user_active=1
+        )
+        assert await store.get_model_active("core") == 10
 
 
 @pytest.mark.asyncio
