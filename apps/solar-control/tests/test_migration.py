@@ -978,6 +978,80 @@ async def test_migrate_refreshes_settle_after_the_model_pull_before_stop(
     ]
 
 
+@pytest.mark.anyio
+async def test_migrate_refuses_a_target_that_starts_draining_during_the_pull(
+    source_host, target_host, instance_config
+):
+    """A target that starts draining mid-pull must not receive the replacement.
+
+    validate_target_fitness checks drain_state before the model pull, which
+    can take half an hour, and target_host was not re-read afterwards — so the
+    source was stopped and disowned and the replacement still landed on a
+    draining host.
+    """
+    from app.services.reconciliation import reconciler
+
+    draining_target = target_host.model_copy(
+        update={"drain_state": DrainState.DRAINING}
+    )
+    target_reads = 0
+
+    async def get_host(hid):
+        nonlocal target_reads
+        if hid == "host-src":
+            return source_host
+        target_reads += 1
+        # First read is the pre-migration lookup; the re-read after the pull
+        # sees the operator's drain request.
+        return target_host if target_reads == 1 else draining_target
+
+    with (
+        patch("app.services.migration.host_db") as mock_db,
+        patch("app.services.migration.host_store") as mock_store,
+        patch("app.services.migration.check_no_active_training") as mock_train_check,
+        patch("app.services.migration.ensure_model_on_target") as mock_ensure,
+        patch("app.services.migration.stop_source_instance") as mock_stop,
+        patch("app.services.migration.disown_source_instance") as mock_disown,
+        patch("app.services.migration.create_instance_on_host") as mock_create,
+        patch("aiohttp.ClientSession.get") as mock_get,
+        patch("app.database.intents.intent_db") as mock_intent_db,
+        patch.object(reconciler, "settle_intent", new=AsyncMock()),
+    ):
+        mock_db.get_host = AsyncMock(side_effect=get_host)
+        mock_store.get_host_instances = AsyncMock(
+            side_effect=lambda hid: [instance_config] if hid == "host-src" else []
+        )
+        mock_store.set_host_instances = AsyncMock()
+        mock_train_check.return_value = None
+        mock_intent_db.get_intent_by_alias = AsyncMock(
+            return_value=SimpleNamespace(id="intent-1")
+        )
+        mock_resp = AsyncMock()
+        mock_resp.status = 200
+        mock_resp.json = AsyncMock(return_value={"disk": {"available_gb": 100.0}})
+        mock_get.return_value.__aenter__.return_value = mock_resp
+        mock_ensure.return_value = ("/models/repo--test--v1", False)
+        mock_create.return_value = {
+            "instance": {"id": "new-inst", "status": "stopped"},
+            "message": "created",
+        }
+
+        with pytest.raises(HTTPException) as exc:
+            await execute_migration(
+                instance_id="inst-1",
+                source_host_id="host-src",
+                target_host_id="host-tgt",
+            )
+
+    assert exc.value.status_code == 422
+    assert "draining" in exc.value.detail
+    # The pull ran, but neither host was touched after the drain appeared.
+    mock_ensure.assert_awaited_once()
+    mock_stop.assert_not_awaited()
+    mock_disown.assert_not_awaited()
+    mock_create.assert_not_awaited()
+
+
 # ── S-058: gpu_ids on the migration target ─────────────────────────
 
 

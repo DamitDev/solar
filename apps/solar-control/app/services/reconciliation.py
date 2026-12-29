@@ -351,7 +351,9 @@ async def _await_action_with_progress(
     :class:`LeaseLostError` so no replica keeps acting after its single-writer
     claim expired. With a claim, losing the instance claim cancels the action
     and raises :class:`ActionDeferred` so it is retried on a later tick without
-    recording a failure.
+    recording a failure. An action that has already finished is never
+    discarded for a loss signalled in the same wake-up: its result is returned
+    and the caller re-checks ownership.
     """
     if lease is None and claim is None:
         return await _await_action_with_progress_inner(coro, action, intent)
@@ -380,6 +382,14 @@ async def _await_action_with_progress(
         done, _pending = await asyncio.wait(
             {action_task, *watch_tasks}, return_when=asyncio.FIRST_COMPLETED
         )
+        # An action that already finished took effect on the host, so its
+        # result wins over a loss signalled in the same wake-up (asyncio.wait
+        # returns every task that completed in the batch) — the same rule as
+        # _run_under_claim_watch. Raising for the loss here would discard a
+        # finished CREATE/MIGRATE and with it the settle window the caller
+        # records before it re-checks ownership.
+        if action_task.done():
+            return action_task.result()
         lease_lost = lease_lost_task is not None and lease_lost_task in done
         claim_lost = claim_lost_task is not None and claim_lost_task in done
         if lease_lost or claim_lost:
@@ -1070,7 +1080,11 @@ class Reconciler:
             result = await _await_action_with_progress(
                 self._act(intent, action), action, intent, lease=lease, claim=claim
             )
-            await self._ensure_lease_owned(lease)
+            # Ownership is re-checked by the callers, after they record the
+            # settle window for a CREATE/MIGRATE (and by _update_status
+            # before any write): the action already took effect on the host,
+            # so a lost lease must not erase the settle the next owner needs
+            # to avoid duplicate-CREATEing the replica.
             return result
         finally:
             if claim_token is not None:
@@ -1110,8 +1124,20 @@ class Reconciler:
             # normal (delete) flow; anything else only refreshes status. The
             # phase is trustworthy here because the intent was just reloaded.
             if _intent_phase(intent) != "deleting":
+                # Status JSON is rebuilt from scratch on every write, so the
+                # in-flight rollout state and the previous error have to be
+                # carried forward explicitly. The settle key is shared, so
+                # this branch also runs on a replica that never saw the
+                # action that set it (a displaced intent settled by another
+                # intent's MIGRATE, or the API migration path): passing
+                # neither would wipe an in-flight strategy_progress and drop
+                # the rollout to the plain diff path.
                 await self._update_status(
-                    intent, await self._observe(intent), lease=lease
+                    intent,
+                    await self._observe(intent),
+                    last_error=_previous_last_error(intent),
+                    strategy_progress=self._get_strategy_progress(intent),
+                    lease=lease,
                 )
                 return
 

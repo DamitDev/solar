@@ -231,6 +231,43 @@ async def check_one_replica_per_host(target_host: Host, alias: str) -> None:
             )
 
 
+def _refuse_draining_target(host: Host) -> None:
+    """Refuse a draining or drained target host (S-043).
+
+    A draining host must not receive new work, wherever the check lands:
+    before the migration or again after the model pull that precedes the
+    destructive steps.
+    """
+    drain_state = getattr(host, "drain_state", None)
+    if drain_state is None:
+        return
+    state_label = getattr(drain_state, "value", drain_state)
+    raise HTTPException(
+        status_code=422,
+        detail=(
+            f"Target host '{host.name}' is {state_label} "
+            "and cannot accept new workloads"
+        ),
+    )
+
+
+async def _recheck_target_not_draining(target_host_id: str, target_host: Host) -> Host:
+    """Re-read *target_host_id* and refuse it if it started draining.
+
+    ``validate_target_fitness`` checks ``drain_state`` before the model pull,
+    which can take up to ``model_pull_timeout_s`` (30 min by default). A host
+    that starts draining during that window must not receive the replacement,
+    so the host is re-read from the DB (where ``drain_state`` lives) and
+    re-checked before the steps that touch either host. Returns the refreshed
+    host, or *target_host* when the row has gone.
+    """
+    refreshed = await host_db.get_host(target_host_id)
+    if refreshed is not None:
+        target_host = refreshed
+    _refuse_draining_target(target_host)
+    return target_host
+
+
 async def validate_target_fitness(
     target_host: Host,
     instance_config: dict[str, Any],
@@ -259,16 +296,7 @@ async def validate_target_fitness(
         )
 
     # Drain check: a draining or drained host must not receive new work.
-    drain_state = getattr(target_host, "drain_state", None)
-    if drain_state is not None:
-        state_label = getattr(drain_state, "value", drain_state)
-        raise HTTPException(
-            status_code=422,
-            detail=(
-                f"Target host '{target_host.name}' is {state_label} "
-                "and cannot accept new workloads"
-            ),
-        )
+    _refuse_draining_target(target_host)
 
     # Production safeguard
     config = instance_config.get("config", instance_config)
@@ -1228,6 +1256,12 @@ async def _execute_migration_impl(
     # duplicate-CREATE the target before the WS push lands (D-017).
     await _settle_owning_intent(alias)
 
+    # The drain check in validate_target_fitness ran before the (potentially
+    # 30-minute) model pull. Re-read the target and refuse it if it started
+    # draining since — past here the source is stopped and disowned, so a
+    # draining target would end up holding the only replica.
+    target_host = await _recheck_target_not_draining(target_host_id, target_host)
+
     # ── 6. Stop source instance ─────────────────────────────────
     try:
         await stop_source_instance(source_host, instance_id)
@@ -1550,6 +1584,11 @@ async def _execute_evacuation_impl(
             status="failed",
             error=f"Ensure model failed: {e.detail}",
         )
+
+    # As in execute_migration: the drain check in validate_target_fitness ran
+    # before the (potentially 30-minute) pull. Re-read the target and refuse
+    # it if it started draining since, before creating the replacement on it.
+    target_host = await _recheck_target_not_draining(target_host_id, target_host)
 
     # ── 6. Create target instance FIRST (create-then-stop) ──────
     # The source is still serving at this point; it only goes down after

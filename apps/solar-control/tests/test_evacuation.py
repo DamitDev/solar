@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fastapi import HTTPException
 
-from app.models import Host, HostStatus
+from app.models import DrainState, Host, HostStatus
 from app.models.migration import MigrationResult
 from app.services.migration import (
     InstanceClaimBusy,
@@ -451,6 +451,50 @@ async def test_evacuate_ensure_model_fails(source_host, target_host, instance_co
 
     assert result.status == "failed"
     assert "Ensure model failed" in result.error
+    mocks["mock_create"].assert_not_called()
+    mocks["mock_stop"].assert_not_called()
+    mocks["mock_delete"].assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_evacuate_refuses_a_target_that_starts_draining_during_the_pull(
+    source_host, target_host, instance_config
+):
+    """A target that starts draining mid-pull must not receive the replacement.
+
+    The drain check in validate_target_fitness runs before the (potentially
+    30-minute) model pull, so the target is re-read and re-checked before the
+    replacement is created on it.
+    """
+    contexts, mocks = _evacuation_contexts(source_host, target_host, instance_config)
+    draining_target = target_host.model_copy(
+        update={"drain_state": DrainState.DRAINING}
+    )
+    target_reads = 0
+
+    async def get_host(hid):
+        nonlocal target_reads
+        if hid == "host-src":
+            return source_host
+        target_reads += 1
+        # First read is the pre-evacuation lookup; the re-read after the pull
+        # sees the operator's drain request.
+        return target_host if target_reads == 1 else draining_target
+
+    mocks["mock_db"].get_host = AsyncMock(side_effect=get_host)
+
+    with pytest.raises(HTTPException) as exc:
+        await _run(
+            contexts,
+            execute_evacuation(
+                instance_id="inst-1",
+                source_host_id="host-src",
+                target_host_id="host-tgt",
+            ),
+        )
+
+    assert exc.value.status_code == 422
+    assert "draining" in exc.value.detail
     mocks["mock_create"].assert_not_called()
     mocks["mock_stop"].assert_not_called()
     mocks["mock_delete"].assert_not_called()

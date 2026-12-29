@@ -31,6 +31,7 @@ from app.models.intent import (
     IntentStatus,
     LastError,
     ReconcileState,
+    StrategyProgress,
 )
 from app.services.reconcile_lease import (
     RELEASE_SCRIPT,
@@ -45,6 +46,7 @@ from app.services.reconciliation import (
     ActionDeferred,
     ActionType,
     Reconciler,
+    _await_action_with_progress,
     _PullState,
 )
 
@@ -999,6 +1001,110 @@ async def test_reconcile_one_settles_after_create_when_lease_is_lost_post_action
     status.assert_not_awaited()
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("replicas", [1, 0])
+async def test_reconcile_one_settles_after_create_when_lease_is_lost_post_action_check(
+    fake_redis, replicas
+):
+    """The settle window is recorded even if the lease is lost inside
+    ``_execute_action``'s post-action ownership check.
+
+    The action already took effect on the host; when the lease is lost right
+    as the action returns, the post-action check raised LeaseLostError before
+    the caller could record the settle window, so the next owner saw a
+    shortfall ahead of the host's WS instances_update and duplicate-CREATEd
+    the replica. Both the main and the delete flow.
+    """
+    reconciler = Reconciler()
+    intent = _make_intent(replicas=replicas)
+    lease = await RedisLease.acquire(_LOCK_KEY, 30, renew_interval_s=60)
+    assert lease is not None
+    action = Action(
+        type=ActionType.CREATE,
+        intent_id=intent.id,
+        alias=intent.alias,
+        host_id="h1",
+        reason="shortfall",
+    )
+    observed = _make_observed()
+
+    async def create_then_lose_lease(_intent, _action):
+        # The create landed on the host; the lease is lost right after the
+        # action returns, before the post-action ownership check.
+        fake_redis.overwrite(_LOCK_KEY, "other-replica")
+        return {"instance_id": "inst-1"}
+
+    try:
+        with (
+            patch.object(reconciler, "_release_finished_reservations", new=AsyncMock()),
+            patch.object(reconciler, "_observe", new=AsyncMock(return_value=observed)),
+            patch.object(reconciler, "_diff", return_value=[action]),
+            patch.object(reconciler, "_act", new=create_then_lose_lease),
+            patch.object(reconciler, "_update_status", new=AsyncMock()) as status,
+            pytest.raises(LeaseLostError),
+        ):
+            await reconciler._reconcile_one(intent, lease=lease)
+    finally:
+        await lease.release()
+
+    assert intent.id in reconciler._settle_until
+    assert reconciler._settle_until[intent.id] > time.monotonic()
+    assert await fake_redis.current_value(f"solar:reconcile:settle:{intent.id}") == "1"
+    status.assert_not_awaited()
+
+
+class _ActionWatchLease:
+    """Lease double for the action watcher's ``asyncio.wait``.
+
+    ``lost`` reports ownership at the upfront check but completes ``wait_lost``
+    at once, so it fires in the same wake-up as an action that returns
+    without suspending. An owned one never completes its wait.
+    """
+
+    key = _LOCK_KEY
+
+    def __init__(self, *, lost: bool) -> None:
+        self._lost = lost
+
+    async def ensure_owned(self) -> bool:
+        return True
+
+    async def wait_lost(self) -> None:
+        if not self._lost:
+            await asyncio.Event().wait()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("lost_on", ["lease", "claim"])
+async def test_finished_action_result_wins_when_a_loss_lands_in_the_same_wait(lost_on):
+    """A finished action's result must beat a loss signalled in the same wait.
+
+    ``asyncio.wait`` hands back every task that completed in the batch, so a
+    lease/claim watcher firing alongside a finished action used to discard the
+    successful result and raise LeaseLostError/ActionDeferred instead — a
+    CREATE/MIGRATE that already took effect on the host then never recorded
+    its settle window. The action's own outcome wins, as in
+    ``_run_under_claim_watch``.
+    """
+    lease = _ActionWatchLease(lost=lost_on == "lease")
+    claim = _ActionWatchLease(lost=lost_on == "claim")
+    action = Action(
+        type=ActionType.STOP,
+        intent_id="intent-001",
+        alias="test-model",
+        host_id="h1",
+    )
+
+    async def quick_action():
+        return {"stopped": "inst-1"}
+
+    result = await _await_action_with_progress(
+        quick_action(), action, _make_intent(), lease=lease, claim=claim
+    )
+
+    assert result == {"stopped": "inst-1"}
+
+
 # ── Step 2: concurrent per-intent scheduler and shared windows ─────────
 
 
@@ -1187,6 +1293,54 @@ async def test_shared_settle_key_skips_diff_with_empty_local_state(fake_redis):
 
     diff.assert_not_called()
     status.assert_awaited_once()
+
+
+@pytest.mark.anyio
+async def test_settle_window_keeps_an_in_flight_strategy_and_prior_error(fake_redis):
+    """The settle branch only refreshes status; it must carry the rollout on.
+
+    Status JSON is rebuilt from scratch on every write, so the settle branch
+    used to rebuild it with strategy_progress=None and last_error=None. The
+    settle key is shared — a displaced intent settled by another intent's
+    MIGRATE is visible here through it — so such a tick wiped an in-flight
+    strategy_progress and dropped the rollout to the plain diff path.
+    """
+    reconciler = Reconciler()
+    intent, prior = _intent_with_prior_error(
+        replicas=1, strategy="rolling", model_source="repo://test:v2"
+    )
+    progress = StrategyProgress(
+        strategy="rolling",
+        target_model_source="repo://test:v2",
+        drifted_instance_ids=["inst-1"],
+        phase="creating_replacement",
+        step="1/2",
+        updated=0,
+        in_progress=1,
+        failed=0,
+        started_at="2026-01-01T00:00:00+00:00",
+        message="Creating replacement",
+    )
+    intent.status.strategy_progress = progress
+    await fake_redis.set(f"solar:reconcile:settle:{intent.id}", "1", px=60000)
+    observed = _make_observed(
+        managed=[_make_managed_instance("inst-1")],
+        gateway_aliases={"test-model"},
+    )
+
+    with (
+        patch.object(reconciler, "_release_finished_reservations", new=AsyncMock()),
+        patch.object(reconciler, "_observe", new=AsyncMock(return_value=observed)),
+        patch.object(reconciler, "_diff", new=Mock()) as diff,
+        patch.object(reconciler, "_update_status", new=AsyncMock()) as status,
+    ):
+        await reconciler._reconcile_one(intent)
+
+    diff.assert_not_called()
+    assert status.await_count == 1
+    kwargs = status.await_args.kwargs
+    assert kwargs.get("strategy_progress") == progress.model_dump()
+    assert kwargs.get("last_error") == prior.model_dump()
 
 
 @pytest.mark.anyio
