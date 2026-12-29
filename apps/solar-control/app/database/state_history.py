@@ -45,10 +45,11 @@ CLOSE_GRACE_SECONDS = 300.0
 # Status page uptime window: today plus the previous 89 closed UTC days. Shared
 # by the read side and the daily rollup materializer.
 STATUS_WINDOW_DAYS = 90
-# Bound on the statements of one closed day's rollup rewrite. The rewrite runs
-# under ``@isolated_db_op`` (a shielded task) and holds the per-day advisory
-# lock, so a query that hangs rather than failing must be cancelled by
-# Postgres instead of holding its pool connection and the lock forever.
+# Bound on the statements of the rollup materializer: one closed day's rewrite
+# and the pass's day-marker read. Both run under ``@isolated_db_op`` (a
+# shielded task), and a rewrite holds the per-day advisory lock, so a query
+# that hangs rather than failing must be cancelled by Postgres instead of
+# holding its pool connection (and the lock) forever.
 MATERIALIZE_STATEMENT_TIMEOUT_SECONDS = 300.0
 
 Buckets = dict[int, tuple[int, int]]
@@ -513,25 +514,32 @@ class StateHistoryDB:
 
     @isolated_db_op
     async def rollup_day_markers(self, start: datetime, end: datetime) -> set[datetime]:
-        """UTC-day starts in ``[start, end)`` whose rollup day is materialized."""
+        """UTC-day starts in ``[start, end)`` whose rollup day is materialized.
+
+        Bounded by a transaction-local ``statement_timeout`` like the day
+        rewrite: the read runs in the materializer's shielded task, so a marker
+        query that hangs rather than failing would otherwise wedge the
+        materializer loop for the life of the process.
+        """
         table = InstanceStateDailyRollupDayRow
         stmt = select(table.bucket_start).where(
             table.bucket_start >= start, table.bucket_start < end
         )
-        async with self._session() as session:
+        async with self._materialize_session() as session:
             result = await session.execute(stmt)
             return {utc_day_start(value) for value in result.scalars()}
 
     @asynccontextmanager
     async def _materialize_session(self):
-        """Session for one closed day's rollup rewrite with a server timeout.
+        """Session for the rollup materializer's statements with a server timeout.
 
-        :meth:`materialize_status_day` runs under ``@isolated_db_op`` (a
-        shielded task): a caller-side ``asyncio.timeout`` cancels only the
-        awaiting coroutine, while the rewrite keeps holding its pool connection
-        and the per-day advisory lock. A transaction-local ``statement_timeout``
-        makes Postgres cancel the stuck statement itself, so the day fails and
-        is retried on the next pass instead of holding the pass forever.
+        :meth:`materialize_status_day` and :meth:`rollup_day_markers` run under
+        ``@isolated_db_op`` (a shielded task): a caller-side ``asyncio.timeout``
+        cancels only the awaiting coroutine, while the statement keeps holding
+        its pool connection and, for a rewrite, the per-day advisory lock. A
+        transaction-local ``statement_timeout`` makes Postgres cancel the stuck
+        statement itself, so the day (or the pass's marker read) fails and is
+        retried on the next pass instead of holding the pass forever.
         """
         timeout_ms = max(1, int(MATERIALIZE_STATEMENT_TIMEOUT_SECONDS * 1000))
         async with self._session() as session:
@@ -844,6 +852,7 @@ class StateHistoryDB:
             sorted(set(instance_ids)) if instance_ids is not None else None
         )
         today_start = utc_day_start(now)
+        closed_start = utc_day_start(start)
         closed_end = min(end, today_start)
         by_alias: dict[str, Buckets] = {}
         by_instance: dict[str, Buckets] = {}
@@ -868,7 +877,7 @@ class StateHistoryDB:
         incomplete = False
         async with self._status_read_session(deadline=deadline) as session:
             closed_days: list[datetime] = []
-            cur = utc_day_start(start)
+            cur = closed_start
             while cur < closed_end:
                 day_end = cur + timedelta(seconds=DAY_SECONDS)
                 if start <= cur and day_end <= closed_end:
@@ -879,7 +888,9 @@ class StateHistoryDB:
             markers: set[datetime] = set()
             if closed_days:
                 if await self._arm_statement_timeout(session, read_deadline):
-                    markers = await self._markers_in_session(session, start, closed_end)
+                    markers = await self._markers_in_session(
+                        session, closed_start, closed_end
+                    )
                 else:
                     incomplete = True
             materialized = [day for day in closed_days if day in markers]

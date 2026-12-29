@@ -16,6 +16,7 @@ from datetime import datetime, timedelta, timezone
 from app.database.state_history import (
     CLOSE_GRACE_SECONDS,
     DAY_SECONDS,
+    MATERIALIZE_STATEMENT_TIMEOUT_SECONDS,
     STATUS_WINDOW_DAYS,
     state_history_db,
     utc_day_start,
@@ -38,8 +39,11 @@ _LOCK_TTL_SECONDS = 600.0
 _MAX_CONCURRENCY = 4
 # One closed day's materialization is a day-wide aggregate plus its rewrite. A
 # day whose query hangs must fail and be retried on the next pass instead of
-# holding its semaphore slot, the whole pass and the Redis lease forever.
-_DAY_TIMEOUT_SECONDS = 300.0
+# holding its semaphore slot, the whole pass and the Redis lease forever. The
+# client bound sits slightly above the session's server-side statement_timeout
+# so a slow day surfaces the Postgres cancellation error instead of a generic
+# client-side timeout racing it.
+_DAY_TIMEOUT_SECONDS = MATERIALIZE_STATEMENT_TIMEOUT_SECONDS + 5.0
 _RELEASE_LOCK_SCRIPT = """
 if redis.call('get', KEYS[1]) == ARGV[1] then
     return redis.call('del', KEYS[1])

@@ -314,6 +314,14 @@ def test_rollup_window_matches_status_summary_window():
     assert rollup_module.STATUS_WINDOW_DAYS == STATUS_WINDOW_DAYS
 
 
+def test_day_timeout_sits_above_the_statement_timeout():
+    """The client bound must not race Postgres' server-side cancellation."""
+    assert (
+        rollup_module._DAY_TIMEOUT_SECONDS
+        > state_history_module.MATERIALIZE_STATEMENT_TIMEOUT_SECONDS
+    )
+
+
 def test_utc_day_start_and_merge_windows(monkeypatch):
     assert utc_day_start(NOW) == TODAY
     # Naive datetimes are treated as UTC, not host-local time. Run the check
@@ -1096,6 +1104,33 @@ async def test_status_buckets_partial_day_uses_clipped_raw_window():
 
 
 @pytest.mark.asyncio
+async def test_status_buckets_reads_day_markers_from_the_day_aligned_start():
+    """The marker read starts at the day containing ``start``.
+
+    Same day-aligned lower bound as the sibling ``list_components``: a
+    mid-day ``start`` must not leave the containing day's marker out of the
+    read's range.
+    """
+    day = _day(3)
+    start = day + timedelta(hours=6)
+    session = _FakeSession([_Result(), _Result(), _Result([_day(2), _day(1)])])
+    with _patched(session):
+        await StateHistoryDB().status_buckets(start, NOW, now=NOW)
+
+    markers_sql = _sql(session.statements[2], literal=True)
+    assert "instance_state_daily_rollup_days.bucket_start >=" in markers_sql
+    assert (
+        "instance_state_daily_rollup_days.bucket_start >= "
+        "'2026-10-07 00:00:00+00:00'" in markers_sql
+    )
+    assert (
+        "instance_state_daily_rollup_days.bucket_start < '2026-10-10 00:00:00+00:00'"
+        in markers_sql
+    )
+    assert "2026-10-07 06:00:00" not in markers_sql
+
+
+@pytest.mark.asyncio
 async def test_status_buckets_empty_for_inverted_window():
     session = _FakeSession()
     with _patched(session):
@@ -1201,10 +1236,28 @@ async def test_delete_rollup_older_than_deletes_rows_and_markers():
 async def test_rollup_day_markers_normalizes_days():
     non_midnight = _day(2) + timedelta(hours=5)
     offset_day = datetime(2026, 10, 9, 23, 0, tzinfo=timezone(timedelta(hours=2)))
-    session = _FakeSession([_Result([non_midnight, offset_day])])
+    session = _FakeSession([_Result(), _Result([non_midnight, offset_day])])
     with _patched(session):
         markers = await StateHistoryDB().rollup_day_markers(_day(3), TODAY)
     assert markers == {_day(2), _day(1)}
+
+
+@pytest.mark.asyncio
+async def test_rollup_day_markers_bounds_its_session_with_a_statement_timeout():
+    """The materializer's marker read is cancelled server-side by Postgres."""
+    session = _FakeSession([_Result(), _Result([])])
+    with _patched(session):
+        markers = await StateHistoryDB().rollup_day_markers(_day(3), TODAY)
+
+    assert markers == set()
+    assert str(session.statements[0]) == (
+        "SELECT set_config('statement_timeout', :timeout, true)"
+    )
+    assert session.params[0] == {
+        "timeout": str(
+            int(state_history_module.MATERIALIZE_STATEMENT_TIMEOUT_SECONDS * 1000)
+        )
+    }
 
 
 @pytest.mark.asyncio
