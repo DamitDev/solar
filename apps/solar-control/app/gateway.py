@@ -35,6 +35,7 @@ from app.services.concurrency_limit import (
 from app.services.host_resolver import (
     HostnameResolver,
     ResolvedAddress,
+    probe_lane_capacity,
     resolve_host,
 )
 from app.services.model_access import filter_aliases_for_patterns
@@ -716,7 +717,10 @@ class OpenAIGateway:
             for inst in inst_list:
                 instances.append((inst.host_id, inst.instance_id, inst.url))
 
-        sem = asyncio.Semaphore(20)
+        # A probe pass may not launch more concurrent lookups than both probe
+        # lanes admit together, or the overflow would hit the fail-fast busy
+        # path.
+        sem = asyncio.Semaphore(probe_lane_capacity())
 
         async def _probe_one(host_id: str, instance_id: str, url: str) -> None:
             async with sem:

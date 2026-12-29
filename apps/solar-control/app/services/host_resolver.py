@@ -22,6 +22,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 from aiohttp.abc import AbstractResolver, ResolveResult
@@ -30,8 +31,9 @@ logger = logging.getLogger(__name__)
 
 # Large enough for a fleet's distinct probe hostnames, small enough that a DNS
 # outage cannot create unbounded threads. Probe lookups overflow into the
-# reserved probe lane once the base executor is occupied; the two probe lanes
-# together admit the 20 concurrent lookups a gateway probe pass can launch, so
+# reserved probe lane once the base executor is occupied; together the two
+# probe lanes admit probe_lane_capacity() concurrent lookups, the width of a
+# gateway probe pass (which sizes its pass semaphore from that capacity), so
 # slow hostnames cannot push a healthy lookup into the fail-fast busy path.
 # Gateway HTTP polling uses its own lane so probe DNS saturation cannot delay
 # registry refreshes. When both probe lanes are full a new lookup fails fast as
@@ -39,6 +41,12 @@ logger = logging.getLogger(__name__)
 _EXECUTOR_WORKERS = 8
 _RESERVED_PROBE_WORKERS = 12
 _HTTP_EXECUTOR_WORKERS = 8
+
+
+def probe_lane_capacity() -> int:
+    """Concurrent probe lookups the two probe lanes admit together."""
+    return _EXECUTOR_WORKERS + _RESERVED_PROBE_WORKERS
+
 
 # Repeated health probes and registry polls reuse results for the success TTL;
 # failures get a shorter TTL so a recovered host is re-tried promptly.
@@ -93,8 +101,13 @@ _http_executor: ThreadPoolExecutor | None = None
 _executor_lock = threading.Lock()
 _probe_primary_active = 0
 _probe_primary_lock = threading.Lock()
+# Slot charges belong to the executors they were reserved on. Each shutdown
+# resets the counters and bumps the lane generation, so a late done-callback
+# from a lookup on a discarded executor cannot decrement the fresh counters.
+_probe_primary_generation = 0
 _probe_reserve_active = 0
 _probe_reserve_lock = threading.Lock()
+_probe_reserve_generation = 0
 _next_prune_at = 0.0
 
 
@@ -134,34 +147,46 @@ def _get_http_executor() -> ThreadPoolExecutor:
     return _http_executor
 
 
-def _reserve_probe_primary_slot() -> bool:
+def _reserve_probe_primary_slot() -> int | None:
+    """Reserve a base probe worker, returning the lane generation charged.
+
+    ``None`` means the lane is full.
+    """
     global _probe_primary_active
     with _probe_primary_lock:
         if _probe_primary_active < _EXECUTOR_WORKERS:
             _probe_primary_active += 1
-            return True
-    return False
+            return _probe_primary_generation
+    return None
 
 
-def _release_probe_primary_slot() -> None:
+def _release_probe_primary_slot(generation: int) -> None:
     global _probe_primary_active
     with _probe_primary_lock:
+        if generation != _probe_primary_generation:
+            return
         if _probe_primary_active > 0:
             _probe_primary_active -= 1
 
 
-def _reserve_probe_reserve_slot() -> bool:
+def _reserve_probe_reserve_slot() -> int | None:
+    """Reserve a reserved probe worker, returning the lane generation charged.
+
+    ``None`` means the lane is full.
+    """
     global _probe_reserve_active
     with _probe_reserve_lock:
         if _probe_reserve_active < _RESERVED_PROBE_WORKERS:
             _probe_reserve_active += 1
-            return True
-    return False
+            return _probe_reserve_generation
+    return None
 
 
-def _release_probe_reserve_slot() -> None:
+def _release_probe_reserve_slot(generation: int) -> None:
     global _probe_reserve_active
     with _probe_reserve_lock:
+        if generation != _probe_reserve_generation:
+            return
         if _probe_reserve_active > 0:
             _probe_reserve_active -= 1
 
@@ -174,12 +199,12 @@ def _submit_lookup(
     release = None
     if lane == "http":
         executor = _get_http_executor()
-    elif _reserve_probe_primary_slot():
+    elif (primary_generation := _reserve_probe_primary_slot()) is not None:
         executor = _get_executor()
-        release = _release_probe_primary_slot
-    elif _reserve_probe_reserve_slot():
+        release = partial(_release_probe_primary_slot, primary_generation)
+    elif (reserve_generation := _reserve_probe_reserve_slot()) is not None:
         executor = _get_reserve_executor()
-        release = _release_probe_reserve_slot
+        release = partial(_release_probe_reserve_slot, reserve_generation)
     else:
         # Both probe lanes are saturated: fail fast and let the caller report
         # busy instead of queueing unbounded behind slow lookups.
@@ -202,11 +227,24 @@ def _submit_lookup(
 def shutdown_host_resolver() -> None:
     """Release the shared resolver executors, cancelling queued lookups."""
     global _executor, _reserve_executor, _http_executor
+    global _probe_primary_active, _probe_primary_generation
+    global _probe_reserve_active, _probe_reserve_generation
     with _executor_lock:
         executors = [_executor, _reserve_executor, _http_executor]
         _executor = None
         _reserve_executor = None
         _http_executor = None
+        # Slot charges belong to the executors they were reserved on: drop
+        # them with the executors so a lookup right after shutdown does not
+        # fail fast as busy against fresh lanes, and bump the lane generation
+        # so late done-callbacks from the discarded executors cannot decrement
+        # the fresh counters.
+        with _probe_primary_lock:
+            _probe_primary_active = 0
+            _probe_primary_generation += 1
+        with _probe_reserve_lock:
+            _probe_reserve_active = 0
+            _probe_reserve_generation += 1
     for executor in executors:
         if executor is not None:
             executor.shutdown(wait=False, cancel_futures=True)

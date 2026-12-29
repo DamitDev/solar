@@ -1434,10 +1434,11 @@ def test_submit_lookup_logs_debug_when_probe_lanes_are_saturated(monkeypatch, ca
 
 @pytest.mark.anyio
 async def test_probe_lanes_admit_a_full_probe_pass(monkeypatch):
-    # _probe_all_instances_once runs asyncio.Semaphore(20): a pass can have up
-    # to 20 concurrent lookups, and both probe lanes together must admit that
-    # many before the fail-fast busy path engages.
-    probe_pass_width = 20
+    # _probe_all_instances_once sizes its probe-pass semaphore from
+    # host_resolver.probe_lane_capacity(): a pass can have up to that many
+    # concurrent lookups, and both probe lanes together must admit them all
+    # before the fail-fast busy path engages.
+    probe_pass_width = host_resolver.probe_lane_capacity()
     release = threading.Event()
     started: list[str] = []
     started_lock = threading.Lock()
@@ -1477,3 +1478,73 @@ async def test_probe_lanes_admit_a_full_probe_pass(monkeypatch):
         assert host_resolver._probe_primary_active == 0
         assert host_resolver._probe_reserve_active == 0
         await _wait_for_inflight_cleanup()
+
+
+@pytest.mark.anyio
+async def test_shutdown_host_resolver_drops_probe_lane_slot_charges(monkeypatch):
+    capacity = host_resolver._EXECUTOR_WORKERS + host_resolver._RESERVED_PROBE_WORKERS
+    old_release = threading.Event()
+    fresh_release = threading.Event()
+    started: list[str] = []
+    started_lock = threading.Lock()
+
+    def lookup(hostname, family):
+        if hostname.startswith("fresh."):
+            fresh_release.wait(timeout=10.0)
+            return (_address("10.0.0.7"),)
+        with started_lock:
+            started.append(hostname)
+        old_release.wait(timeout=10.0)
+        return None
+
+    monkeypatch.setattr(host_resolver, "_lookup_sync", lookup)
+    old_tasks = [
+        asyncio.create_task(resolve_host(f"slow-{index}.dc1.local", 8001))
+        for index in range(capacity)
+    ]
+    fresh_task: asyncio.Task | None = None
+    try:
+        for _ in range(500):
+            with started_lock:
+                if len(started) == capacity:
+                    break
+            await asyncio.sleep(0.01)
+        with started_lock:
+            assert len(started) == capacity
+        assert host_resolver._probe_primary_active == host_resolver._EXECUTOR_WORKERS
+        assert (
+            host_resolver._probe_reserve_active == host_resolver._RESERVED_PROBE_WORKERS
+        )
+
+        host_resolver.shutdown_host_resolver()
+
+        assert host_resolver._probe_primary_active == 0
+        assert host_resolver._probe_reserve_active == 0
+
+        # A lookup arriving right after shutdown must run on the fresh lanes
+        # instead of failing fast as busy against the discarded executors'
+        # charges.
+        fresh_task = asyncio.create_task(resolve_host("fresh.dc1.local", 8001))
+        for _ in range(500):
+            if host_resolver._probe_primary_active == 1:
+                break
+            await asyncio.sleep(0.01)
+        assert host_resolver._probe_primary_active == 1
+
+        # Late done-callbacks from the lookups on the discarded executors must
+        # not decrement the fresh lane's charge.
+        old_release.set()
+        await asyncio.gather(*old_tasks)
+        assert host_resolver._probe_primary_active == 1
+        assert host_resolver._probe_reserve_active == 0
+
+        fresh_release.set()
+        fresh_result = await asyncio.wait_for(fresh_task, timeout=2.0)
+        assert fresh_result[0].sockaddr == ("10.0.0.7", 8001)
+        assert host_resolver._probe_primary_active == 0
+    finally:
+        old_release.set()
+        fresh_release.set()
+        if fresh_task is not None:
+            await _finish_test_tasks(fresh_task)
+        await _finish_test_tasks(*old_tasks)

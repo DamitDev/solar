@@ -651,6 +651,47 @@ async def test_probe_all_instances_marks_healthy_while_slow_probe_in_flight(
 
 
 @pytest.mark.anyio
+async def test_probe_pass_semaphore_is_sized_from_resolver_probe_lane_capacity(
+    monkeypatch,
+):
+    """A probe pass may launch no more lookups than both probe lanes admit."""
+    monkeypatch.setattr(host_resolver, "_EXECUTOR_WORKERS", 1)
+    monkeypatch.setattr(host_resolver, "_RESERVED_PROBE_WORKERS", 1)
+    entries = {
+        f"model-{index}": [
+            RegistryEntry(
+                host_id=f"host-{index}",
+                instance_id=f"inst-{index}",
+                url=f"http://probe-{index}.dc1.local:8001",
+                api_key="key",
+                model_alias=f"model-{index}",
+            )
+        ]
+        for index in range(3)
+    }
+    monkeypatch.setattr(
+        gateway.registry_store, "get_registry", AsyncMock(return_value=entries)
+    )
+    running = 0
+    peak = 0
+
+    async def fake_connect_ok(self, url):
+        nonlocal running, peak
+        running += 1
+        peak = max(peak, running)
+        await asyncio.sleep(0.01)
+        running -= 1
+        return False
+
+    monkeypatch.setattr(gateway.OpenAIGateway, "_tcp_connect_ok", fake_connect_ok)
+
+    await gateway.OpenAIGateway()._probe_all_instances_once()
+
+    # The two probe lanes hold one lookup each under the patched workers.
+    assert peak == 2
+
+
+@pytest.mark.anyio
 async def test_poll_session_uses_isolated_hostname_resolver():
     gw = gateway.OpenAIGateway()
     try:
