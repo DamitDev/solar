@@ -12,6 +12,7 @@ import pytest
 from sqlalchemy.dialects import postgresql
 
 from app.config import settings
+from app.database import state_history as state_history_module
 from app.database.state_history import StateHistoryDB, StateSample
 from app.database.tables import Base
 
@@ -118,17 +119,27 @@ async def test_insert_batch_empty_is_a_noop():
 
 
 @pytest.mark.asyncio
-async def test_list_components_selects_distinct_aliases_only():
-    """Only the alias is selected: no per-instance distinct work is needed."""
+async def test_list_components_reads_rollup_days_and_only_todays_raw_window():
+    """Closed days come from the rollup, not a 90-day raw DISTINCT scan."""
     session = _FakeSession(["core", "wind"])
     with _patched(session):
         out = await StateHistoryDB().list_components(NOW - timedelta(days=90), NOW)
 
     assert out == ["core", "wind"]
     sql = _sql(session.statements[1])
-    assert "SELECT DISTINCT instance_state_history.alias" in sql
+    # Closed days: the distinct aliases of the daily rollup rows in the window.
+    assert "instance_state_daily_rollup.alias" in sql
+    assert (
+        "instance_state_daily_rollup.bucket_start >= '2026-07-23 00:00:00+00:00'" in sql
+    )
+    assert (
+        "instance_state_daily_rollup.bucket_start < '2026-10-21 00:00:00+00:00'" in sql
+    )
+    # Only the still-open current UTC day is scanned from raw history.
+    assert "instance_state_history.sampled_at >= '2026-10-21 00:00:00+00:00'" in sql
+    assert "instance_state_history.sampled_at < '2026-10-21 12:00:00+00:00'" in sql
     assert "instance_id" not in sql
-    assert "ORDER BY instance_state_history.alias" in sql
+    assert "ORDER BY alias" in sql
 
 
 @pytest.mark.asyncio
@@ -144,3 +155,27 @@ async def test_list_components_bounds_its_session_with_a_statement_timeout():
     assert session.params[0] == {
         "timeout": str(int(settings.status_refresh_timeout_s * 1000))
     }
+
+
+@pytest.mark.asyncio
+async def test_list_components_arms_its_session_against_the_callers_deadline(
+    monkeypatch,
+):
+    """The shielded fallback gets only the budget the refresh has left."""
+    session = _FakeSession(["core"])
+    ticks = iter([100.0])
+    monkeypatch.setattr(
+        state_history_module,
+        "time",
+        SimpleNamespace(monotonic=lambda: next(ticks)),
+        raising=False,
+    )
+    with _patched(session):
+        await StateHistoryDB().list_components(
+            NOW - timedelta(days=90), NOW, deadline=140.0
+        )
+
+    assert str(session.statements[0]) == (
+        "SELECT set_config('statement_timeout', :timeout, true)"
+    )
+    assert session.params[0] == {"timeout": str(int(40.0 * 1000))}

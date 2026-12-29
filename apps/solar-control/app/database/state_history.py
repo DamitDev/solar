@@ -21,6 +21,7 @@ from sqlalchemy import (
     or_,
     select,
     text,
+    union,
 )
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
@@ -64,6 +65,13 @@ class StatusBuckets(tuple):
     ``bool_or`` query. In a component-filtered read ``by_instance`` and
     ``signatures`` follow the filter's rows; see
     :meth:`StateHistoryDB.status_buckets`.
+
+    ``incomplete`` is ``True`` when the read could not cover the whole window:
+    a raw day whose read failed (a statement timeout included) or a statement
+    skipped because the refresh budget was spent. Such a day is absent from
+    the buckets, and an absent day renders as a confident outage, so a caller
+    must treat an incomplete result as unreadable history (empty series,
+    unknown uptime) instead of trusting its gaps.
     """
 
     def __new__(
@@ -71,9 +79,12 @@ class StatusBuckets(tuple):
         by_alias: dict[str, Buckets],
         by_instance: dict[str, Buckets],
         signatures: Signatures,
+        *,
+        incomplete: bool = False,
     ) -> Self:
         instance = super().__new__(cls, (by_alias, by_instance))
         instance.signatures = signatures
+        instance.incomplete = incomplete
         return instance
 
 
@@ -358,20 +369,35 @@ class StateHistoryDB:
             )
 
     @isolated_db_op
-    async def list_components(self, start: datetime, end: datetime) -> list[str]:
-        """Distinct aliases sampled in the window, sorted.
+    async def list_components(
+        self, start: datetime, end: datetime, *, deadline: float | None = None
+    ) -> list[str]:
+        """Distinct aliases present in the window, sorted.
 
-        Only the alias is selected: the one caller groups its rows per alias, so
-        the per-instance distinct work would be discarded.
+        Closed days come from the daily rollup rows, like the rest of the
+        status read: only the still-open current UTC day is scanned from raw
+        history, so this fallback no longer aggregates 90 days of raw samples.
+        Only the alias is selected: the one caller groups its rows per alias,
+        so the per-instance distinct work would be discarded.
+
+        ``deadline`` is the ``time.monotonic()`` instant the triggering status
+        refresh must be done by; the statement is bounded by the budget left
+        until then instead of a fresh ``status_refresh_timeout_s`` (see
+        :meth:`_status_read_session`).
         """
+        rollup = InstanceStateDailyRollupRow
         table = InstanceStateHistoryRow
-        stmt = (
-            select(table.alias)
-            .where(table.sampled_at >= start, table.sampled_at < end)
-            .distinct()
-            .order_by(table.alias)
+        today_start = utc_day_start(end)
+        rollup_aliases = select(rollup.alias).where(
+            rollup.bucket_start >= utc_day_start(start),
+            rollup.bucket_start < today_start,
         )
-        async with self._status_read_session() as session:
+        raw_aliases = select(table.alias).where(
+            table.sampled_at >= max(today_start, start),
+            table.sampled_at < end,
+        )
+        stmt = union(rollup_aliases, raw_aliases).order_by(literal_column("alias"))
+        async with self._status_read_session(deadline=deadline) as session:
             result = await session.execute(stmt)
             return list(result.scalars())
 
@@ -704,19 +730,22 @@ class StateHistoryDB:
         Materialized closed days come from the daily rollup tables; missing
         closed days and the still-open current UTC day are computed exactly
         from raw history with the same per-tick collapse. Each raw window is
-        read by its own statement inside a savepoint: a day whose read fails
-        (a statement timeout included) is dropped on its own instead of
-        blanking every history and uptime percentage. Every statement the read
-        issues (the day markers, the rollup reads and each raw window) re-arms
-        the transaction-local ``statement_timeout`` to the budget that remains,
-        and none is issued once that budget is spent. ``deadline`` is the
+        read by its own statement inside a savepoint, so a day whose read fails
+        (a statement timeout included) does not abort the rest of the read; the
+        day is dropped from the buckets and the result is flagged
+        ``incomplete``, because an absent day would otherwise render as a
+        confident outage instead of unknown. Every statement the read issues
+        (the day markers, the rollup reads and each raw window) re-arms the
+        transaction-local ``statement_timeout`` to the budget that remains, and
+        none is issued once that budget is spent; a statement skipped that way
+        flags the result ``incomplete`` too. ``deadline`` is the
         ``time.monotonic()`` instant the read must be done by: the status
         refresh passes its own refresh deadline, so the budget is what the
         refresh has left rather than a fresh ``status_refresh_timeout_s``
         measured from the moment this read starts. Without it the read bounds
         itself with a fresh ``status_refresh_timeout_s``. Returns sparse
         ``(by_alias, by_instance)`` maps keyed by bucket epoch seconds, plus
-        ``signatures`` on the returned :class:`StatusBuckets`.
+        ``signatures`` and ``incomplete`` on the returned :class:`StatusBuckets`.
 
         A same-timestamp instance tick reported under conflicting aliases
         collapses once for ``by_instance`` and for alias unions (virtual-model
@@ -762,6 +791,11 @@ class StateHistoryDB:
             if deadline is None
             else deadline
         )
+        # Set once any part of the window is left unread: a raw day whose read
+        # failed, or a statement skipped because the refresh budget was spent.
+        # Those days are absent from the buckets below, and an absent day
+        # renders as a confident outage, so the result must say so.
+        incomplete = False
         async with self._status_read_session(deadline=deadline) as session:
             closed_days: list[datetime] = []
             cur = utc_day_start(start)
@@ -773,10 +807,11 @@ class StateHistoryDB:
                     raw_windows.append((max(cur, start), min(day_end, closed_end)))
                 cur = day_end
             markers: set[datetime] = set()
-            if closed_days and await self._arm_statement_timeout(
-                session, read_deadline
-            ):
-                markers = await self._markers_in_session(session, start, closed_end)
+            if closed_days:
+                if await self._arm_statement_timeout(session, read_deadline):
+                    markers = await self._markers_in_session(session, start, closed_end)
+                else:
+                    incomplete = True
             materialized = [day for day in closed_days if day in markers]
             missing = [day for day in closed_days if day not in markers]
             if materialized:
@@ -790,6 +825,8 @@ class StateHistoryDB:
                     rollup_rows = await self._rollup_rows_in_session(
                         session, materialized, **rollup_kwargs
                     )
+                else:
+                    incomplete = True
                 for (
                     alias,
                     _instance_id,
@@ -803,6 +840,8 @@ class StateHistoryDB:
                     signature_rows = await self._rollup_signature_rows_in_session(
                         session, materialized, **rollup_kwargs
                     )
+                else:
+                    incomplete = True
                 for epoch, instance_id, signature, ticks in signature_rows:
                     states = _filter_signature(
                         _states_from_signature(signature),
@@ -844,6 +883,7 @@ class StateHistoryDB:
                             "refresh budget spent",
                             window[0].isoformat(),
                         )
+                        incomplete = True
                         break
                     try:
                         async with session.begin_nested():
@@ -861,12 +901,19 @@ class StateHistoryDB:
                             window[1].isoformat(),
                             exc_info=True,
                         )
+                        incomplete = True
                         continue
                     _merge_into(by_alias, raw_alias)
                     _merge_into(by_instance, raw_instance)
                     for key, ticks in raw_signatures.items():
                         signatures[key] = signatures.get(key, 0) + ticks
-        return StatusBuckets(by_alias, by_instance, signatures)
+        if incomplete:
+            logger.warning(
+                "Status history: status buckets read is incomplete for %s..%s",
+                start.isoformat(),
+                end.isoformat(),
+            )
+        return StatusBuckets(by_alias, by_instance, signatures, incomplete=incomplete)
 
 
 state_history_db = StateHistoryDB()

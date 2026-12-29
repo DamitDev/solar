@@ -621,6 +621,7 @@ async def test_status_buckets_reads_rollup_and_raw_only_for_current_day():
     by_alias, by_instance = result
 
     expected = {epoch1: (10, 9), epoch2: (10, 10), today_epoch: (5, 5)}
+    assert result.incomplete is False
     assert by_alias == {"core": expected}
     assert by_instance == {"i1": expected}
     assert result.signatures == {
@@ -820,10 +821,13 @@ async def test_status_buckets_drops_only_the_raw_day_that_times_out():
         timeout_fragment="sampled_at >= '2026-10-07 00:00:00",
     )
     with _patched(session):
-        by_alias, _ = await StateHistoryDB().status_buckets(missing_day, NOW, now=NOW)
+        result = await StateHistoryDB().status_buckets(missing_day, NOW, now=NOW)
+    by_alias, _ = result
 
-    # The timed-out day is dropped on its own: the materialized days and the
-    # current day still render instead of the whole history blanking.
+    # The timed-out day is dropped from the buckets, the materialized days and
+    # the current day still come back, and the result is flagged incomplete so
+    # no caller renders the absent day as a 0% outage.
+    assert result.incomplete is True
     assert by_alias == {
         "core": {
             int(day_b.timestamp()): (10, 9),
@@ -861,6 +865,7 @@ async def test_status_buckets_stops_raw_fallback_when_refresh_budget_is_spent(
         result = await StateHistoryDB().status_buckets(day1, NOW, now=NOW)
 
     assert result == ({}, {})
+    assert result.incomplete is True
     # No statement is issued once the refresh budget is already spent, the
     # day markers read included: only the session's own statement_timeout
     # arming runs.
@@ -887,6 +892,7 @@ async def test_status_buckets_stops_rollup_and_raw_reads_when_budget_is_spent(
         result = await StateHistoryDB().status_buckets(day1, NOW, now=NOW)
 
     assert result == ({}, {})
+    assert result.incomplete is True
     # The session's statement_timeout arming, the arming and read of the day
     # markers: the rollup reads and the current-day raw window are skipped
     # once the budget is spent.
@@ -1089,6 +1095,7 @@ async def test_status_buckets_arms_statements_against_the_callers_deadline(
         )
 
     assert result == ({}, {})
+    assert result.incomplete is False
     timeouts = [
         params["timeout"]
         for stmt, params in zip(session.statements, session.params)

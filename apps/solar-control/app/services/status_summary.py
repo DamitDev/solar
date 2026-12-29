@@ -316,11 +316,19 @@ class StatusSummaryService:
             update={"generated_at": datetime.now(timezone.utc).isoformat()}
         )
 
-    async def _cached(self, key: Any, loader: Callable[[], Awaitable[Any]]) -> Any:
+    async def _cached(
+        self,
+        key: Any,
+        loader: Callable[[], Awaitable[Any]],
+        *,
+        cache_if: Callable[[Any], bool] | None = None,
+    ) -> Any:
         """Reuse a history aggregation for ``status_history_cache_ttl_s``.
 
         Every key owns its deadline; a slow query must not shorten the window
-        of the aggregations already cached.
+        of the aggregations already cached. ``cache_if`` lets the caller keep a
+        degraded value out of the cache (an incomplete history read), so the
+        next build loads again instead of reusing it for the whole TTL.
         """
         now = time.monotonic()
         # Prune expired entries so superseded component-set snapshots do not
@@ -335,10 +343,11 @@ class StatusSummaryService:
         if entry is not None:
             return entry[1]
         value = await loader()
-        self._cache[key] = (
-            time.monotonic() + settings.status_history_cache_ttl_s,
-            value,
-        )
+        if cache_if is None or cache_if(value):
+            self._cache[key] = (
+                time.monotonic() + settings.status_history_cache_ttl_s,
+                value,
+            )
         return value
 
     async def _history_buckets(
@@ -358,9 +367,13 @@ class StatusSummaryService:
         from the materialized rollup table, not from cross-key cache reuse.
         History has one Postgres dependency, so a failed read blanks histories
         and uptime percentages for every component while live availability
-        stays intact; the degraded response can be cached for its TTL like any
-        other payload. ``deadline`` is the refresh deadline the read is bounded
-        by (see :meth:`_refresh`). ``None`` when history is unreadable.
+        stays intact. A read that came back incomplete – a raw day Postgres
+        could not read, a statement skipped once the refresh budget was spent –
+        blanks the histories the same way and is not cached: its absent days
+        would otherwise render as confident outages instead of unknown, and the
+        next build retries the read. ``deadline`` is the refresh deadline the
+        read is bounded by (see :meth:`_refresh`). ``None`` when history is
+        unreadable.
         """
         key = (
             "status_buckets",
@@ -369,7 +382,7 @@ class StatusSummaryService:
             tuple(sorted(instance_ids)),
         )
         try:
-            return await self._cached(
+            history = await self._cached(
                 key,
                 lambda: state_history_db.status_buckets(
                     start,
@@ -379,10 +392,20 @@ class StatusSummaryService:
                     instance_ids=instance_ids,
                     deadline=deadline,
                 ),
+                cache_if=lambda result: not result.incomplete,
             )
         except Exception:
             logger.warning("Status summary: uptime history read failed", exc_info=True)
             return None
+        if history.incomplete:
+            logger.warning(
+                "Status summary: uptime history read incomplete for %s..%s; "
+                "history treated as unreadable",
+                start.isoformat(),
+                end.isoformat(),
+            )
+            return None
+        return history
 
     async def _registry(self) -> dict[str, list[RegistryEntry]] | None:
         """Live registry, ``None`` when Redis cannot be read."""
@@ -413,12 +436,18 @@ class StatusSummaryService:
             return {}
         return {intent.alias: intent.status.phase.value for intent in intents}
 
-    async def _components(self, start: datetime, end: datetime) -> list[str] | None:
-        """Aliases sampled in the window, ``None`` when unreadable."""
+    async def _components(
+        self, start: datetime, end: datetime, *, deadline: float
+    ) -> list[str] | None:
+        """Aliases sampled in the window, ``None`` when unreadable.
+
+        ``deadline`` is the refresh deadline the shielded read is armed
+        against (see :meth:`_refresh`), like the history read.
+        """
         try:
             return await self._cached(
                 ("components", start),
-                lambda: state_history_db.list_components(start, end),
+                lambda: state_history_db.list_components(start, end, deadline=deadline),
             )
         except Exception:
             logger.warning(
@@ -477,7 +506,9 @@ class StatusSummaryService:
         else:
             # Only this fallback needs the history aliases: the live path would
             # discard the query.
-            alias_names |= set(await self._components(start, now) or [])
+            alias_names |= set(
+                await self._components(start, now, deadline=deadline) or []
+            )
         alias_names = sorted(alias_names)
         live_by_id: dict[str, StateSample] = {
             sample.instance_id: sample for sample in live or []

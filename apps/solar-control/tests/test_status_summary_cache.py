@@ -663,6 +663,25 @@ async def test_cached_prunes_expired_entries(monkeypatch):
 
 
 @pytest.mark.anyio
+async def test_cached_keeps_a_value_the_caller_rejects_out_of_the_cache(monkeypatch):
+    """A degraded value is returned but not stored, so the next call reloads."""
+    clock = [100.0]
+    monkeypatch.setattr("app.services.status_summary.time.monotonic", lambda: clock[0])
+    svc = StatusSummaryService()
+    loader = AsyncMock(side_effect=["degraded", "good"])
+
+    def cache_if(value: str) -> bool:
+        return value != "degraded"
+
+    assert await svc._cached("key", loader, cache_if=cache_if) == "degraded"
+    assert "key" not in svc._cache
+
+    assert await svc._cached("key", loader, cache_if=cache_if) == "good"
+    assert "key" in svc._cache
+    assert loader.await_count == 2
+
+
+@pytest.mark.anyio
 async def test_cached_keys_own_their_deadline(monkeypatch):
     clock = [100.0]
     monkeypatch.setattr("app.services.status_summary.time.monotonic", lambda: clock[0])

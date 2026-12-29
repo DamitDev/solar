@@ -471,6 +471,66 @@ async def test_history_failure_degrades_all_histories_but_keeps_live_state():
 
 
 @pytest.mark.anyio
+async def test_incomplete_history_read_blanks_histories_and_is_not_cached(monkeypatch):
+    """A read that missed a day must not paint that day as a confident outage."""
+    clock = [100.0]
+    monkeypatch.setattr("app.services.status_summary.time.monotonic", lambda: clock[0])
+    today = _day_epoch(0)
+    closed = _day_epoch(1)
+    registry = {"core": [_entry("h1", "i1", "core")]}
+    live = [_sample("core", "i1")]
+    intents = [_intent("core")]
+    by_alias = {"core": {closed: (10, 10), today: (10, 10)}}
+    degraded = _status_buckets(by_alias, {})
+    degraded.incomplete = True  # a raw day's read failed
+    complete = _status_buckets(by_alias, {})
+
+    with _sources(
+        registry=registry,
+        live=live,
+        intents=intents,
+        status_buckets_effects=[degraded, complete],
+    ) as mocks:
+        svc = StatusSummaryService()
+        first = await svc.build()
+
+        # The absent day would render as a 0% bar and drag uptime_pct down;
+        # an incomplete read is unknown history instead.
+        assert first.aliases[0].history == []
+        assert first.aliases[0].uptime_pct is None
+        assert mocks.buckets.await_count == 1
+        assert not [key for key in svc._cache if key[0] == "status_buckets"]
+
+        clock[0] += 11
+        second = await _build_after_expiry(svc)
+
+        assert mocks.buckets.await_count == 2
+        assert second.aliases[0].history[-1].uptime == pytest.approx(1.0)
+        assert second.aliases[0].uptime_pct == 100.0
+
+
+@pytest.mark.anyio
+async def test_components_fallback_is_armed_against_the_remaining_refresh_budget(
+    monkeypatch,
+):
+    """The registry-unreadable fallback read gets the refresh deadline too."""
+    clock = [100.0]
+    monkeypatch.setattr("app.services.status_summary.time.monotonic", lambda: clock[0])
+    today = _day_epoch(0)
+    with _sources(
+        components=["core"],
+        live_error=RuntimeError("redis unavailable"),
+        by_alias={"core": {today: (10, 10)}},
+    ) as mocks:
+        await StatusSummaryService().build()
+
+    assert mocks.components.await_count == 1
+    assert mocks.components.await_args.kwargs.get("deadline") == pytest.approx(
+        100.0 + settings.status_refresh_timeout_s
+    )
+
+
+@pytest.mark.anyio
 async def test_empty_status_skips_history_query():
     with _sources(vms=[_vm("empty", [])]) as mocks:
         svc = StatusSummaryService()
