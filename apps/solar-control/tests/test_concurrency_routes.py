@@ -33,10 +33,10 @@ ROUTE_CASES = [
 ]
 
 
-def _client() -> TestClient:
+def _client(*, raise_server_exceptions: bool = True) -> TestClient:
     from app.main import app
 
-    return TestClient(app)
+    return TestClient(app, raise_server_exceptions=raise_server_exceptions)
 
 
 def _group(name: str = "team-a", limits=None, group_id: str = GROUP_ID):
@@ -50,6 +50,12 @@ def _ideal(alias: str = "core", ideal: int = 8):
 @pytest.fixture
 def client():
     return _client()
+
+
+@pytest.fixture
+def error_client():
+    """Client that returns a 500 response instead of raising server errors."""
+    return _client(raise_server_exceptions=False)
 
 
 @pytest.fixture(autouse=True)
@@ -372,6 +378,49 @@ class TestIdealRoutes:
         delete.assert_not_awaited()
         invalidation.assert_not_awaited()
 
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "/api/concurrency/ideals/owner%2Frepo%3Atag",
+            "/api/concurrency/ideals/owner/repo%3Atag",
+        ],
+    )
+    def test_slash_alias_round_trip(self, client, invalidation, path):
+        """A merged ``owner/repo:tag`` alias can be saved, listed and deleted."""
+        alias = "owner/repo:tag"
+        stored: dict[str, ConcurrencyIdeal] = {}
+
+        async def upsert(key: str, value: int) -> ConcurrencyIdeal:
+            stored[key] = _ideal(key, value)
+            return stored[key]
+
+        async def list_all() -> list[ConcurrencyIdeal]:
+            return list(stored.values())
+
+        async def delete(key: str) -> bool:
+            return stored.pop(key, None) is not None
+
+        with (
+            patch(f"{IDEAL_DB}.upsert", new=AsyncMock(side_effect=upsert)),
+            patch(f"{IDEAL_DB}.list_all", new=AsyncMock(side_effect=list_all)),
+            patch(f"{IDEAL_DB}.delete", new=AsyncMock(side_effect=delete)),
+        ):
+            put_response = client.put(path, json={"ideal": 4}, headers=MANAGEMENT_KEY)
+            listed = client.get("/api/concurrency/ideals", headers=MANAGEMENT_KEY)
+            delete_response = client.delete(path, headers=MANAGEMENT_KEY)
+
+        assert put_response.status_code == 200
+        assert put_response.json()["alias"] == alias
+        assert put_response.json()["ideal"] == 4
+        assert listed.status_code == 200
+        assert [(item["alias"], item["ideal"]) for item in listed.json()] == [
+            (alias, 4)
+        ]
+        assert delete_response.status_code == 200
+        assert delete_response.json()["alias"] == alias
+        assert stored == {}
+        assert invalidation.await_count == 2
+
 
 class TestLoadRoute:
     def test_load_merges_sources_and_sorts(self, client, invalidation):
@@ -476,6 +525,69 @@ class TestLoadRoute:
         warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
         assert len(warnings) == 1
         assert "Concurrency load: failed to read active counters" in (
+            warnings[0].getMessage()
+        )
+        invalidation.assert_not_awaited()
+
+    def test_load_degrades_ideal_list_error(self, error_client, invalidation, caplog):
+        caplog.set_level(logging.WARNING, logger="app.routes.management.concurrency")
+        with (
+            patch(
+                f"{STORE}.list_model_active",
+                new=AsyncMock(return_value={"core": 2}),
+            ),
+            patch(
+                f"{IDEAL_DB}.list_all",
+                new=AsyncMock(side_effect=RuntimeError("ideals down")),
+            ),
+            patch(
+                f"{GROUP_DB}.list_all",
+                new=AsyncMock(return_value=[_group("team-a", {"wind": 5})]),
+            ),
+            patch(f"{REGISTRY}.get_registry", new=AsyncMock(return_value={})),
+        ):
+            response = error_client.get("/api/concurrency/load", headers=MANAGEMENT_KEY)
+
+        assert response.status_code == 200
+        assert response.json()["models"] == [
+            {"alias": "core", "active": 2, "ideal": None},
+            {"alias": "wind", "active": 0, "ideal": None},
+        ]
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1
+        assert "Concurrency load: failed to read ideals" in warnings[0].getMessage()
+        invalidation.assert_not_awaited()
+
+    def test_load_degrades_group_list_error(self, error_client, invalidation, caplog):
+        caplog.set_level(logging.WARNING, logger="app.routes.management.concurrency")
+        with (
+            patch(
+                f"{STORE}.list_model_active",
+                new=AsyncMock(return_value={"core": 2}),
+            ),
+            patch(
+                f"{IDEAL_DB}.list_all",
+                new=AsyncMock(return_value=[_ideal("core", 8)]),
+            ),
+            patch(
+                f"{GROUP_DB}.list_all",
+                new=AsyncMock(side_effect=RuntimeError("groups down")),
+            ),
+            patch(
+                f"{REGISTRY}.get_registry",
+                new=AsyncMock(return_value={"gamma": [object()]}),
+            ),
+        ):
+            response = error_client.get("/api/concurrency/load", headers=MANAGEMENT_KEY)
+
+        assert response.status_code == 200
+        assert response.json()["models"] == [
+            {"alias": "core", "active": 2, "ideal": 8},
+            {"alias": "gamma", "active": 0, "ideal": None},
+        ]
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1
+        assert "Concurrency load: failed to read group limits" in (
             warnings[0].getMessage()
         )
         invalidation.assert_not_awaited()

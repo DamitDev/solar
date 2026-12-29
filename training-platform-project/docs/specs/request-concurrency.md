@@ -203,8 +203,8 @@ All concurrency management routes live under the existing management API router 
 | Method | Path | Behavior |
 |---|---|---|
 | `GET` | `/api/concurrency/ideals` | List configured ideals. |
-| `PUT` | `/api/concurrency/ideals/{alias}` | Upsert a positive ideal for a URL-decoded trimmed alias; `422` invalid alias or ideal. Colon-containing aliases are URL-encoded by clients. |
-| `DELETE` | `/api/concurrency/ideals/{alias}` | Delete an ideal; `404` when missing; returns `{"message": ..., "alias": ...}`. |
+| `PUT` | `/api/concurrency/ideals/{alias:path}` | Upsert a positive ideal for a URL-decoded trimmed alias; the path converter accepts aliases containing slashes, such as a merged `owner/repo:tag` name; `422` invalid alias or ideal. Colon-containing aliases are URL-encoded by clients. |
+| `DELETE` | `/api/concurrency/ideals/{alias:path}` | Delete an ideal; `404` when missing; returns `{"message": ..., "alias": ...}`. |
 
 ### 6.3 Live load
 
@@ -226,7 +226,7 @@ The model list is the sorted union of:
 - aliases referenced in any group limits map;
 - aliases present in the live routing registry with at least one instance.
 
-`active` defaults to 0 when no counter exists and `ideal` is `null` when no ideal is configured. Registry lookups degrade to an empty set with a warning on failure, so configured data still renders when the registry is unavailable.
+`active` defaults to 0 when no counter exists and `ideal` is `null` when no ideal is configured. Every source lookup degrades independently on failure: active counters and ideals fall back to empty maps, registry and group-limit reads fall back to empty sets, each with a warning naming the source, so the remaining sources still render when one of them is unavailable.
 
 ### 6.4 API key fields
 

@@ -9,8 +9,8 @@ DELETE /api/concurrency/groups/{group_id}
 
 Ideals:
 GET    /api/concurrency/ideals
-PUT    /api/concurrency/ideals/{alias}
-DELETE /api/concurrency/ideals/{alias}
+PUT    /api/concurrency/ideals/{alias:path}
+DELETE /api/concurrency/ideals/{alias:path}
 
 Load:
 GET    /api/concurrency/load
@@ -185,7 +185,7 @@ async def list_concurrency_ideals() -> list[ConcurrencyIdeal]:
     return await concurrency_ideal_db.list_all()
 
 
-@router.put("/ideals/{alias}", response_model=ConcurrencyIdeal)
+@router.put("/ideals/{alias:path}", response_model=ConcurrencyIdeal)
 async def upsert_concurrency_ideal(
     alias: str, body: ConcurrencyIdealUpsert
 ) -> ConcurrencyIdeal:
@@ -195,7 +195,7 @@ async def upsert_concurrency_ideal(
     return ideal
 
 
-@router.delete("/ideals/{alias}")
+@router.delete("/ideals/{alias:path}")
 async def delete_concurrency_ideal(alias: str) -> dict:
     normalized = _require_alias(alias)
     if not await concurrency_ideal_db.delete(normalized):
@@ -221,15 +221,33 @@ async def _model_active() -> dict[str, int]:
         return {}
 
 
+async def _ideal_map() -> dict[str, int]:
+    try:
+        return {
+            ideal.alias: ideal.ideal for ideal in await concurrency_ideal_db.list_all()
+        }
+    except Exception as exc:  # noqa: BLE001 - degraded page must still render
+        logger.warning("Concurrency load: failed to read ideals: %s", exc)
+        return {}
+
+
+async def _group_aliases() -> set[str]:
+    try:
+        groups = await concurrency_group_db.list_all()
+    except Exception as exc:  # noqa: BLE001 - degraded page must still render
+        logger.warning("Concurrency load: failed to read group limits: %s", exc)
+        return set()
+    aliases: set[str] = set()
+    for group in groups:
+        aliases.update(group.limits)
+    return aliases
+
+
 @router.get("/load", response_model=ConcurrencyLoadResponse)
 async def get_concurrency_load() -> ConcurrencyLoadResponse:
     active = await _model_active()
-    ideals = {
-        ideal.alias: ideal.ideal for ideal in await concurrency_ideal_db.list_all()
-    }
-    group_aliases: set[str] = set()
-    for group in await concurrency_group_db.list_all():
-        group_aliases.update(group.limits)
+    ideals = await _ideal_map()
+    group_aliases = await _group_aliases()
     registry_aliases = await _registry_aliases()
     aliases = set(active) | set(ideals) | group_aliases | registry_aliases
     return ConcurrencyLoadResponse(
