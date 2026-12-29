@@ -517,7 +517,15 @@ async def resolve_host(
 
 
 class HostnameResolver(AbstractResolver):
-    """aiohttp resolver backed by the shared host probe resolver and cache."""
+    """aiohttp resolver backed by the shared host probe resolver and cache.
+
+    Scoped IPv6 addresses are never handed to aiohttp: its connector rebuilds
+    every record as a ``(host, port, 0, 0)`` sockaddr, dropping the scope id,
+    and uvloop's ``uv_ip6_addr`` rejects the ``fe80::1%1`` host form, so the
+    connection attempt would re-resolve through ``loop.getaddrinfo`` on the
+    shared libuv pool. The probe path connects those addresses directly via
+    ``gateway._connect_scoped_address`` instead.
+    """
 
     async def resolve(
         self,
@@ -526,11 +534,14 @@ class HostnameResolver(AbstractResolver):
         family: int = socket.AF_INET,
     ) -> list[ResolveResult]:
         addresses = await resolve_host(host, port, family=int(family), lane="http")
-        if not addresses:
-            error = OSError(f"Name or service not known: {host}")
-            error.strerror = error.args[0]
-            raise error
-        return [
+        # aiohttp's _convert_hosts_to_addr_infos drops sockaddr[3] and puts the
+        # %-suffixed host into a (host, port, 0, 0) tuple; uvloop's uv_ip6_addr
+        # rejects that host form, so the connect would fall back to
+        # loop.getaddrinfo on the shared libuv pool this resolver exists to
+        # keep free. Drop scoped addresses from the records aiohttp sees - the
+        # shared cache keeps them for the probe path, which connects them
+        # directly - and report the name unresolvable if nothing else is left.
+        records = [
             ResolveResult(
                 hostname=host,
                 host=address.connect_host,
@@ -540,7 +551,17 @@ class HostnameResolver(AbstractResolver):
                 flags=0,
             )
             for address in addresses
+            if "%" not in address.connect_host
         ]
+        if not records:
+            if addresses:
+                message = f"Scoped IPv6 address cannot be polled over HTTP: {host}"
+            else:
+                message = f"Name or service not known: {host}"
+            error = OSError(message)
+            error.strerror = message
+            raise error
+        return records
 
     async def close(self) -> None:
         # The executor and cache are module-level and shared with the health

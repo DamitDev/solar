@@ -972,7 +972,14 @@ async def test_hostname_resolver_returns_record_per_address(monkeypatch):
 
 
 @pytest.mark.anyio
-async def test_hostname_resolver_preserves_scoped_ipv6_zone(monkeypatch):
+async def test_hostname_resolver_refuses_scoped_ipv6_address(monkeypatch):
+    """A %-suffixed host must not reach aiohttp's connector.
+
+    aiohttp rebuilds every record as a ``(host, port, 0, 0)`` sockaddr,
+    dropping the scope id, and uvloop's ``uv_ip6_addr`` rejects the
+    ``fe80::1%1`` host form, so the connect would re-resolve through
+    ``loop.getaddrinfo`` on the shared libuv pool.
+    """
     scoped = ResolvedAddress(
         family=socket.AF_INET6,
         socktype=socket.SOCK_STREAM,
@@ -984,17 +991,60 @@ async def test_hostname_resolver_preserves_scoped_ipv6_zone(monkeypatch):
     )
     resolver = HostnameResolver()
 
-    records = await resolver.resolve("scoped.dc1.local", 8001, family=socket.AF_INET6)
+    with pytest.raises(OSError) as exc_info:
+        await resolver.resolve("scoped.dc1.local", 8001, family=socket.AF_INET6)
+
+    assert str(exc_info.value) == (
+        "Scoped IPv6 address cannot be polled over HTTP: scoped.dc1.local"
+    )
+    assert exc_info.value.strerror == str(exc_info.value)
+    assert exc_info.value.errno is None
+
+
+@pytest.mark.anyio
+async def test_hostname_resolver_drops_scoped_address_but_keeps_global_ones(
+    monkeypatch,
+):
+    scoped = ResolvedAddress(
+        family=socket.AF_INET6,
+        socktype=socket.SOCK_STREAM,
+        proto=socket.IPPROTO_TCP,
+        sockaddr=("fe80::1", 0, 0, 1),
+    )
+    global_address = ResolvedAddress(
+        family=socket.AF_INET6,
+        socktype=socket.SOCK_STREAM,
+        proto=socket.IPPROTO_TCP,
+        sockaddr=("2001:db8::1", 0, 0, 0),
+    )
+    monkeypatch.setattr(
+        host_resolver,
+        "_lookup_sync",
+        lambda hostname, family: (scoped, global_address),
+    )
+    resolver = HostnameResolver()
+
+    records = await resolver.resolve("multi6.dc1.local", 8001, family=socket.AF_INET6)
 
     assert records == [
         {
-            "hostname": "scoped.dc1.local",
-            "host": "fe80::1%1",
+            "hostname": "multi6.dc1.local",
+            "host": "2001:db8::1",
             "port": 8001,
             "family": socket.AF_INET6,
             "proto": socket.IPPROTO_TCP,
             "flags": 0,
         }
+    ]
+    # The shared cache keeps the scoped address for the probe path.
+    assert host_resolver._cache[("multi6.dc1.local", socket.AF_INET6)][1] == (
+        scoped,
+        global_address,
+    )
+    direct = await resolve_host("multi6.dc1.local", 8002, family=socket.AF_INET6)
+    assert [address.sockaddr for address in direct] == [
+        ("fe80::1", 8002, 0, 1),
+        ("2001:db8::1", 8002, 0, 0),
     ]
 
 
