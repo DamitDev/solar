@@ -1601,7 +1601,11 @@ class OpenAIGateway:
         return virtuals
 
     async def _resolve_virtual(
-        self, model: str, model_patterns: list[str] | None
+        self,
+        model: str,
+        model_patterns: list[str] | None,
+        *,
+        cheap_registry: bool = False,
     ) -> tuple[str | None, dict[str, str], VirtualModelContract | None]:
         """Pre-resolution for virtual models (S-060).
 
@@ -1618,6 +1622,10 @@ class OpenAIGateway:
         Virtuals honor endpoint model scoping: when patterns are set and the
         virtual name does not match, it is treated as unknown so a scoped
         endpoint cannot reach it by any spelling.
+
+        With ``cheap_registry`` (admission path) target instances and aliases
+        are fetched with targeted HKEYS/HGET lookups instead of loading the
+        whole registry; resolution semantics are unchanged.
 
         Returns ``(target_alias, reasons, contract)``; ``target_alias`` is
         None when the name is not a virtual model (normal registry flow) or
@@ -1636,10 +1644,13 @@ class OpenAIGateway:
         if not vm.targets:
             return None, {"<none>": "no targets configured"}, vm.contract
 
-        registry = await registry_store.get_registry()
+        registry = {} if cheap_registry else await registry_store.get_registry()
         reasons: dict[str, str] = {}
         for target in vm.targets:
-            instances = registry.get(target)
+            if cheap_registry:
+                instances = await registry_store.get_instances_for_model(target)
+            else:
+                instances = registry.get(target)
             if not instances:
                 reasons[target] = "unavailable"
                 continue
@@ -1662,7 +1673,11 @@ class OpenAIGateway:
             # virtual name is the scope boundary, so endpoints may bind to a
             # virtual whose targets rotate outside their glob scope. The
             # contract rides along as a per-instance candidate filter.
-            resolved = await self._resolve_model_name(target, None)
+            resolved = await (
+                self._resolve_model_name_for_admission(target, None)
+                if cheap_registry
+                else self._resolve_model_name(target, None)
+            )
             if resolved is None:
                 reasons[target] = "unavailable"
                 continue
@@ -1746,6 +1761,29 @@ class OpenAIGateway:
         matching = [m for m in registry if m.startswith(model) and registry[m]]
         if matching:
             return min(matching)
+        return None
+
+    async def _resolve_model_name_for_admission(
+        self, model: str, model_patterns: list[str] | None = None
+    ) -> str | None:
+        """Resolve an alias for admission with targeted registry lookups.
+
+        Same exact-then-prefix semantics as ``_resolve_model_name`` — a name
+        matches only when it has at least one instance, and prefix matches
+        pick the lexicographically smallest non-empty alias — without the
+        full HGETALL plus validation of every registry entry on the hot path.
+        """
+        names = await registry_store.get_all_model_names()
+        if model_patterns is not None:
+            names = filter_aliases_for_patterns(model_patterns, names)
+        if model in names and await registry_store.get_instances_for_model(model):
+            return model
+        matching = sorted(
+            name for name in names if name.startswith(model) and name != model
+        )
+        for candidate in matching:
+            if await registry_store.get_instances_for_model(candidate):
+                return candidate
         return None
 
     def _parse_model_size(self, alias: str) -> float | None:
@@ -2508,16 +2546,20 @@ class OpenAIGateway:
             virtuals = await self._get_virtuals()
             if any(vm.name == model for vm in virtuals):
                 virtual_target, virtual_reasons, _ = await self._resolve_virtual(
-                    model, model_patterns
+                    model, model_patterns, cheap_registry=True
                 )
                 if virtual_target is not None:
                     alias = virtual_target
                 elif virtual_reasons:
                     return None
                 else:
-                    alias = await self._resolve_model_name(model, model_patterns)
+                    alias = await self._resolve_model_name_for_admission(
+                        model, model_patterns
+                    )
             else:
-                alias = await self._resolve_model_name(model, model_patterns)
+                alias = await self._resolve_model_name_for_admission(
+                    model, model_patterns
+                )
         except Exception as exc:  # noqa: BLE001 - lookup failure skips admission
             _warn_admit_alias_failure(exc)
             return None
@@ -2971,6 +3013,7 @@ class OpenAIGateway:
                 raise ValueError(error_msg)
             raise ValueError(error_msg)
         finally:
+            abandon_reason = _abandon_reason(sys.exc_info()[1])
             try:
                 if isinstance(lease, ConcurrencyLease):
                     await lease.release()
@@ -2986,7 +3029,7 @@ class OpenAIGateway:
                         request_id,
                         model,
                         endpoint_id,
-                        reason=_abandon_reason(sys.exc_info()[1]),
+                        reason=abandon_reason,
                         client_ip=client_ip,
                         api_key_id=api_key_id,
                         api_key_name=api_key_name,
@@ -3341,6 +3384,7 @@ class OpenAIGateway:
                 raise ValueError(error_msg)
             raise ValueError(error_msg)
         finally:
+            abandon_reason = _abandon_reason(sys.exc_info()[1])
             try:
                 if isinstance(lease, ConcurrencyLease):
                     await lease.release()
@@ -3356,7 +3400,7 @@ class OpenAIGateway:
                         request_id,
                         model,
                         endpoint_id,
-                        reason=_abandon_reason(sys.exc_info()[1]),
+                        reason=abandon_reason,
                         client_ip=client_ip,
                         api_key_id=api_key_id,
                         api_key_name=api_key_name,

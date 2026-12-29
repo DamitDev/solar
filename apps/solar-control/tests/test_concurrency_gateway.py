@@ -685,8 +685,12 @@ class TestGatewayAdmit:
         acquire = AsyncMock(return_value=lease)
         with (
             patch(
-                "app.gateway.registry_store.get_registry",
-                AsyncMock(return_value={"core": [SimpleNamespace()]}),
+                "app.gateway.registry_store.get_all_model_names",
+                AsyncMock(return_value=["core"]),
+            ),
+            patch(
+                "app.gateway.registry_store.get_instances_for_model",
+                AsyncMock(return_value=[SimpleNamespace()]),
             ),
             patch("app.gateway.acquire_lease", acquire),
         ):
@@ -702,8 +706,12 @@ class TestGatewayAdmit:
         acquire = AsyncMock(return_value=lease)
         with (
             patch(
-                "app.gateway.registry_store.get_registry",
-                AsyncMock(return_value={"qwen3.6:35b": [SimpleNamespace()]}),
+                "app.gateway.registry_store.get_all_model_names",
+                AsyncMock(return_value=["qwen3.6:35b"]),
+            ),
+            patch(
+                "app.gateway.registry_store.get_instances_for_model",
+                AsyncMock(return_value=[SimpleNamespace()]),
             ),
             patch("app.gateway.acquire_lease", acquire),
         ):
@@ -720,8 +728,12 @@ class TestGatewayAdmit:
         acquire = AsyncMock()
         with (
             patch(
-                "app.gateway.registry_store.get_registry",
-                AsyncMock(return_value={}),
+                "app.gateway.registry_store.get_all_model_names",
+                AsyncMock(return_value=[]),
+            ),
+            patch(
+                "app.gateway.registry_store.get_instances_for_model",
+                AsyncMock(return_value=[]),
             ),
             patch("app.gateway.acquire_lease", acquire),
         ):
@@ -736,7 +748,7 @@ class TestGatewayAdmit:
         acquire = AsyncMock()
         with (
             patch(
-                "app.gateway.registry_store.get_registry",
+                "app.gateway.registry_store.get_all_model_names",
                 AsyncMock(side_effect=RuntimeError("redis down")),
             ),
             patch("app.gateway.acquire_lease", acquire),
@@ -751,7 +763,7 @@ class TestGatewayAdmit:
         acquire = AsyncMock()
         with (
             patch(
-                "app.gateway.registry_store.get_registry",
+                "app.gateway.registry_store.get_all_model_names",
                 AsyncMock(side_effect=RuntimeError("redis down")),
             ),
             patch("app.gateway.acquire_lease", acquire),
@@ -786,8 +798,12 @@ class TestGatewayAdmit:
                 return_value=[_vm("team-chat", ["hidden-internal:8b"])],
             ),
             patch(
-                "app.gateway.registry_store.get_registry",
-                AsyncMock(return_value=registry),
+                "app.gateway.registry_store.get_all_model_names",
+                AsyncMock(return_value=["hidden-internal:8b"]),
+            ),
+            patch(
+                "app.gateway.registry_store.get_instances_for_model",
+                AsyncMock(return_value=registry["hidden-internal:8b"]),
             ),
             patch("app.gateway.acquire_lease", acquire),
         ):
@@ -811,8 +827,12 @@ class TestGatewayAdmit:
                 return_value=[_vm("team-chat", ["gone:8b"])],
             ),
             patch(
-                "app.gateway.registry_store.get_registry",
-                AsyncMock(return_value={}),
+                "app.gateway.registry_store.get_all_model_names",
+                AsyncMock(return_value=[]),
+            ),
+            patch(
+                "app.gateway.registry_store.get_instances_for_model",
+                AsyncMock(return_value=[]),
             ),
             patch("app.gateway.acquire_lease", acquire),
         ):
@@ -828,8 +848,12 @@ class TestGatewayAdmit:
         acquire = AsyncMock(return_value=lease)
         with (
             patch(
-                "app.gateway.registry_store.get_registry",
-                AsyncMock(return_value={"core": [SimpleNamespace()]}),
+                "app.gateway.registry_store.get_all_model_names",
+                AsyncMock(return_value=["core"]),
+            ),
+            patch(
+                "app.gateway.registry_store.get_instances_for_model",
+                AsyncMock(return_value=[SimpleNamespace()]),
             ),
             patch("app.gateway.acquire_lease", acquire),
         ):
@@ -854,8 +878,12 @@ class TestGatewayAdmit:
                 AsyncMock(return_value=(None, {}, None)),
             ),
             patch(
-                "app.gateway.registry_store.get_registry",
-                AsyncMock(return_value={"team-chat": [SimpleNamespace()]}),
+                "app.gateway.registry_store.get_all_model_names",
+                AsyncMock(return_value=["team-chat"]),
+            ),
+            patch(
+                "app.gateway.registry_store.get_instances_for_model",
+                AsyncMock(return_value=[SimpleNamespace()]),
             ),
             patch("app.gateway.acquire_lease", acquire),
         ):
@@ -872,8 +900,12 @@ class TestGatewayAdmit:
         acquire = AsyncMock()
         with (
             patch(
-                "app.gateway.registry_store.get_registry",
-                AsyncMock(return_value={"core": [SimpleNamespace()]}),
+                "app.gateway.registry_store.get_all_model_names",
+                AsyncMock(return_value=["core"]),
+            ),
+            patch(
+                "app.gateway.registry_store.get_instances_for_model",
+                AsyncMock(return_value=[SimpleNamespace()]),
             ),
             patch("app.gateway.acquire_lease", acquire),
         ):
@@ -892,11 +924,13 @@ class TestGatewayAdmit:
                 return_value=[_vm("team-chat", ["core"])],
             ),
             patch(
-                "app.gateway.registry_store.get_registry",
+                "app.gateway.registry_store.get_all_model_names",
+                AsyncMock(return_value=["core"]),
+            ),
+            patch(
+                "app.gateway.registry_store.get_instances_for_model",
                 AsyncMock(
-                    return_value={
-                        "core": [SimpleNamespace(context_size=4096, capabilities=None)]
-                    }
+                    return_value=[SimpleNamespace(context_size=4096, capabilities=None)]
                 ),
             ),
             patch("app.gateway.acquire_lease", acquire),
@@ -906,6 +940,61 @@ class TestGatewayAdmit:
             )
         assert result is None
         acquire.assert_not_awaited()
+
+    async def test_admission_resolves_alias_without_loading_the_full_registry(self):
+        gateway = OpenAIGateway()
+        lease = SimpleNamespace(name="lease")
+        acquire = AsyncMock(return_value=lease)
+        instances = {
+            "qwen3.6:00b": [],
+            "qwen3.6:35b": [SimpleNamespace(context_size=4096, capabilities=None)],
+            "core": [SimpleNamespace(context_size=4096, capabilities=None)],
+            "hidden-internal:8b": [
+                SimpleNamespace(context_size=4096, capabilities=None)
+            ],
+        }
+        with (
+            patch(
+                "app.services.virtual_model_cache.virtual_model_cache.get_all",
+                return_value=[_vm("team-chat", ["hidden-internal:8b"])],
+            ),
+            patch(
+                "app.gateway.registry_store.get_registry",
+                AsyncMock(side_effect=RuntimeError("get_registry must not be used")),
+            ) as get_registry,
+            patch(
+                "app.gateway.registry_store.get_all_model_names",
+                AsyncMock(
+                    return_value=[
+                        "qwen3.6:00b",
+                        "qwen3.6:35b",
+                        "core",
+                        "hidden-internal:8b",
+                    ]
+                ),
+            ),
+            patch(
+                "app.gateway.registry_store.get_instances_for_model",
+                AsyncMock(side_effect=instances.get),
+            ),
+            patch("app.gateway.acquire_lease", acquire),
+        ):
+            exact = await gateway.admit("core", model_patterns=None, api_key_id="k1")
+            prefix = await gateway.admit(
+                "qwen3.6", model_patterns=None, api_key_id="k1"
+            )
+            virtual = await gateway.admit(
+                "team-chat", model_patterns=["team*"], api_key_id="k1"
+            )
+        assert exact is lease
+        assert prefix is lease
+        assert virtual is lease
+        get_registry.assert_not_called()
+        assert [call.args[0] for call in acquire.await_args_list] == [
+            "core",
+            "qwen3.6:35b",
+            "hidden-internal:8b",
+        ]
 
 
 class TestGatewayLeaseLifecycle:
@@ -1001,8 +1090,12 @@ class TestGatewayLeaseLifecycle:
                 AsyncMock(return_value=EffectivePolicy(ideal=8, user_limit=2)),
             ),
             patch(
-                "app.gateway.registry_store.get_registry",
-                AsyncMock(return_value={"core": [_registry_entry()]}),
+                "app.gateway.registry_store.get_all_model_names",
+                AsyncMock(return_value=["core"]),
+            ),
+            patch(
+                "app.gateway.registry_store.get_instances_for_model",
+                AsyncMock(return_value=[_registry_entry()]),
             ),
             _gateway_harness(
                 gateway, response=_FakeResponse(200, payload={"ok": True})
@@ -1137,8 +1230,12 @@ class TestGatewayLeaseLifecycle:
         acquire = AsyncMock()
         with (
             patch(
-                "app.gateway.registry_store.get_registry",
-                AsyncMock(return_value={}),
+                "app.gateway.registry_store.get_all_model_names",
+                AsyncMock(return_value=[]),
+            ),
+            patch(
+                "app.gateway.registry_store.get_instances_for_model",
+                AsyncMock(return_value=[]),
             ),
             patch("app.gateway.acquire_lease", acquire),
             _gateway_harness(gateway) as harness,
@@ -1206,6 +1303,55 @@ class TestGatewayLeaseLifecycle:
             )
         assert lease.released is True
         store.release.assert_awaited_once_with("core", "k1")
+
+    @pytest.mark.parametrize("streaming", [False, True], ids=["route", "stream"])
+    async def test_release_cancellation_keeps_the_in_flight_abandon_reason(
+        self, streaming
+    ):
+        """A CancelledError from release() must not replace the in-flight
+        exception as the reason the abandoned request is scheduled with."""
+        gateway = OpenAIGateway()
+        schedule = MagicMock()
+        store = SimpleNamespace(release=AsyncMock(side_effect=asyncio.CancelledError))
+        lease = ConcurrencyLease(alias="core", actor="k1", store=store)
+
+        async def _fake_broadcast(self, event, **_kwargs):
+            if event["type"] == WSMessageType.REQUEST_START:
+                task = asyncio.get_running_loop().create_task(asyncio.sleep(0))
+                self._request_heartbeats[event["data"]["request_id"]] = task
+
+        with (
+            patch.object(OpenAIGateway, "_broadcast_routing_event", _fake_broadcast),
+            patch.object(
+                OpenAIGateway, "_ensure_session", AsyncMock(return_value=None)
+            ),
+            patch.object(
+                OpenAIGateway,
+                "_resolve_virtual",
+                AsyncMock(return_value=(None, None, None)),
+            ),
+            patch.object(
+                OpenAIGateway, "_find_instance_or_retry", AsyncMock(return_value=None)
+            ),
+            patch.object(OpenAIGateway, "_emit_error", AsyncMock()),
+            patch.object(OpenAIGateway, "_schedule_abandoned_request", schedule),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            gateway.session = object()  # type: ignore[assignment]
+            if streaming:
+                stream = gateway.stream_request(
+                    "core", "/v1/chat/completions", {}, lease=lease
+                )
+                await stream.__anext__()
+            else:
+                await gateway.route_request(
+                    "core", "/v1/chat/completions", {}, lease=lease
+                )
+
+        schedule.assert_called_once()
+        assert schedule.call_args.kwargs["reason"] == (
+            "ValueError: Model 'core' not found or no instances available"
+        )
 
     async def test_safe_stream_releases_lease_when_response_never_starts(self):
         store = SimpleNamespace(release=AsyncMock())
