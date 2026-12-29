@@ -10,6 +10,7 @@ from app.models.reservation import (
     ReservationRequest,
     ReservationResponse,
 )
+from app.services.migration import InstanceClaimBusy
 from app.services.reconcile_lease import RedisLease
 from app.services.reservation import release_reservation, reserve_resources
 
@@ -471,6 +472,70 @@ async def test_reserve_reports_busy_migration_claim_as_in_progress(
         mock_store.assert_not_awaited()
     finally:
         await holder.release()
+
+
+@pytest.mark.anyio
+async def test_reserve_counts_a_busy_migration_candidate_once(
+    host_gpu, host_gpu2, reservation_request
+):
+    """A busy instance claim is one candidate, however many targets it has.
+
+    The claim is per instance, not per target: the target loop must stop at
+    the first InstanceClaimBusy instead of retrying the same instance against
+    every candidate host and inflating the in-progress count.
+    """
+    host_gpu3 = host_gpu2.model_copy(
+        update={"id": "h-gpu3", "name": "GPU Node 3", "url": "http://gpu3:8000"}
+    )
+    with (
+        patch("app.services.reservation.host_db") as mock_db,
+        patch(
+            "app.routes.management.resources._fetch_host_resource_snapshot"
+        ) as mock_fetch,
+        patch("app.services.reservation._call_host_reserve") as mock_reserve,
+        patch("app.services.reservation._store_reservation") as mock_store,
+        patch("app.services.placement.host_store") as mock_host_store,
+        patch("app.services.reservation.execute_migration") as mock_migrate,
+    ):
+        mock_db.get_all_hosts = AsyncMock(return_value=[host_gpu, host_gpu2, host_gpu3])
+        mock_fetch.side_effect = [
+            _snap(host_gpu, vram_avail=5.0, ram_avail=10.0),
+            _snap(host_gpu2, vram_avail=10.0, ram_avail=10.0),
+            _snap(host_gpu3, vram_avail=10.0, ram_avail=10.0),
+        ]
+        mock_host_store.get_host_instances = AsyncMock(
+            side_effect=lambda hid: (
+                [
+                    {
+                        "instance_id": "inst-ephem",
+                        "config": {
+                            "alias": "old-model",
+                            "priority": "ephemeral",
+                        },
+                        "vram_gb": 6,
+                    }
+                ]
+                if hid == host_gpu.id
+                else []
+            )
+        )
+        mock_migrate.side_effect = InstanceClaimBusy(
+            "Instance 'inst-ephem' already has an action in progress"
+        )
+
+        with pytest.raises(HTTPException) as exc:
+            await reserve_resources(reservation_request)
+
+    assert exc.value.status_code == 409
+    assert exc.value.detail["reason"] == "migration_in_progress"
+    assert exc.value.detail["migration_candidates"] == 0
+    assert (
+        "1 migration candidate(s) are already in progress."
+        in exc.value.detail["detail"]
+    )
+    mock_migrate.assert_awaited_once()
+    mock_reserve.assert_not_awaited()
+    mock_store.assert_not_awaited()
 
 
 @pytest.mark.anyio

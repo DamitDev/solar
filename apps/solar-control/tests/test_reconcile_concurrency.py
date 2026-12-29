@@ -941,6 +941,64 @@ async def test_reconcile_one_does_not_write_status_after_lease_loss(fake_redis):
         await lease.release()
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("replicas", [1, 0])
+async def test_reconcile_one_settles_after_create_when_lease_is_lost_post_action(
+    fake_redis, replicas
+):
+    """The settle window is recorded even if the lease is lost after CREATE.
+
+    The action already took effect on the host; if the lease expires before
+    the post-action ownership check, the next owner must still see the settle
+    window or it observes a shortfall ahead of the host's WS instances_update
+    and duplicate-CREATEs the replica. Both the main and the delete flow.
+    """
+    reconciler = Reconciler()
+    intent = _make_intent(replicas=replicas)
+    lease = await RedisLease.acquire(_LOCK_KEY, 30, renew_interval_s=60)
+    assert lease is not None
+    action = Action(
+        type=ActionType.CREATE,
+        intent_id=intent.id,
+        alias=intent.alias,
+        host_id="h1",
+        reason="shortfall",
+    )
+    observed = _make_observed()
+    observes = 0
+
+    async def observe_then_lose_lease(_intent):
+        nonlocal observes
+        observes += 1
+        if observes == 2:
+            # The create landed on the host; the lease is lost during the
+            # post-action re-observe, before the ownership check.
+            fake_redis.overwrite(_LOCK_KEY, "other-replica")
+        return observed
+
+    try:
+        with (
+            patch.object(reconciler, "_release_finished_reservations", new=AsyncMock()),
+            patch.object(reconciler, "_observe", new=observe_then_lose_lease),
+            patch.object(reconciler, "_diff", return_value=[action]),
+            patch.object(
+                reconciler,
+                "_act",
+                new=AsyncMock(return_value={"instance_id": "inst-1"}),
+            ),
+            patch.object(reconciler, "_update_status", new=AsyncMock()) as status,
+            pytest.raises(LeaseLostError),
+        ):
+            await reconciler._reconcile_one(intent, lease=lease)
+    finally:
+        await lease.release()
+
+    assert observes == 2
+    assert reconciler._settle_until[intent.id] > time.monotonic()
+    assert await fake_redis.current_value(f"solar:reconcile:settle:{intent.id}") == "1"
+    status.assert_not_awaited()
+
+
 # ── Step 2: concurrent per-intent scheduler and shared windows ─────────
 
 

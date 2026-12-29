@@ -1170,8 +1170,15 @@ class Reconciler:
                     ):
                         await asyncio.sleep(0.5)
                         observed = await self._observe(intent)
-                        await self._ensure_lease_owned(lease)
+                        # Record the settle window before the lease check: the
+                        # action already took effect on the host, so a replica
+                        # that takes over after a lost lease must still wait
+                        # for the host's WS instances_update before diffing —
+                        # otherwise it sees a shortfall and duplicate-CREATEs
+                        # the replica. settle_intent is best effort (keeps the
+                        # local deadline when Redis fails).
                         await self.settle_intent(intent.id, _SETTLE_S)
+                        await self._ensure_lease_owned(lease)
             except ActionDeferred as e:
                 logger.debug(
                     "Action %s for intent %s deferred: %s",
@@ -1299,10 +1306,15 @@ class Reconciler:
                 if action.type in (ActionType.CREATE, ActionType.MIGRATE) and result:
                     await asyncio.sleep(0.5)
                     observed = await self._observe(intent)
-                    await self._ensure_lease_owned(lease)
-                    # Let the host's WS instances_update land before the next
-                    # diff (see _settle_until above).
+                    # Record the settle window before the lease check: the
+                    # action already took effect on the host, so a replica
+                    # that takes over after a lost lease must still wait for
+                    # the host's WS instances_update before diffing —
+                    # otherwise it sees a shortfall and duplicate-CREATEs the
+                    # replica. settle_intent is best effort (keeps the local
+                    # deadline when Redis fails).
                     await self.settle_intent(intent.id, _SETTLE_S)
+                    await self._ensure_lease_owned(lease)
         except ActionDeferred as e:
             logger.debug(
                 "Action %s for intent %s deferred: %s", action.type, intent.id, e

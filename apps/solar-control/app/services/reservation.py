@@ -318,7 +318,10 @@ async def reserve_resources(
                             # Another replica already holds this
                             # instance's action claim (or it was lost
                             # mid-operation); skip it without counting it
-                            # as an evaluated migration.
+                            # as an evaluated migration. The claim is per
+                            # instance, not per target, so no other target
+                            # host can start it either: count the candidate
+                            # once and stop trying targets for it.
                             migration_busy += 1
                             logger.info(
                                 "Skipping busy migration for instance %s to %s: %s",
@@ -326,7 +329,7 @@ async def reserve_resources(
                                 other_host.id,
                                 exc.detail,
                             )
-                            continue
+                            break
                         except HTTPException as exc:
                             # Any other refusal — including the 409s raised
                             # for active training jobs or an existing
