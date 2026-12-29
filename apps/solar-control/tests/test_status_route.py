@@ -513,3 +513,23 @@ def test_failing_history_read_keeps_live_availability(client: TestClient):
     assert vm["availability"] == "operational"
     assert vm["uptime_pct"] is None
     assert vm["history"] == []
+
+
+def test_failed_cold_build_answers_degraded_json_instead_of_500(client: TestClient):
+    """A cold pod whose shared rebuild fails must still answer the page."""
+    with patch.object(
+        status_summary_service,
+        "_build",
+        AsyncMock(side_effect=RuntimeError("build failed")),
+    ):
+        resp = client.get("/api/status")
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["generated_at"]
+    assert body["window_days"] == 90
+    assert body["bucket"] == "1d"
+    assert body["virtual_models"] == []
+    assert body["aliases"] == []
+    assert body["instances"] == []
+    assert body["messages"] == []

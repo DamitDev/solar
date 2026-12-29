@@ -259,8 +259,8 @@ class StatusSummaryService:
         """Reuse the whole response for ``status_response_cache_ttl_s``.
 
         A burst of misses shares one refresh task (and one attempt: if that
-        build fails, every cold waiter observes the same failure and a later
-        request starts a new refresh). Readers await that task through
+        build fails, every cold waiter is served the same degraded summary and
+        a later request starts a new refresh). Readers await that task through
         ``asyncio.shield`` so a request cancellation does not cancel the shared
         build. When the cached response expires, the first reader awaits one
         shared rebuild and returns its fresh payload; when a previous response
@@ -271,11 +271,13 @@ class StatusSummaryService:
         served the previous response the same way; a cold reader has nothing
         to fall back to and waits for the rebuild. If the awaited rebuild
         fails – including a build that runs past ``status_refresh_timeout_s``
-        and times out – an existing response is still served and logged
-        rather than failing the status page, and the next reader retries. A
-        build that raced an invalidation is returned but not stored.
-        ``generated_at`` is re-stamped on every response because the status
-        page compares message start times against it.
+        and times out – an existing response is still served, and a cold
+        reader is served a degraded summary (empty components, no availability
+        claims) instead; the failure is logged rather than failing the status
+        page, and the next reader retries. A build that raced an invalidation
+        is returned but not stored. ``generated_at`` is re-stamped on every
+        response because the status page compares message start times against
+        it.
         """
         now = time.monotonic()
         if self._response is not None and now < self._response_expires_at:
@@ -296,7 +298,9 @@ class StatusSummaryService:
         # ``status_reader_wait_s``: a rebuild slowed by a degraded Postgres
         # keeps running and stores its result for the next reader, while this
         # one is served the previous payload instead of parking the page. A
-        # cold reader has nothing to serve and awaits the rebuild itself.
+        # cold reader has nothing to serve and awaits the rebuild itself; if
+        # that rebuild fails it is answered with a degraded summary rather
+        # than an error.
         reader_wait = (
             settings.status_reader_wait_s if self._response is not None else None
         )
@@ -307,13 +311,39 @@ class StatusSummaryService:
         except Exception:
             if self._response is not None:
                 return self._restamp(self._response)
-            raise
+            # A cold reader has no previous payload to fall back to; a failed
+            # rebuild must still answer the page, so serve a degraded summary
+            # (every source already degrades on its own) and let the next
+            # reader retry, since the failed refresh stored nothing.
+            logger.warning(
+                "Status summary: cold refresh failed; serving a degraded summary",
+                exc_info=True,
+            )
+            return self._restamp(self._degraded())
 
     @staticmethod
     def _restamp(summary: StatusSummary) -> StatusSummary:
         """Stamp ``generated_at`` with the response time, not the build time."""
         return summary.model_copy(
             update={"generated_at": datetime.now(timezone.utc).isoformat()}
+        )
+
+    @staticmethod
+    def _degraded() -> StatusSummary:
+        """Shape-preserving summary for a cold reader whose rebuild failed.
+
+        Every source already degrades to empty data on its own; this is the
+        last resort when the build itself failed or timed out and there is no
+        previous payload to serve. Nothing is published that no read backs.
+        """
+        return StatusSummary(
+            generated_at=datetime.now(timezone.utc).isoformat(),
+            window_days=STATUS_WINDOW_DAYS,
+            bucket=BUCKET,
+            virtual_models=[],
+            aliases=[],
+            instances=[],
+            messages=[],
         )
 
     async def _cached(

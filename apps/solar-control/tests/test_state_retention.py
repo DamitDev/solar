@@ -9,10 +9,13 @@ import pytest
 from sqlalchemy.dialects import postgresql
 
 from app.config import settings
-from app.database.state_history import StateHistoryDB
+from app.database.state_history import STATUS_WINDOW_DAYS, StateHistoryDB
 from app.services.state_retention import StateHistoryRetention
 
 NOW = datetime(2026, 10, 21, 12, 0, tzinfo=timezone.utc)
+# Rollup rows are read only inside the status page's 90-day window, so they are
+# pruned at that window plus a one-day margin instead of the raw retention.
+ROLLUP_RETENTION_CUTOFF = NOW - timedelta(days=STATUS_WINDOW_DAYS + 1)
 
 
 class _FakeHistory:
@@ -53,7 +56,7 @@ async def test_retention_boundary_keeps_inside_and_deletes_beyond():
 
     assert deleted == 2
     assert fake.cutoffs == [boundary]
-    assert fake.rollup_cutoffs == [boundary]
+    assert fake.rollup_cutoffs == [ROLLUP_RETENTION_CUTOFF]
     assert fake.rows == [boundary, boundary + timedelta(seconds=1), NOW]
 
 
@@ -72,8 +75,26 @@ async def test_retention_window_is_configurable():
         deleted = await StateHistoryRetention().cleanup_once(NOW)
 
     assert deleted == 1
-    assert fake.rollup_cutoffs == [NOW - timedelta(days=5)]
+    # The rollup tables follow the status read window, not the configured
+    # raw-history retention.
+    assert fake.rollup_cutoffs == [ROLLUP_RETENTION_CUTOFF]
     assert fake.rows == [NOW - timedelta(days=2)]
+
+
+@pytest.mark.asyncio
+async def test_rollup_tables_are_pruned_at_the_status_window_not_the_raw_retention():
+    """Status reads never look past the 90-day window, so rollup rows and day
+    markers older than it are pruned instead of accumulating for five years."""
+    fake = _FakeHistory([])
+    with patch("app.services.state_retention.state_history_db", fake):
+        await StateHistoryRetention().cleanup_once(NOW)
+
+    raw_cutoff = NOW - timedelta(days=settings.state_history_retention_days)
+    assert fake.cutoffs == [raw_cutoff]
+    [rollup_cutoff] = fake.rollup_cutoffs
+    assert rollup_cutoff == ROLLUP_RETENTION_CUTOFF
+    # Years newer than the raw cutoff, but far past the read window, are gone.
+    assert raw_cutoff < rollup_cutoff
 
 
 @pytest.mark.asyncio
