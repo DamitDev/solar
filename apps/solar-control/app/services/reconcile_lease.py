@@ -332,10 +332,8 @@ class RedisLease:
             if remaining > 0:
                 await asyncio.sleep(remaining + 0.001)
                 continue
-            if self._ownership_expired():
-                self._lease_lost("lease TTL elapsed without a successful renewal")
-                break
-            await asyncio.sleep(self._renew_interval_s)
+            self._lease_lost("lease TTL elapsed without a successful renewal")
+            break
 
     async def _renew_loop(self) -> None:
         while self._owned:
