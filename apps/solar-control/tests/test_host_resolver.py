@@ -132,6 +132,10 @@ async def test_resolve_host_literal_with_mismatched_family_returns_empty(monkeyp
 
 @pytest.mark.anyio
 async def test_resolve_host_scoped_ipv6_literal_uses_lookup(monkeypatch):
+    """The zone has to come from getaddrinfo, so a scoped literal falls through
+    to the lookup path instead of the static fast path -- but its result is
+    cached like any other name: the next 1 s probe tick must not re-enter
+    getaddrinfo on a worker thread for the same value."""
     lookup_calls = []
 
     def lookup(hostname, family):
@@ -150,12 +154,12 @@ async def test_resolve_host_scoped_ipv6_literal_uses_lookup(monkeypatch):
     result = await resolve_host("fe80::1%eth0", 8001)
     second = await resolve_host("fe80::1%eth0", 8002)
 
-    assert lookup_calls == [("fe80::1%eth0", 0), ("fe80::1%eth0", 0)]
+    assert lookup_calls == [("fe80::1%eth0", 0)]
     assert result[0].sockaddr == ("fe80::1", 8001, 0, 1)
     assert second[0].sockaddr == ("fe80::1", 8002, 0, 1)
     assert result[0].connect_host == "fe80::1%1"
     assert second[0].connect_host == "fe80::1%1"
-    assert host_resolver._cache == {}
+    assert ("fe80::1%eth0", 0) in host_resolver._cache
 
 
 @pytest.mark.anyio

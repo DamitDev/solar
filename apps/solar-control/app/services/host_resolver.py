@@ -599,16 +599,17 @@ async def resolve_host(
             )
         ]
 
-    is_literal = literal is not None
+    # A zoned IPv6 literal is the only literal that reaches here, and it is
+    # cached like any other name: without the cache every 1 s probe tick would
+    # re-enter getaddrinfo on a worker thread for the same value.
     key = (hostname, family)
-    if not is_literal:
-        now = _now()
-        cached = _cache.get(key)
-        if cached is not None:
-            expires_at, cached_addresses = cached
-            if now < expires_at:
-                return _with_port(cached_addresses, port)
-            _cache.pop(key, None)
+    now = _now()
+    cached = _cache.get(key)
+    if cached is not None:
+        expires_at, cached_addresses = cached
+        if now < expires_at:
+            return _with_port(cached_addresses, port)
+        _cache.pop(key, None)
 
     # In-flight lookups are joined per lane: an HTTP poll must not wait on a
     # queued probe lookup for the same name. The result cache stays shared, so
@@ -625,7 +626,6 @@ async def resolve_host(
                 inflight_key,
                 hostname,
                 family,
-                cache_result=not is_literal,
                 lane=lane,
             )
         )

@@ -260,6 +260,14 @@ class TestStreamingUsage:
             patch.object(
                 gateway, "_find_instance_or_retry", AsyncMock(return_value=entry)
             ),
+            # No host here: stub the usage-fill probe so a usage block without
+            # the cached split cannot open a real poll session and resolve
+            # test-host over live DNS.
+            patch.object(
+                gateway,
+                "_fetch_last_generation_metrics",
+                AsyncMock(return_value=None),
+            ),
             patch.object(gateway, "_emit_success", AsyncMock(side_effect=_success)),
             patch("app.gateway.host_db.get_host", AsyncMock(return_value=host)),
             patch("app.gateway.health_store.mark_healthy", AsyncMock()),
