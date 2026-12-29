@@ -222,14 +222,6 @@ async def acquire_lease(
             store=store,
             active=False,
         )
-    except Exception as exc:  # noqa: BLE001 - availability wins over limiting
-        _warn_admission_failure(exc)
-        return ConcurrencyLease(
-            alias=alias,
-            actor=actor,
-            store=store,
-            active=False,
-        )
 
     try:
         result = await _try_admit_cancellation_safe(

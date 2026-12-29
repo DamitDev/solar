@@ -29,7 +29,7 @@ from app.services.concurrency_limit import (
     ConcurrencyLimitError,
     acquire_lease,
 )
-from app.services.concurrency_policy import EffectivePolicy
+from app.services.concurrency_policy import EffectivePolicy, PolicyUnavailableError
 
 pytestmark = pytest.mark.anyio
 
@@ -505,7 +505,7 @@ class TestAcquireLease:
             try_admit=AsyncMock(),
             release=AsyncMock(),
         )
-        resolve = AsyncMock(side_effect=RuntimeError("db down"))
+        resolve = AsyncMock(side_effect=PolicyUnavailableError("db down"))
         with (
             patch.object(concurrency_limit, "concurrency_store", store),
             patch.object(concurrency_limit, "resolve_policy", resolve),
@@ -514,6 +514,21 @@ class TestAcquireLease:
         assert lease.active is False
         store.try_admit.assert_not_awaited()
         await lease.release()
+        store.release.assert_not_awaited()
+
+    async def test_unexpected_policy_error_propagates(self):
+        store = SimpleNamespace(
+            try_admit=AsyncMock(),
+            release=AsyncMock(),
+        )
+        resolve = AsyncMock(side_effect=RuntimeError("unexpected policy bug"))
+        with (
+            patch.object(concurrency_limit, "concurrency_store", store),
+            patch.object(concurrency_limit, "resolve_policy", resolve),
+            pytest.raises(RuntimeError, match="unexpected policy bug"),
+        ):
+            await acquire_lease("core", api_key_id="k1")
+        store.try_admit.assert_not_awaited()
         store.release.assert_not_awaited()
 
     async def test_unlimited_policy_still_admits_with_disabled_checks(self):
