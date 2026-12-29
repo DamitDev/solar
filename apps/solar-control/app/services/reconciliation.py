@@ -357,14 +357,19 @@ async def _await_action_with_progress(
     """
     if lease is None and claim is None:
         return await _await_action_with_progress_inner(coro, action, intent)
-    if lease is not None and not await lease.ensure_owned():
+    try:
+        if lease is not None and not await lease.ensure_owned():
+            raise LeaseLostError(f"Lease {lease.key} lost before action {action.type}")
+        if claim is not None and not await claim.ensure_owned():
+            raise ActionDeferred(action)
+    except BaseException:
+        # The pre-action ownership checks are await points: a cancellation or
+        # an unexpected raise there must not leave the passed action coroutine
+        # unawaited, or CPython warns "coroutine was never awaited" and the
+        # frame leaks to the GC. Close it, then propagate unchanged.
         if inspect.iscoroutine(coro):
             coro.close()
-        raise LeaseLostError(f"Lease {lease.key} lost before action {action.type}")
-    if claim is not None and not await claim.ensure_owned():
-        if inspect.iscoroutine(coro):
-            coro.close()
-        raise ActionDeferred(action)
+        raise
 
     action_task = asyncio.ensure_future(
         _await_action_with_progress_inner(coro, action, intent)
@@ -2379,6 +2384,21 @@ class Reconciler:
             host = await host_db.get_host(action.host_id)
             if host is None:
                 logger.warning("Host %s not found for create action", action.host_id)
+                return None
+            # The row is re-read because placement ran on the snapshot
+            # gathered by _observe: a host that started draining since then
+            # must not receive the new replica. Skipping leaves the
+            # shortfall for a later tick whose placement already excludes
+            # draining hosts (host-draining.md §4.1); the replica would only
+            # be EVACUATEd back off on the next tick.
+            drain_state = getattr(host, "drain_state", None)
+            if drain_state is not None:
+                logger.info(
+                    "Skipping CREATE for alias=%s on %s: host is draining (%s)",
+                    intent.alias,
+                    host.name,
+                    getattr(drain_state, "value", drain_state),
+                )
                 return None
 
             # S-058: pick the physical devices on this host (None on hosts

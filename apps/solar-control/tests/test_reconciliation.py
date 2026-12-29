@@ -2332,3 +2332,49 @@ class TestActCreateGpuAware:
         assert mock_reserve.await_args.kwargs["gpu_ids"] is None
         payload = mock_create.await_args.args[1]
         assert payload["gpu_ids"] is None
+
+
+class TestActCreateOnDrainingHost:
+    """A host that starts draining after _observe must not get the replica."""
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("drain_state", ["draining", "drained"])
+    async def test_create_skips_a_host_that_started_draining(self, drain_state):
+        """CREATE re-reads the host row and skips a non-None drain_state.
+
+        Placement excludes draining hosts, but the plan was built from the
+        _observe snapshot: a host that starts draining before _act runs used
+        to receive the new replica regardless, only to have the next tick's
+        EVACUATE move it back off.
+        """
+        reconciler = Reconciler()
+        host = _HostStub(id="h1", name="h1", drain_state=drain_state)
+        action = Action(
+            type=ActionType.CREATE,
+            intent_id="intent-001",
+            alias="test-model",
+            host_id="h1",
+            reason="shortfall 1/1",
+        )
+
+        with (
+            patch("app.database.hosts.host_db") as mock_db,
+            patch(
+                "app.routes.management.resources._fetch_host_resource_snapshot",
+                new=AsyncMock(return_value=None),
+            ),
+            patch.object(
+                reconciler, "_reserve_cold_start", new=AsyncMock()
+            ) as mock_reserve,
+            patch(
+                "app.services.migration.create_instance_on_host",
+                new=AsyncMock(return_value={"instance": {"id": "inst-new"}}),
+            ) as mock_create,
+            patch.object(reconciler, "_start_instance", new=AsyncMock()),
+        ):
+            mock_db.get_host = AsyncMock(return_value=host)
+            result = await reconciler._act(_make_intent(replicas=1), action)
+
+        assert result is None
+        mock_create.assert_not_awaited()
+        mock_reserve.assert_not_awaited()

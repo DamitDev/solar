@@ -11,6 +11,7 @@ fake emulates them.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -1134,6 +1135,73 @@ async def test_finished_action_result_wins_when_a_loss_lands_in_the_same_wait(lo
     )
 
     assert result == {"stopped": "inst-1"}
+
+
+class _OwnershipCheckDouble:
+    """Lease/claim double whose pre-action ``ensure_owned`` blocks or raises.
+
+    ``ensure_owned`` is an await point in ``_await_action_with_progress``
+    before the action coroutine is ever awaited; blocking (for cancellation)
+    or raising there lets a test prove the coroutine is closed rather than
+    dropped for the GC.
+    """
+
+    key = _LOCK_KEY
+
+    def __init__(self, *, raises: BaseException | None = None) -> None:
+        self._raises = raises
+        self.entered = asyncio.Event()
+
+    async def ensure_owned(self) -> bool:
+        self.entered.set()
+        if self._raises is not None:
+            raise self._raises
+        await asyncio.Event().wait()
+
+    async def wait_lost(self) -> None:
+        await asyncio.Event().wait()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("which", ["lease", "claim"])
+@pytest.mark.parametrize("outcome", ["cancel", "raise"])
+async def test_pre_action_check_failure_closes_the_action_coro(which, outcome):
+    """A cancelled or failed ownership check must close the passed coroutine.
+
+    ``_await_action_with_progress`` receives an unstarted action coroutine and
+    awaits the lease/claim ownership check before it awaits that coroutine. A
+    cancellation or unexpected raise inside the check used to unwind without
+    awaiting or closing it, so CPython warned "coroutine was never awaited"
+    and the frame was left to the GC.
+    """
+    action = Action(
+        type=ActionType.STOP,
+        intent_id="intent-001",
+        alias="test-model",
+        host_id="h1",
+    )
+
+    async def action_coro():
+        return {"stopped": "inst-1"}
+
+    coro = action_coro()
+    if outcome == "raise":
+        double = _OwnershipCheckDouble(raises=RuntimeError("redis read failed"))
+        with pytest.raises(RuntimeError):
+            await _await_action_with_progress(
+                coro, action, _make_intent(), **{which: double}
+            )
+    else:
+        double = _OwnershipCheckDouble()
+        task = asyncio.create_task(
+            _await_action_with_progress(coro, action, _make_intent(), **{which: double})
+        )
+        await asyncio.wait_for(double.entered.wait(), timeout=1.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert inspect.getcoroutinestate(coro) == inspect.CORO_CLOSED
 
 
 # ── Step 2: concurrent per-intent scheduler and shared windows ─────────
