@@ -104,7 +104,9 @@ def _patched(
     alias_buckets = dict(by_alias or {})
     instance_buckets = dict(by_instance or {})
 
-    async def status_buckets(start, end, *, now=None, aliases=None, instance_ids=None):
+    async def status_buckets(
+        start, end, *, now=None, aliases=None, instance_ids=None, deadline=None
+    ):
         assert now == end
         assert start <= end
         return _status_buckets(dict(alias_buckets), dict(instance_buckets))

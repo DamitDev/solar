@@ -44,6 +44,11 @@ CLOSE_GRACE_SECONDS = 300.0
 # Status page uptime window: today plus the previous 89 closed UTC days. Shared
 # by the read side and the daily rollup materializer.
 STATUS_WINDOW_DAYS = 90
+# Bound on the statements of one closed day's rollup rewrite. The rewrite runs
+# under ``@isolated_db_op`` (a shielded task) and holds the per-day advisory
+# lock, so a query that hangs rather than failing must be cancelled by
+# Postgres instead of holding its pool connection and the lock forever.
+MATERIALIZE_STATEMENT_TIMEOUT_SECONDS = 300.0
 
 Buckets = dict[int, tuple[int, int]]
 Signatures = dict[tuple[int, str], int]
@@ -247,22 +252,28 @@ class StateHistoryDB:
         return get_session_factory()()
 
     @asynccontextmanager
-    async def _status_read_session(self):
+    async def _status_read_session(self, deadline: float | None = None):
         """Session for status history reads with a server-side statement timeout.
 
         Status refresh deadlines cancel only the awaiting coroutine: these
         reads are wrapped by ``@isolated_db_op`` (a shielded task), so a hung
         SQL statement would keep running and holding its pool connection after
-        the refresh failed. The same ``status_refresh_timeout_s`` bound is set
-        as a transaction-local ``statement_timeout`` so Postgres cancels the
-        query itself and releases its connection. A read that splits its work
+        the refresh failed. A ``status_refresh_timeout_s`` bound is set as a
+        transaction-local ``statement_timeout`` so Postgres cancels the query
+        itself and releases its connection: the budget left until *deadline*
+        (the ``time.monotonic()`` instant the triggering status refresh must be
+        done by) when the caller passes the refresh deadline, a full
+        ``status_refresh_timeout_s`` otherwise. A read that splits its work
         into several statements (:meth:`status_buckets`: the day markers, the
         rollup reads and each raw window) re-arms that timeout to the budget
-        left before every statement it issues and stops once the bound is
+        left before every statement it issues and stops once the deadline is
         spent, so chunking cannot keep the shielded task alive for a multiple
-        of it.
+        of it, nor past the refresh deadline that triggered it.
         """
-        timeout_ms = max(1, int(settings.status_refresh_timeout_s * 1000))
+        budget = settings.status_refresh_timeout_s
+        if deadline is not None:
+            budget = deadline - time.monotonic()
+        timeout_ms = max(1, int(budget * 1000))
         async with self._session() as session:
             await self._set_statement_timeout(session, timeout_ms)
             yield session
@@ -425,6 +436,22 @@ class StateHistoryDB:
             result = await session.execute(stmt)
             return {utc_day_start(value) for value in result.scalars()}
 
+    @asynccontextmanager
+    async def _materialize_session(self):
+        """Session for one closed day's rollup rewrite with a server timeout.
+
+        :meth:`materialize_status_day` runs under ``@isolated_db_op`` (a
+        shielded task): a caller-side ``asyncio.timeout`` cancels only the
+        awaiting coroutine, while the rewrite keeps holding its pool connection
+        and the per-day advisory lock. A transaction-local ``statement_timeout``
+        makes Postgres cancel the stuck statement itself, so the day fails and
+        is retried on the next pass instead of holding the pass forever.
+        """
+        timeout_ms = max(1, int(MATERIALIZE_STATEMENT_TIMEOUT_SECONDS * 1000))
+        async with self._session() as session:
+            await self._set_statement_timeout(session, timeout_ms)
+            yield session
+
     @isolated_db_op
     async def materialize_status_day(
         self, day: datetime, *, now: datetime | None = None
@@ -437,7 +464,9 @@ class StateHistoryDB:
         (including per-instance tick signatures) and the day marker are
         replaced atomically, so repeated runs are idempotent. Once a day is
         materialized it is frozen: rows arriving after the grace window are
-        not replayed automatically.
+        not replayed automatically. Every statement of the rewrite is bounded
+        by a transaction-local ``statement_timeout`` so a query that hangs is
+        cancelled by Postgres and the day is left for the next pass.
         """
         day_start = utc_day_start(day)
         day_end = day_start + timedelta(seconds=DAY_SECONDS)
@@ -463,7 +492,7 @@ class StateHistoryDB:
             per_tick.c.signature,
             func.count().label("ticks"),
         ).group_by(per_tick.c.instance_id, per_tick.c.signature)
-        async with self._session() as session:
+        async with self._materialize_session() as session:
             # Serialize concurrent recomputes of the same day across replicas.
             # Without this, two DELETE-then-INSERT runs on an unmarked day can
             # collide on the rollup primary key. The xact lock releases on commit.
@@ -668,6 +697,7 @@ class StateHistoryDB:
         now: datetime | None = None,
         aliases: Iterable[str] | None = None,
         instance_ids: Iterable[str] | None = None,
+        deadline: float | None = None,
     ) -> StatusBuckets:
         """Combined per-alias and per-instance daily buckets for the status page.
 
@@ -678,11 +708,15 @@ class StateHistoryDB:
         (a statement timeout included) is dropped on its own instead of
         blanking every history and uptime percentage. Every statement the read
         issues (the day markers, the rollup reads and each raw window) re-arms
-        the transaction-local ``statement_timeout`` to the
-        ``status_refresh_timeout_s`` budget that remains, and none is issued
-        once that budget is spent. Returns sparse ``(by_alias, by_instance)``
-        maps keyed by bucket epoch seconds, plus ``signatures`` on the returned
-        :class:`StatusBuckets`.
+        the transaction-local ``statement_timeout`` to the budget that remains,
+        and none is issued once that budget is spent. ``deadline`` is the
+        ``time.monotonic()`` instant the read must be done by: the status
+        refresh passes its own refresh deadline, so the budget is what the
+        refresh has left rather than a fresh ``status_refresh_timeout_s``
+        measured from the moment this read starts. Without it the read bounds
+        itself with a fresh ``status_refresh_timeout_s``. Returns sparse
+        ``(by_alias, by_instance)`` maps keyed by bucket epoch seconds, plus
+        ``signatures`` on the returned :class:`StatusBuckets`.
 
         A same-timestamp instance tick reported under conflicting aliases
         collapses once for ``by_instance`` and for alias unions (virtual-model
@@ -718,10 +752,17 @@ class StateHistoryDB:
         raw_windows: list[tuple[datetime, datetime]] = []
         # Every statement this read issues re-arms the transaction-local
         # ``statement_timeout`` to the budget still left, and none is issued
-        # once the refresh bound is spent, so a stalled Postgres cannot hold
-        # this shielded read and its pool connection for a multiple of it.
-        read_deadline = time.monotonic() + settings.status_refresh_timeout_s
-        async with self._status_read_session() as session:
+        # once the deadline is spent, so a stalled Postgres cannot hold this
+        # shielded read and its pool connection for a multiple of it. Anchored
+        # to the caller's deadline -- the refresh's own when the status refresh
+        # drives the read -- so the budget is what the refresh has left instead
+        # of a fresh full ``status_refresh_timeout_s`` measured from here.
+        read_deadline = (
+            time.monotonic() + settings.status_refresh_timeout_s
+            if deadline is None
+            else deadline
+        )
+        async with self._status_read_session(deadline=deadline) as session:
             closed_days: list[datetime] = []
             cur = utc_day_start(start)
             while cur < closed_end:

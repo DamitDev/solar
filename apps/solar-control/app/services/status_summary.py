@@ -222,15 +222,19 @@ class StatusSummaryService:
         other error, so a stuck build cannot pin the previous payload
         indefinitely; the next reader retries. The deadline cancels the
         awaiting coroutine; the status history read is shielded by
-        ``@isolated_db_op``, so its sessions also apply the same bound as a
+        ``@isolated_db_op``, so its sessions also apply that same deadline as a
         Postgres ``statement_timeout`` and a hung query is cancelled
-        server-side instead of holding its pool connection.
+        server-side instead of holding its pool connection. The deadline is
+        taken once here and passed down, so the history read arms its
+        statements against what the refresh has left rather than a fresh full
+        bound measured from the moment the read starts.
         """
         now = time.monotonic()
         if self._response is not None and now < self._response_expires_at:
             return self._response
+        deadline = time.monotonic() + settings.status_refresh_timeout_s
         async with asyncio.timeout(settings.status_refresh_timeout_s):
-            result = self._restamp(await self._build())
+            result = self._restamp(await self._build(deadline))
         if generation == self._generation:
             self._response = result
             self._response_expires_at = (
@@ -344,6 +348,7 @@ class StatusSummaryService:
         *,
         aliases: list[str],
         instance_ids: list[str],
+        deadline: float,
     ) -> StatusBuckets | None:
         """One cached rollup + current-day raw read for the status components.
 
@@ -354,7 +359,8 @@ class StatusSummaryService:
         History has one Postgres dependency, so a failed read blanks histories
         and uptime percentages for every component while live availability
         stays intact; the degraded response can be cached for its TTL like any
-        other payload. ``None`` when history is unreadable.
+        other payload. ``deadline`` is the refresh deadline the read is bounded
+        by (see :meth:`_refresh`). ``None`` when history is unreadable.
         """
         key = (
             "status_buckets",
@@ -371,6 +377,7 @@ class StatusSummaryService:
                     now=end,
                     aliases=aliases,
                     instance_ids=instance_ids,
+                    deadline=deadline,
                 ),
             )
         except Exception:
@@ -439,7 +446,7 @@ class StatusSummaryService:
             logger.warning("Status summary: virtual model read failed", exc_info=True)
             return []
 
-    async def _build(self) -> StatusSummary:
+    async def _build(self, deadline: float) -> StatusSummary:
         now = datetime.now(timezone.utc)
         start = window_start(now)
 
@@ -489,6 +496,7 @@ class StatusSummaryService:
                 now,
                 aliases=sorted(history_aliases),
                 instance_ids=instance_ids,
+                deadline=deadline,
             )
         else:
             # Nothing to render from history; skip the full-window query.

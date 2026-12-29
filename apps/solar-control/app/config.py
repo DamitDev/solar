@@ -228,10 +228,12 @@ class Settings(BaseSettings):
     # rather than raises fails at this deadline like any other refresh, so a
     # stuck build cannot serve the previous payload forever; the next reader
     # retries. The deadline cancels the awaiting coroutine; the status history
-    # reads run shielded under ``@isolated_db_op`` and apply this bound as a
-    # server-side ``statement_timeout``, so a hung query is cancelled by
-    # Postgres and releases its connection. Loose enough for a cold build,
-    # whose DB reads can queue up to the 30 s pool timeout.
+    # reads run shielded under ``@isolated_db_op`` and apply what is left of
+    # this bound as a server-side ``statement_timeout`` (the refresh passes its
+    # deadline down and every statement is armed to the budget still left), so
+    # a hung query is cancelled by Postgres and releases its connection. Loose
+    # enough for a cold build, whose DB reads can queue up to the 30 s pool
+    # timeout.
     status_refresh_timeout_s: float = Field(default=60.0, gt=0)
 
     # Cursor proxy (/cursor/v1, S-059)

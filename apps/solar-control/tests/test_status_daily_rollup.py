@@ -373,7 +373,7 @@ async def test_materialize_status_day_respects_close_grace_window():
     with _patched(session):
         written = await StateHistoryDB().materialize_status_day(day, now=at_boundary)
     assert written == 0
-    assert len(session.statements) == 6
+    assert len(session.statements) == 7
 
 
 @pytest.mark.asyncio
@@ -383,31 +383,36 @@ async def test_materialize_status_day_replaces_day_and_marks_it():
     signature_row = SimpleNamespace(
         instance_id="i1", signature='{"core": true}', ticks=3
     )
-    session = _FakeSession([_Result(), _Result([raw_row]), _Result([signature_row])])
+    session = _FakeSession(
+        [_Result(), _Result(), _Result([raw_row]), _Result([signature_row])]
+    )
     with _patched(session):
         written = await StateHistoryDB().materialize_status_day(day, now=NOW)
 
     assert written == 1
-    assert len(session.statements) == 8
-    lock_sql = _sql(session.statements[0])
+    assert len(session.statements) == 9
+    assert str(session.statements[0]) == (
+        "SELECT set_config('statement_timeout', :timeout, true)"
+    )
+    lock_sql = _sql(session.statements[1])
     assert "pg_advisory_xact_lock" in lock_sql
     assert "instance_state_daily_rollup" in lock_sql
-    assert session.params[0] == {"day": day.isoformat()}
-    raw_sql = _sql(session.statements[1])
+    assert session.params[1] == {"day": day.isoformat()}
+    raw_sql = _sql(session.statements[2])
     assert "bool_or" in raw_sql
     assert (
         "GROUP BY instance_state_history.alias, instance_state_history.instance_id, "
         "instance_state_history.sampled_at" in raw_sql
     )
-    signature_sql = _sql(session.statements[2])
+    signature_sql = _sql(session.statements[3])
     assert "jsonb_object_agg" in signature_sql
-    assert _sql(session.statements[3]).startswith(
+    assert _sql(session.statements[4]).startswith(
         "DELETE FROM instance_state_daily_rollup"
     )
-    assert _sql(session.statements[4]).startswith(
+    assert _sql(session.statements[5]).startswith(
         "DELETE FROM instance_state_daily_rollup_signatures"
     )
-    assert session.params[5] == [
+    assert session.params[6] == [
         {
             "bucket_start": day,
             "alias": "core",
@@ -416,7 +421,7 @@ async def test_materialize_status_day_replaces_day_and_marks_it():
             "ticks_up": 3,
         }
     ]
-    assert session.params[6] == [
+    assert session.params[7] == [
         {
             "bucket_start": day,
             "instance_id": "i1",
@@ -424,10 +429,28 @@ async def test_materialize_status_day_replaces_day_and_marks_it():
             "ticks": 3,
         }
     ]
-    marker_sql = _sql(session.statements[7])
+    marker_sql = _sql(session.statements[8])
     assert "INSERT INTO instance_state_daily_rollup_days" in marker_sql
     assert "ON CONFLICT (bucket_start) DO UPDATE" in marker_sql
     assert session.commits == 1
+
+
+@pytest.mark.asyncio
+async def test_materialize_status_day_bounds_its_session_with_a_statement_timeout():
+    """A hung rollup statement is cancelled by Postgres, not held forever."""
+    session = _FakeSession([_Result(), _Result([])])
+    with _patched(session):
+        written = await StateHistoryDB().materialize_status_day(_day(1), now=NOW)
+
+    assert written == 0
+    assert str(session.statements[0]) == (
+        "SELECT set_config('statement_timeout', :timeout, true)"
+    )
+    assert session.params[0] == {
+        "timeout": str(
+            int(state_history_module.MATERIALIZE_STATEMENT_TIMEOUT_SECONDS * 1000)
+        )
+    }
 
 
 @pytest.mark.asyncio
@@ -437,14 +460,15 @@ async def test_materialize_empty_day_still_records_marker_without_rollup_inserts
         written = await StateHistoryDB().materialize_status_day(_day(1), now=NOW)
 
     assert written == 0
-    assert len(session.statements) == 6
+    assert len(session.statements) == 7
     sqls = [_sql(stmt) for stmt in session.statements]
-    assert "pg_advisory_xact_lock" in sqls[0]
-    assert "bool_or" in sqls[1]
-    assert "jsonb_object_agg" in sqls[2]
-    assert sqls[3].startswith("DELETE FROM instance_state_daily_rollup")
-    assert sqls[4].startswith("DELETE FROM instance_state_daily_rollup_signatures")
-    assert "INSERT INTO instance_state_daily_rollup_days" in sqls[5]
+    assert "statement_timeout" in sqls[0]
+    assert "pg_advisory_xact_lock" in sqls[1]
+    assert "bool_or" in sqls[2]
+    assert "jsonb_object_agg" in sqls[3]
+    assert sqls[4].startswith("DELETE FROM instance_state_daily_rollup")
+    assert sqls[5].startswith("DELETE FROM instance_state_daily_rollup_signatures")
+    assert "INSERT INTO instance_state_daily_rollup_days" in sqls[6]
     assert not any(
         isinstance(stmt, sa.sql.dml.Insert)
         and stmt.table.name
@@ -1034,6 +1058,50 @@ async def test_status_buckets_bounds_its_session_with_a_statement_timeout():
 
 
 @pytest.mark.asyncio
+async def test_status_buckets_arms_statements_against_the_callers_deadline(
+    monkeypatch,
+):
+    """A read started late in a refresh gets only the budget the refresh has left."""
+    day = _day(1)
+    session = _FakeSession(
+        [
+            _Result(),
+            _Result(),
+            _Result([day]),
+            _Result(),
+            _Result([]),
+            _Result(),
+            _Result([]),
+            _Result(),
+            _Result([]),
+        ]
+    )
+    ticks = iter([100.0, 101.0, 102.0, 103.0, 104.0])
+    monkeypatch.setattr(
+        state_history_module,
+        "time",
+        SimpleNamespace(monotonic=lambda: next(ticks)),
+        raising=False,
+    )
+    with _patched(session):
+        result = await StateHistoryDB().status_buckets(
+            day, NOW, now=NOW, deadline=140.0
+        )
+
+    assert result == ({}, {})
+    timeouts = [
+        params["timeout"]
+        for stmt, params in zip(session.statements, session.params)
+        if "set_config" in str(stmt)
+    ]
+    # The session arming and one re-arm per statement: every one is what is
+    # left until the caller's deadline, never a fresh full timeout.
+    assert timeouts == [
+        str(int(seconds * 1000)) for seconds in (40.0, 39.0, 38.0, 37.0, 36.0)
+    ]
+
+
+@pytest.mark.asyncio
 async def test_delete_rollup_older_than_deletes_rows_and_markers():
     cutoff = NOW - timedelta(days=5)
     session = _FakeSession(
@@ -1078,10 +1146,11 @@ async def test_rollup_rows_normalize_bucket_epochs():
 
 
 class _FakeDB:
-    def __init__(self, markers=(), rows=None, fail_days=()):
+    def __init__(self, markers=(), rows=None, fail_days=(), hang_days=()):
         self.markers = set(markers)
         self.rows = rows or {}
         self.fail_days = set(fail_days)
+        self.hang_days = set(hang_days)
         self.marker_calls = []
         self.calls = []
 
@@ -1091,6 +1160,8 @@ class _FakeDB:
 
     async def materialize_status_day(self, day, *, now=None):
         self.calls.append((day, now))
+        if day in self.hang_days:
+            await asyncio.Event().wait()
         if day in self.fail_days:
             raise RuntimeError("boom")
         return self.rows.get(day, 1)
@@ -1160,6 +1231,33 @@ async def test_run_once_continues_after_one_day_fails(monkeypatch):
         processed = await StatusRollup().run_once(NOW)
     assert processed == 1
     assert [call[0] for call in fake.calls] == [_day(2), _day(1)]
+
+
+@pytest.mark.asyncio
+async def test_run_once_times_out_a_hung_day_and_retries_it_next_pass(monkeypatch):
+    """A day whose query hangs must not hold the pass and the loop forever."""
+    monkeypatch.setattr(rollup_module, "STATUS_WINDOW_DAYS", 4)
+    monkeypatch.setattr(rollup_module, "_DAY_TIMEOUT_SECONDS", 0.01, raising=False)
+    fake = _FakeDB(markers={_day(3)}, hang_days={_day(2)})
+    with patch.object(rollup_module, "state_history_db", fake):
+        processed = await asyncio.wait_for(StatusRollup().run_once(NOW), timeout=1.0)
+
+    # The hung day fails on its own; the rest of the pass still materializes.
+    assert processed == 1
+    assert [call[0] for call in fake.calls] == [_day(2), _day(1)]
+
+    # The stuck day was left unmarked, so the next pass picks it up again.
+    fake.hang_days.clear()
+    with patch.object(rollup_module, "state_history_db", fake):
+        retried = await asyncio.wait_for(StatusRollup().run_once(NOW), timeout=1.0)
+
+    assert retried == 2
+    assert [call[0] for call in fake.calls] == [
+        _day(2),
+        _day(1),
+        _day(2),
+        _day(1),
+    ]
 
 
 @pytest.mark.asyncio

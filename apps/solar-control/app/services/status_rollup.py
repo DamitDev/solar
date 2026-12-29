@@ -36,6 +36,10 @@ _LOCK_KEY = "solar:status_rollup:lock"
 # keep overlapping passes safe if a very large catch-up outlives the lease.
 _LOCK_TTL_SECONDS = 600.0
 _MAX_CONCURRENCY = 4
+# One closed day's materialization is a day-wide aggregate plus its rewrite. A
+# day whose query hangs must fail and be retried on the next pass instead of
+# holding its semaphore slot, the whole pass and the Redis lease forever.
+_DAY_TIMEOUT_SECONDS = 300.0
 _RELEASE_LOCK_SCRIPT = """
 if redis.call('get', KEYS[1]) == ARGV[1] then
     return redis.call('del', KEYS[1])
@@ -131,7 +135,9 @@ class StatusRollup:
 
         Returns the number of days materialized successfully. Per-day failures
         are logged and left for the next pass; the raw fallback covers those
-        days in the meantime.
+        days in the meantime. Each day is bounded by ``_DAY_TIMEOUT_SECONDS``
+        so a day that hangs rather than failing times out and is left for the
+        next pass instead of stalling the pass.
         """
         now = now or datetime.now(timezone.utc)
         today_start = utc_day_start(now)
@@ -154,9 +160,16 @@ class StatusRollup:
         async def materialize_one(day_start: datetime) -> int | None:
             async with semaphore:
                 try:
-                    return await state_history_db.materialize_status_day(
-                        day_start, now=now
+                    async with asyncio.timeout(_DAY_TIMEOUT_SECONDS):
+                        return await state_history_db.materialize_status_day(
+                            day_start, now=now
+                        )
+                except TimeoutError:
+                    logger.warning(
+                        "Status daily rollup timed out for %s; retrying next pass",
+                        day_start.isoformat(),
                     )
+                    return None
                 except Exception:
                     logger.exception(
                         "Status daily rollup failed for %s", day_start.isoformat()

@@ -91,7 +91,7 @@ async def test_build_is_single_flight():
     started = asyncio.Event()
     calls = 0
 
-    async def slow() -> _Payload:
+    async def slow(*_args) -> _Payload:
         nonlocal calls
         calls += 1
         started.set()
@@ -122,7 +122,7 @@ async def test_cancelled_cold_caller_does_not_cancel_shared_build():
     started = asyncio.Event()
     calls = 0
 
-    async def slow() -> _Payload:
+    async def slow(*_args) -> _Payload:
         nonlocal calls
         calls += 1
         started.set()
@@ -179,7 +179,7 @@ async def test_expired_response_awaits_rebuild_and_serves_stale_only_in_flight(
         started = asyncio.Event()
         calls = 0
 
-        async def slow() -> _Payload:
+        async def slow(*_args) -> _Payload:
             nonlocal calls
             calls += 1
             started.set()
@@ -230,7 +230,7 @@ async def test_expired_reader_wait_is_bounded_while_the_refresh_keeps_running(
     cold_started = asyncio.Event()
     cold_gate = asyncio.Event()
 
-    async def cold() -> _Payload:
+    async def cold(*_args) -> _Payload:
         cold_started.set()
         await cold_gate.wait()
         return _Payload("old")
@@ -252,7 +252,7 @@ async def test_expired_reader_wait_is_bounded_while_the_refresh_keeps_running(
     gate = asyncio.Event()
     calls = 0
 
-    async def slow() -> _Payload:
+    async def slow(*_args) -> _Payload:
         nonlocal calls
         calls += 1
         started.set()
@@ -333,7 +333,7 @@ async def test_cold_waiters_share_one_failed_refresh_and_retry_later():
     started = asyncio.Event()
     calls = 0
 
-    async def failing() -> _Payload:
+    async def failing(*_args) -> _Payload:
         nonlocal calls
         calls += 1
         started.set()
@@ -379,7 +379,7 @@ async def test_a_hung_refresh_is_bounded_and_the_next_reader_retries(
     never = asyncio.Event()
     calls = 0
 
-    async def hung() -> _Payload:
+    async def hung(*_args) -> _Payload:
         nonlocal calls
         calls += 1
         started.set()
@@ -426,7 +426,7 @@ async def test_stop_cancels_current_and_detached_refresh_tasks():
     first_started = asyncio.Event()
     first_gate = asyncio.Event()
 
-    async def first_slow() -> _Payload:
+    async def first_slow(*_args) -> _Payload:
         first_started.set()
         await first_gate.wait()
         return _Payload("first")
@@ -443,7 +443,7 @@ async def test_stop_cancels_current_and_detached_refresh_tasks():
         second_started = asyncio.Event()
         second_gate = asyncio.Event()
 
-        async def second_slow() -> _Payload:
+        async def second_slow(*_args) -> _Payload:
             second_started.set()
             await second_gate.wait()
             return _Payload("second")
@@ -484,7 +484,7 @@ async def test_clear_cache_during_expired_rebuild_does_not_store(
     started = asyncio.Event()
     gate = asyncio.Event()
 
-    async def slow() -> _Payload:
+    async def slow(*_args) -> _Payload:
         started.set()
         await gate.wait()
         return _Payload("pre-clear")
@@ -527,7 +527,7 @@ async def test_clear_cache_detaches_old_task_and_identity_guard_keeps_new_task(
     old_gate = asyncio.Event()
     old_started = asyncio.Event()
 
-    async def old_slow() -> _Payload:
+    async def old_slow(*_args) -> _Payload:
         old_started.set()
         await old_gate.wait()
         return _Payload("old-build")
@@ -544,7 +544,7 @@ async def test_clear_cache_detaches_old_task_and_identity_guard_keeps_new_task(
         new_gate = asyncio.Event()
         new_started = asyncio.Event()
 
-        async def new_slow() -> _Payload:
+        async def new_slow(*_args) -> _Payload:
             new_started.set()
             await new_gate.wait()
             return _Payload("new-build")
@@ -592,7 +592,7 @@ async def test_a_build_that_raced_an_invalidation_is_not_stored_and_next_reader_
     started = asyncio.Event()
     calls = 0
 
-    async def slow() -> _Payload:
+    async def slow(*_args) -> _Payload:
         nonlocal calls
         calls += 1
         started.set()

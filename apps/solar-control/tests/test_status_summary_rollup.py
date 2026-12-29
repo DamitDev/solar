@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from app.config import settings
 from app.database.state_history import StateSample, StatusBuckets
 from app.models.gateway import RegistryEntry
 from app.models.intent import IntentPhase
@@ -243,6 +244,34 @@ async def test_cold_build_issues_one_history_query_and_reuses_cache(monkeypatch)
         clock[0] += 50
         await _build_after_expiry(svc)
         assert mocks.buckets.await_count == 2
+
+
+@pytest.mark.anyio
+async def test_history_read_is_armed_against_the_remaining_refresh_budget(monkeypatch):
+    """The shielded history read gets the budget the refresh has left."""
+    clock = [100.0]
+    monkeypatch.setattr("app.services.status_summary.time.monotonic", lambda: clock[0])
+    today = _day_epoch(0)
+    registry = {"core": [_entry("h1", "i1", "core")]}
+    live = [_sample("core", "i1")]
+    by_alias = {"core": {today: (10, 10)}}
+
+    async def spend_then_return_live(*args, **kwargs):
+        # The sources read before history burn 25 s of the refresh bound.
+        clock[0] += 25.0
+        return live
+
+    with _sources(registry=registry, live=live, by_alias=by_alias) as mocks:
+        mocks.live.side_effect = spend_then_return_live
+        await StatusSummaryService().build()
+        deadline = mocks.buckets.await_args.kwargs["deadline"]
+
+    # The read is armed against the refresh deadline set when the rebuild
+    # started, not against a fresh full bound measured from the read itself.
+    assert deadline == pytest.approx(100.0 + settings.status_refresh_timeout_s)
+    assert deadline - clock[0] == pytest.approx(
+        settings.status_refresh_timeout_s - 25.0
+    )
 
 
 @pytest.mark.anyio
