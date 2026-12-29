@@ -43,14 +43,15 @@ logger = logging.getLogger(__name__)
 # registry refreshes. Every lane is bounded: when a lookup's lane is full (both
 # probe lanes, or the HTTP lane) it fails fast as busy instead of queueing
 # behind multi-second getaddrinfo calls.
-# The HTTP lane serves three bounded workloads at once: registry polls for
+# The HTTP lane serves four bounded workloads at once: registry polls for
 # disconnected hosts (gateway._HOST_POLL_CONCURRENCY, 8), the /v1/models alias
-# fan-out (settings.models_fanout_concurrency, capped at 8 to fit this lane)
-# and reconnect posts (gateway._HOST_RECONNECT_CONCURRENCY, 8). It admits
-# their sum (24), so no workload can push another onto the fail-fast busy path.
+# fan-out (settings.models_fanout_concurrency, clamped to 8 to fit this lane),
+# reconnect posts (gateway._HOST_RECONNECT_CONCURRENCY, 8) and last-generation
+# usage-fill probes (gateway._HOST_METRICS_CONCURRENCY, 8). It admits their
+# sum (32), so no workload can push another onto the fail-fast busy path.
 _EXECUTOR_WORKERS = 8
 _RESERVED_PROBE_WORKERS = 12
-_HTTP_EXECUTOR_WORKERS = 24
+_HTTP_EXECUTOR_WORKERS = 32
 
 
 def probe_lane_capacity() -> int:

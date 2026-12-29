@@ -9,7 +9,6 @@ import aiohttp
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
-from pydantic import ValidationError
 
 from app import gateway
 from app.config import Settings, settings
@@ -1429,21 +1428,101 @@ async def test_refresh_model_registry_bounds_concurrent_reconnect_posts(monkeypa
     assert max_in_flight == limit
 
 
-def test_models_fanout_concurrency_cannot_exceed_its_http_lane_share():
-    """The fan-out setting is capped at the HTTP DNS lane's fan-out share.
+@pytest.mark.anyio
+async def test_models_fanout_concurrency_above_its_lane_share_is_clamped(monkeypatch):
+    """A wider configured fan-out is clamped to the HTTP DNS lane's share.
 
-    The lane admits the registry poll bound, the /v1/models fan-out and the
-    reconnect-post bound together; a wider configured fan-out would fill the
-    lane on its own and push registry polls onto the fail-fast busy path.
+    The lane admits the registry poll bound, the /v1/models fan-out, the
+    reconnect-post bound and the last-generation probe bound together. A
+    configured value above the fan-out's share must keep starting (clamped at
+    use) instead of failing settings validation at import.
     """
+    configured = Settings(models_fanout_concurrency=64)
+    assert configured.models_fanout_concurrency == 64
+
     fanout_share = (
         host_resolver._HTTP_EXECUTOR_WORKERS
         - gateway._HOST_POLL_CONCURRENCY
         - gateway._HOST_RECONNECT_CONCURRENCY
+        - gateway._HOST_METRICS_CONCURRENCY
     )
+    assert gateway._MODELS_FANOUT_CONCURRENCY_CAP == fanout_share
 
-    configured = Settings(models_fanout_concurrency=fanout_share)
-    assert configured.models_fanout_concurrency == fanout_share
+    monkeypatch.setattr(settings, "models_fanout_concurrency", 64)
+    semaphore = gateway.OpenAIGateway()._fanout_semaphore()
+    assert semaphore._value == fanout_share
 
-    with pytest.raises(ValidationError):
-        Settings(models_fanout_concurrency=fanout_share + 1)
+
+@pytest.mark.anyio
+async def test_last_generation_probes_are_bounded_to_their_lane_share(monkeypatch):
+    """Concurrent usage-fill probes are bounded to the last-generation share.
+
+    They run per request, so without a bound a burst for distinct instance
+    hostnames would occupy more of the probe HTTP DNS lane than the share
+    carved out for it.
+    """
+    limit = gateway._HOST_METRICS_CONCURRENCY
+    probe_count = limit + 4
+    in_flight = 0
+    max_in_flight = 0
+    all_arrived = asyncio.Event()
+
+    async def handle_last_generation(request):
+        nonlocal in_flight, max_in_flight
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        if in_flight >= probe_count:
+            all_arrived.set()
+        try:
+            # Hold the handlers open long enough for an unbounded burst to
+            # overlap completely; a bounded burst hits the timeout instead.
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(all_arrived.wait(), timeout=0.2)
+        finally:
+            in_flight -= 1
+        return web.json_response({"prompt_tokens": 1})
+
+    app = web.Application()
+    app.router.add_get(
+        "/instances/{instance_id}/last-generation", handle_last_generation
+    )
+    server = TestServer(app, host="127.0.0.1")
+    await server.start_server()
+    try:
+        hosts = {
+            f"host-{index}": Host(
+                id=f"host-{index}",
+                name=f"Host {index}",
+                url=f"http://metrics-probe-{index}.dc1.local:{server.port}",
+                api_key="host-key",
+                status=HostStatus.ONLINE,
+            )
+            for index in range(probe_count)
+        }
+        lookup_calls = []
+
+        def fake_lookup(hostname, family):
+            lookup_calls.append(hostname)
+            return (_address("127.0.0.1"),)
+
+        async def get_host(host_id):
+            return hosts[host_id]
+
+        monkeypatch.setattr(host_resolver, "_lookup_sync", fake_lookup)
+        monkeypatch.setattr(gateway.host_db, "get_host", get_host)
+        gw = gateway.OpenAIGateway()
+        try:
+            results = await asyncio.gather(
+                *(
+                    gw._fetch_last_generation_metrics(host_id, f"inst-{index}")
+                    for index, host_id in enumerate(hosts)
+                )
+            )
+        finally:
+            await gw.close()
+    finally:
+        await server.close()
+
+    assert len(lookup_calls) == probe_count
+    assert max_in_flight == limit
+    assert all(result == {"prompt_tokens": 1} for result in results)

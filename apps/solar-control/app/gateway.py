@@ -55,13 +55,21 @@ logger = logging.getLogger(__name__)
 _MAX_UPSTREAM_ERROR_CHARS = 200
 
 # Registry refreshes poll every disconnected host over HTTP and ask hosts past
-# the disconnect grace period to reconnect. Bound both fan-outs: the resolver's
-# HTTP lane (host_resolver._HTTP_EXECUTOR_WORKERS = 24) is sized for this poll
-# bound plus the capped /v1/models fan-out concurrency plus the reconnect
-# bound, so registry polls, model fan-out probes and reconnect posts cannot
-# push each other onto the resolver's fail-fast busy path.
+# the disconnect grace period to reconnect; the request path fills missing
+# usage from the instance's last-generation endpoint. Bound all of them: the
+# resolver's HTTP lane (host_resolver._HTTP_EXECUTOR_WORKERS = 32) is sized for
+# this poll bound plus the clamped /v1/models fan-out concurrency plus the
+# reconnect bound plus the last-generation probe bound, so registry polls,
+# model fan-out probes, reconnect posts and usage-fill probes cannot push each
+# other onto the resolver's fail-fast busy path.
 _HOST_POLL_CONCURRENCY = 8
 _HOST_RECONNECT_CONCURRENCY = 8
+_HOST_METRICS_CONCURRENCY = 8
+# Share of the HTTP DNS lane reserved for the /v1/models fan-out. A configured
+# models_fanout_concurrency above it is clamped at use in _fanout_semaphore
+# instead of being rejected at settings validation, so an existing deployment
+# that sets a wider value still starts.
+_MODELS_FANOUT_CONCURRENCY_CAP = 8
 
 
 def _dns_lane_busy(exc: BaseException) -> bool:
@@ -298,6 +306,11 @@ class OpenAIGateway:
         # once must not put more lookups on the probe HTTP DNS lane than it has
         # room for. See _reconnect_semaphore.
         self._reconnect_semaphores: dict[int, asyncio.Semaphore] = {}
+        # Same per-loop bound for last-generation usage-fill probes: a burst
+        # of requests for distinct instance hostnames must not put more
+        # lookups on the probe HTTP DNS lane than the share carved out for it.
+        # See _metrics_semaphore.
+        self._metrics_semaphores: dict[int, asyncio.Semaphore] = {}
         self._bg_tasks: list[asyncio.Task[None]] = []
         self._pending_tasks: set[asyncio.Task] = set()
         self._stop_event: asyncio.Event | None = None
@@ -503,8 +516,9 @@ class OpenAIGateway:
                 # One HTTP poll per disconnected host. Bound the fan-out so a
                 # large disconnected fleet cannot occupy more of the shared
                 # HTTP DNS lane than it has room for: the lane is sized above
-                # this bound plus the capped /v1/models fan-out concurrency
-                # plus the reconnect-post bound.
+                # this bound plus the clamped /v1/models fan-out concurrency
+                # plus the reconnect-post bound plus the last-generation probe
+                # bound.
                 poll_semaphore = asyncio.Semaphore(_HOST_POLL_CONCURRENCY)
 
                 async def poll_host(host):
@@ -1044,6 +1058,21 @@ class OpenAIGateway:
                 self._attribution[key]["host_fill_success"] += 1
         return {**host_metrics, **usage_fields}
 
+    def _metrics_semaphore(self) -> asyncio.Semaphore:
+        """One last-generation probe semaphore per event loop.
+
+        Usage-fill probes run per request, so without a bound a burst of
+        requests for distinct instance hostnames would put more lookups on the
+        probe HTTP DNS lane than the share reserved for it. Keyed by loop like
+        the fan-out semaphore for the test suite's loop-per-test.
+        """
+        loop_id = id(asyncio.get_running_loop())
+        semaphore = self._metrics_semaphores.get(loop_id)
+        if semaphore is None:
+            semaphore = asyncio.Semaphore(_HOST_METRICS_CONCURRENCY)
+            self._metrics_semaphores[loop_id] = semaphore
+        return semaphore
+
     async def _fetch_last_generation_metrics(
         self, host_id: str, instance_id: str, within_s: int | None = None
     ) -> dict[str, Any] | None:
@@ -1053,6 +1082,9 @@ class OpenAIGateway:
         is distinct from a successful answer that simply lacks a cached split.
         Callers use the distinction: a transient failure must not be taken as
         proof that the backend cannot supply ``cached_tokens``.
+
+        Probes are bounded to _HOST_METRICS_CONCURRENCY at a time so a burst
+        of per-request fills cannot fill the probe HTTP DNS lane.
         """
         try:
             # Best-effort host probe: use the poll session so an unresolvable
@@ -1068,9 +1100,10 @@ class OpenAIGateway:
                 url += f"?within_s={int(within_s)}"
             headers = {"X-API-Key": host.api_key}
             timeout = aiohttp.ClientTimeout(total=3)
-            async with self._poll_session.get(
-                url, headers=headers, timeout=timeout
-            ) as resp:
+            async with (
+                self._metrics_semaphore(),
+                self._poll_session.get(url, headers=headers, timeout=timeout) as resp,
+            ):
                 if resp.status != 200:
                     return None
                 data = await resp.json()
@@ -1520,11 +1553,19 @@ class OpenAIGateway:
         A per-build semaphore would let two scoped builds run their probes at
         the same time and multiply the backend load; this one bounds the whole
         process while staying safe for a test suite that runs a loop per test.
+        The configured concurrency is clamped to
+        _MODELS_FANOUT_CONCURRENCY_CAP, the share of the probe HTTP DNS lane
+        reserved for the fan-out.
         """
         loop_id = id(asyncio.get_running_loop())
         semaphore = self._fanout_semaphores.get(loop_id)
         if semaphore is None:
-            semaphore = asyncio.Semaphore(max(1, settings.models_fanout_concurrency))
+            semaphore = asyncio.Semaphore(
+                min(
+                    max(1, settings.models_fanout_concurrency),
+                    _MODELS_FANOUT_CONCURRENCY_CAP,
+                )
+            )
             self._fanout_semaphores[loop_id] = semaphore
         return semaphore
 
