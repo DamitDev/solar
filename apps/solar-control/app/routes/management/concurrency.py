@@ -206,11 +206,11 @@ async def delete_concurrency_ideal(alias: str) -> dict:
 
 async def _registry_aliases() -> set[str]:
     try:
-        registry = await registry_store.get_registry()
+        names = await registry_store.get_all_model_names()
     except Exception as exc:  # noqa: BLE001 - degraded page must still render
         logger.warning("Concurrency load: failed to read registry: %s", exc)
         return set()
-    return {alias for alias, instances in registry.items() if instances}
+    return set(names)
 
 
 async def _model_active() -> dict[str, int]:

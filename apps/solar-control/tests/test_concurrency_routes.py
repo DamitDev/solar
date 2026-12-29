@@ -427,11 +427,7 @@ class TestLoadRoute:
         active = {"core": 3, "qwen3.6:35b": 1, "solo-active": 2}
         ideals = [_ideal("core", 8), _ideal("solo", 4)]
         groups = [_group("team-a", {"wind": 5, "core": 2})]
-        registry = {
-            "gamma": [object()],
-            "qwen3.6:35b": [object()],
-            "stale": [],
-        }
+        registry_names = ["gamma", "qwen3.6:35b"]
         virtuals = [
             SimpleNamespace(name="team-chat"),
             SimpleNamespace(name="core"),
@@ -440,12 +436,18 @@ class TestLoadRoute:
             patch(f"{STORE}.list_model_active", new=AsyncMock(return_value=active)),
             patch(f"{IDEAL_DB}.list_all", new=AsyncMock(return_value=ideals)),
             patch(f"{GROUP_DB}.list_all", new=AsyncMock(return_value=groups)),
-            patch(f"{REGISTRY}.get_registry", new=AsyncMock(return_value=registry)),
+            patch(
+                f"{REGISTRY}.get_all_model_names",
+                new=AsyncMock(return_value=registry_names),
+            ) as get_all_model_names,
+            patch(f"{REGISTRY}.get_registry", new=AsyncMock()) as get_registry,
             patch(f"{VIRTUAL_DB}.list_all", new=AsyncMock(return_value=virtuals)),
         ):
             response = client.get("/api/concurrency/load", headers=MANAGEMENT_KEY)
 
         assert response.status_code == 200
+        get_all_model_names.assert_awaited_once_with()
+        get_registry.assert_not_awaited()
         data = response.json()
         parsed = datetime.fromisoformat(data["generated_at"].replace("Z", "+00:00"))
         assert parsed.tzinfo is not None
@@ -473,7 +475,6 @@ class TestLoadRoute:
             "ideal": None,
         }
         assert by_alias["wind"] == {"alias": "wind", "active": 0, "ideal": None}
-        assert "stale" not in by_alias
         # A virtual model name has no admission counter of its own: admission
         # counts the resolved target alias, so the virtual name must not appear.
         assert "team-chat" not in by_alias
@@ -488,7 +489,7 @@ class TestLoadRoute:
             ),
             patch(f"{GROUP_DB}.list_all", new=AsyncMock(return_value=[])),
             patch(
-                f"{REGISTRY}.get_registry",
+                f"{REGISTRY}.get_all_model_names",
                 new=AsyncMock(side_effect=RuntimeError("registry down")),
             ),
         ):
@@ -513,7 +514,7 @@ class TestLoadRoute:
                 f"{GROUP_DB}.list_all",
                 new=AsyncMock(return_value=[_group("team-a", {"wind": 5})]),
             ),
-            patch(f"{REGISTRY}.get_registry", new=AsyncMock(return_value={})),
+            patch(f"{REGISTRY}.get_all_model_names", new=AsyncMock(return_value=[])),
         ):
             response = client.get("/api/concurrency/load", headers=MANAGEMENT_KEY)
 
@@ -544,7 +545,7 @@ class TestLoadRoute:
                 f"{GROUP_DB}.list_all",
                 new=AsyncMock(return_value=[_group("team-a", {"wind": 5})]),
             ),
-            patch(f"{REGISTRY}.get_registry", new=AsyncMock(return_value={})),
+            patch(f"{REGISTRY}.get_all_model_names", new=AsyncMock(return_value=[])),
         ):
             response = error_client.get("/api/concurrency/load", headers=MANAGEMENT_KEY)
 
@@ -574,8 +575,8 @@ class TestLoadRoute:
                 new=AsyncMock(side_effect=RuntimeError("groups down")),
             ),
             patch(
-                f"{REGISTRY}.get_registry",
-                new=AsyncMock(return_value={"gamma": [object()]}),
+                f"{REGISTRY}.get_all_model_names",
+                new=AsyncMock(return_value=["gamma"]),
             ),
         ):
             response = error_client.get("/api/concurrency/load", headers=MANAGEMENT_KEY)
@@ -597,7 +598,7 @@ class TestLoadRoute:
             patch(f"{STORE}.list_model_active", new=AsyncMock(return_value={})),
             patch(f"{IDEAL_DB}.list_all", new=AsyncMock(return_value=[])),
             patch(f"{GROUP_DB}.list_all", new=AsyncMock(return_value=[])),
-            patch(f"{REGISTRY}.get_registry", new=AsyncMock(return_value={})),
+            patch(f"{REGISTRY}.get_all_model_names", new=AsyncMock(return_value=[])),
         ):
             response = client.get("/api/concurrency/load", headers=MANAGEMENT_KEY)
 

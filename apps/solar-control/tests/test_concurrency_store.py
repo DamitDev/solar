@@ -1,16 +1,12 @@
 """Tests for the Redis concurrency admission store.
 
-Pure ``evaluate_admission`` tests cover the policy walk-through and boundaries;
-``AdmissionDecision`` and ``evaluate_admission`` are a test-only mirror of the
-Lua admission rule kept here so the production module holds no unused copy.
 Store tests run against a dict-based fake Redis that records the exact Lua
-script, keys and arguments and mirrors the script's counter semantics; the real
-Lua scripts are exercised against Redis in
+script, keys and arguments and mirrors the script's counter semantics; the
+walk-through and boundary tests drive ``ConcurrencyStore.try_admit`` through
+that fake. The real Lua scripts are exercised against Redis in
 ``tests_integration/infrastructure/test_concurrency_admission.py``.
 """
 
-from collections import defaultdict
-from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from unittest.mock import patch
 
@@ -28,32 +24,6 @@ from app.redis_state.concurrency import (
     AdmissionResult,
     ConcurrencyStore,
 )
-
-
-@dataclass(frozen=True)
-class AdmissionDecision:
-    """Pure admission result mirroring the Lua admission rule in Python."""
-
-    allowed: bool
-    reason: str | None = None
-
-
-def evaluate_admission(
-    model_active: int,
-    user_active: int,
-    ideal: int | None,
-    user_limit: int | None,
-) -> AdmissionDecision:
-    """Apply the user check then the model ideal check.
-
-    ``None`` disables a check. When the model is at or above its ideal, an
-    actor with zero active calls is still admitted (first-request rule).
-    """
-    if user_limit is not None and user_active >= user_limit:
-        return AdmissionDecision(allowed=False, reason=REASON_USER_LIMIT)
-    if ideal is not None and model_active >= ideal and user_active > 0:
-        return AdmissionDecision(allowed=False, reason=REASON_IDEAL)
-    return AdmissionDecision(allowed=True)
 
 
 class _FakeRedis:
@@ -128,89 +98,139 @@ def _patched(fake: _FakeRedis):
     return patch("app.redis_state.concurrency.redis_client", return_value=fake)
 
 
-def test_issue_walkthrough_ideal_eight():
-    """Issue example: 4 users x 1, a 3-request key, then boundary traffic."""
-    model_active = 0
-    active: dict[str, int] = defaultdict(int)
-
-    def admit(actor: str) -> AdmissionDecision:
-        nonlocal model_active
-        decision = evaluate_admission(
-            model_active, active[actor], ideal=8, user_limit=None
+async def _admit_with_counters(
+    fake_redis: _FakeRedis,
+    *,
+    model_active: int,
+    user_active: int,
+    ideal: int | None = None,
+    user_limit: int | None = None,
+) -> AdmissionResult:
+    """Seed the counters and drive one admission through the fake Lua script."""
+    fake_redis.values = {
+        f"{MODEL_PREFIX}core": str(model_active),
+        f"{USER_PREFIX}core:key-1": str(user_active),
+    }
+    store = ConcurrencyStore()
+    with _patched(fake_redis):
+        return await store.try_admit(
+            "core", "key-1", ideal=ideal, user_limit=user_limit
         )
-        if decision.allowed:
-            model_active += 1
-            active[actor] += 1
-        return decision
-
-    for actor in ("u1", "u2", "u3", "u4"):
-        assert admit(actor).allowed is True
-    assert model_active == 4
-
-    assert [admit("u5").allowed for _ in range(3)] == [True, True, True]
-    assert model_active == 7
-    assert active["u5"] == 3
-
-    first = admit("u6")
-    second = admit("u6")
-    assert first.allowed is True
-    assert second == AdmissionDecision(allowed=False, reason="ideal")
-    assert model_active == 8
-    assert active["u6"] == 1
-
-    assert admit("u7").allowed is True
-    assert model_active == 9
-
-    # At 9 active, a zero-active key still gets its first request admitted.
-    assert admit("u8").allowed is True
-    assert model_active == 10
-    # Keys with active calls are denied at or above the ideal.
-    assert admit("u7") == AdmissionDecision(allowed=False, reason="ideal")
-    assert admit("u8") == AdmissionDecision(allowed=False, reason="ideal")
 
 
-def test_evaluate_admission_user_limit_boundaries_and_precedence():
-    assert evaluate_admission(0, 0, None, 1).allowed is True
-    assert evaluate_admission(0, 1, None, 1) == AdmissionDecision(
-        allowed=False, reason="user_limit"
-    )
-    # User check runs first when both checks would deny.
-    assert evaluate_admission(8, 1, 8, 1) == AdmissionDecision(
-        allowed=False, reason="user_limit"
-    )
-    # At the ideal with no active calls, the first-request rule still admits.
-    assert evaluate_admission(8, 0, 8, 1).allowed is True
-    # Below the user limit, the model ideal check applies.
-    assert evaluate_admission(8, 1, 8, 5) == AdmissionDecision(
-        allowed=False, reason="ideal"
-    )
-    assert evaluate_admission(0, 2, 8, 2) == AdmissionDecision(
-        allowed=False, reason="user_limit"
-    )
+@pytest.mark.asyncio
+async def test_issue_walkthrough_ideal_eight(fake_redis):
+    """Issue example: 4 users x 1, a 3-request key, then boundary traffic."""
+    store = ConcurrencyStore()
+    with _patched(fake_redis):
+        for actor in ("u1", "u2", "u3", "u4"):
+            result = await store.try_admit("core", actor, ideal=8)
+            assert result.allowed is True
+            assert result.reason is None
+        assert await store.get_model_active("core") == 4
+
+        for _ in range(3):
+            result = await store.try_admit("core", "u5", ideal=8)
+            assert result.allowed is True
+            assert result.reason is None
+        assert await store.get_model_active("core") == 7
+        assert await store.get_user_active("core", "u5") == 3
+
+        first = await store.try_admit("core", "u6", ideal=8)
+        second = await store.try_admit("core", "u6", ideal=8)
+        assert first.allowed is True
+        assert first.reason is None
+        assert second == AdmissionResult(
+            allowed=False, reason=REASON_IDEAL, model_active=8, user_active=1
+        )
+        assert await store.get_model_active("core") == 8
+        assert await store.get_user_active("core", "u6") == 1
+
+        seventh = await store.try_admit("core", "u7", ideal=8)
+        assert seventh.allowed is True
+        assert await store.get_model_active("core") == 9
+
+        # At 9 active, a zero-active key still gets its first request admitted.
+        eighth = await store.try_admit("core", "u8", ideal=8)
+        assert eighth.allowed is True
+        assert await store.get_model_active("core") == 10
+        # Keys with active calls are denied at or above the ideal.
+        denied_u7 = await store.try_admit("core", "u7", ideal=8)
+        denied_u8 = await store.try_admit("core", "u8", ideal=8)
+        assert denied_u7 == AdmissionResult(
+            allowed=False, reason=REASON_IDEAL, model_active=10, user_active=1
+        )
+        assert denied_u8 == AdmissionResult(
+            allowed=False, reason=REASON_IDEAL, model_active=10, user_active=1
+        )
 
 
-def test_evaluate_admission_unlimited_and_ideal_boundary():
-    assert evaluate_admission(100, 100, None, None).allowed is True
-    assert evaluate_admission(7, 0, 8, None).allowed is True
-    assert evaluate_admission(7, 3, 8, None).allowed is True
-    assert evaluate_admission(8, 1, 8, None) == AdmissionDecision(
-        allowed=False, reason="ideal"
-    )
-    assert evaluate_admission(8, 0, 8, None).allowed is True
-    assert evaluate_admission(8, 1, None, None).allowed is True
-    assert evaluate_admission(1, 1, 1, None) == AdmissionDecision(
-        allowed=False, reason="ideal"
-    )
+@pytest.mark.asyncio
+async def test_try_admit_user_limit_boundaries_and_precedence(fake_redis):
+    cases = [
+        # (model_active, user_active, ideal, user_limit, allowed, reason)
+        (0, 0, None, 1, True, None),
+        (0, 1, None, 1, False, REASON_USER_LIMIT),
+        # User check runs first when both checks would deny.
+        (8, 1, 8, 1, False, REASON_USER_LIMIT),
+        # At the ideal with no active calls, the first-request rule still admits.
+        (8, 0, 8, 1, True, None),
+        # Below the user limit, the model ideal check applies.
+        (8, 1, 8, 5, False, REASON_IDEAL),
+        (0, 2, 8, 2, False, REASON_USER_LIMIT),
+    ]
+    for model_active, user_active, ideal, user_limit, allowed, reason in cases:
+        result = await _admit_with_counters(
+            fake_redis,
+            model_active=model_active,
+            user_active=user_active,
+            ideal=ideal,
+            user_limit=user_limit,
+        )
+        assert result == AdmissionResult(
+            allowed=allowed,
+            reason=reason,
+            model_active=model_active,
+            user_active=user_active,
+        )
+
+
+@pytest.mark.asyncio
+async def test_try_admit_unlimited_and_ideal_boundary(fake_redis):
+    cases = [
+        # (model_active, user_active, ideal, user_limit, allowed, reason)
+        (100, 100, None, None, True, None),
+        (7, 0, 8, None, True, None),
+        (7, 3, 8, None, True, None),
+        (8, 1, 8, None, False, REASON_IDEAL),
+        (8, 0, 8, None, True, None),
+        (8, 1, None, None, True, None),
+        (1, 1, 1, None, False, REASON_IDEAL),
+    ]
+    for model_active, user_active, ideal, user_limit, allowed, reason in cases:
+        result = await _admit_with_counters(
+            fake_redis,
+            model_active=model_active,
+            user_active=user_active,
+            ideal=ideal,
+            user_limit=user_limit,
+        )
+        assert result == AdmissionResult(
+            allowed=allowed,
+            reason=reason,
+            model_active=model_active,
+            user_active=user_active,
+        )
 
 
 def test_admit_script_contract_pins_the_mirrored_admission_rule():
-    """The Lua admission script must keep the logic the mirror above emulates.
+    """The Lua admission script must keep the logic the dict-backed fake implements.
 
-    The walk-through and boundary tests only run the test-local mirror and the
-    dict-backed fake, so a Lua edit that reordered the checks, dropped the
-    zero-active exception, or incremented before denying would otherwise pass
-    every non-Docker unit test. Exact substrings from the current script make
-    that edit fail here; update this test together with an intentional change.
+    The walk-through and boundary tests run the store against the dict-backed
+    fake, so a Lua edit that reordered the checks, dropped the zero-active
+    exception, or incremented before denying would otherwise pass every
+    non-Docker unit test. Exact substrings from the current script make that
+    edit fail here; update this test together with an intentional change.
     """
     script = _ADMIT_SCRIPT
 
@@ -227,7 +247,8 @@ def test_admit_script_contract_pins_the_mirrored_admission_rule():
     )
 
     # The user limit denies at >= first; the ideal check follows and carries
-    # the zero-active first-request exception. Both return the mirror's reasons.
+    # the zero-active first-request exception. Both return the store's reason
+    # constants.
     assert user_limit_check in script
     assert ideal_check in script
     assert script.index(user_limit_check) < script.index(ideal_check)

@@ -224,7 +224,7 @@ The model list is the sorted union of:
 - aliases with active admission counters;
 - aliases with configured ideals;
 - aliases referenced in any group limits map;
-- aliases present in the live routing registry with at least one instance.
+- aliases present in the live routing registry, from its key names.
 
 `active` defaults to 0 when no counter exists and `ideal` is `null` when no ideal is configured. Every source lookup degrades independently on failure: active counters and ideals fall back to empty maps, registry and group-limit reads fall back to empty sets, each with a warning naming the source, so the remaining sources still render when one of them is unavailable.
 
