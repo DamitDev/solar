@@ -60,6 +60,36 @@ def normalize_group_id(value: Any) -> str:
         raise ValueError("group id must be a valid UUID") from exc
 
 
+def _is_concurrency_group_name_duplicate_error(exc: IntegrityError) -> bool:
+    """Whether an IntegrityError is the concurrency group unique name.
+
+    Postgres reports the unique-name violation as ``duplicate key value
+    violates unique constraint "concurrency_groups_name_key"``. An unnamed
+    duplicate-key message (no constraint identifier) is also treated as that
+    violation; a message naming any other constraint is not.
+    """
+    text = str(exc).lower()
+    if "concurrency_groups_name_key" in text:
+        return True
+    if "duplicate key value" not in text:
+        return False
+    if "unique constraint" in text:
+        # A message naming another constraint only identifies the group name
+        # through the Postgres DETAIL line "Key (name)=(...)".
+        return "key (name)" in text
+    return not any(
+        marker in text
+        for marker in (
+            "pkey",
+            "primary key",
+            "foreign key",
+            "check constraint",
+            "not-null",
+            "not null",
+        )
+    )
+
+
 def _validation_value(func: Callable[[Any], Any], value: Any) -> Any:
     """Run a normalizer, surfacing wrong-type input as ValueError."""
     try:
@@ -202,6 +232,8 @@ class ConcurrencyGroupDB:
                 await session.commit()
             except IntegrityError as exc:
                 await session.rollback()
+                if not _is_concurrency_group_name_duplicate_error(exc):
+                    raise
                 raise ValueError(
                     f"concurrency group '{group.name}' already exists"
                 ) from exc
@@ -242,6 +274,8 @@ class ConcurrencyGroupDB:
                 await session.commit()
             except IntegrityError as exc:
                 await session.rollback()
+                if not _is_concurrency_group_name_duplicate_error(exc):
+                    raise
                 detail = (
                     f"concurrency group '{values['name']}' already exists"
                     if "name" in values

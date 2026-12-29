@@ -149,7 +149,7 @@ Two keys are maintained per tracked request:
 - Model bucket: `solar:concurrency:model:{alias}`
 - Actor bucket: `solar:concurrency:user:{alias}:{actor}`
 
-Aliases containing colons are supported by keeping the known `solar:concurrency:user:{alias}:` prefix intact when parsing keys for live-load snapshots. Every admitted request sets both keys to expire after `COUNTER_TTL_S = 3600` seconds on admission. The TTL is longer than the 1860 second audio route timeout so a live request's lease cannot expire mid-flight; the TTL is the final backstop that reaps leaked counters from a crashed replica.
+Aliases containing colons are supported because live-load snapshots scan only the `solar:concurrency:model:` keys and strip that fixed `MODEL_PREFIX` with `removeprefix`; no user-key parsing or splitting on `:` is involved. Every admitted request sets both keys to expire after `COUNTER_TTL_S = 3600` seconds on admission. The TTL is longer than the 1860 second audio route timeout so a live request's lease cannot expire mid-flight; the TTL is the final backstop that reaps leaked counters from a crashed replica.
 
 Admission is executed as one Redis Lua `EVAL` script over the two keys. The script reads both counters, checks the user limit first, then the ideal with the zero-active exception, and only when allowed increments both keys and refreshes both TTLs. It returns the allowed flag, denial reason and the counters observed before any increment. The whole check-and-increment is one uninterruptible server-side step, so two concurrent requests from different replicas cannot both take the same last slot and a denied request cannot leave one counter incremented without the other.
 

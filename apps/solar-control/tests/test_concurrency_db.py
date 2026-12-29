@@ -332,6 +332,64 @@ async def test_group_create_duplicate_name_raises_value_error():
     assert session.rollbacks == 1
 
 
+def _integrity_error(message: str) -> IntegrityError:
+    return IntegrityError("INSERT", {}, Exception(message))
+
+
+def _not_null_error() -> IntegrityError:
+    return _integrity_error(
+        'null value in column "name" of relation "concurrency_groups" '
+        "violates not-null constraint"
+    )
+
+
+def _primary_key_error() -> IntegrityError:
+    return _integrity_error(
+        'duplicate key value violates unique constraint "concurrency_groups_pkey"'
+    )
+
+
+@pytest.mark.asyncio
+async def test_group_create_duplicate_name_constraint_maps_to_value_error():
+    session = _FakeSession()
+    session.commit = _commit_raising(
+        _integrity_error(
+            "duplicate key value violates unique constraint "
+            '"concurrency_groups_name_key"'
+        )
+    )
+    with (
+        _patched(session, "concurrency"),
+        pytest.raises(ValueError, match="already exists"),
+    ):
+        await ConcurrencyGroupDB().create("team-a", {"core": 2})
+    assert session.rollbacks == 1
+
+
+@pytest.mark.asyncio
+async def test_group_create_keeps_non_duplicate_integrity_errors():
+    session = _FakeSession()
+    session.commit = _commit_raising(_not_null_error())
+    with (
+        _patched(session, "concurrency"),
+        pytest.raises(IntegrityError, match="not-null"),
+    ):
+        await ConcurrencyGroupDB().create("team-a", {"core": 2})
+    assert session.rollbacks == 1
+
+
+@pytest.mark.asyncio
+async def test_group_create_keeps_other_unique_constraint_errors():
+    session = _FakeSession()
+    session.commit = _commit_raising(_primary_key_error())
+    with (
+        _patched(session, "concurrency"),
+        pytest.raises(IntegrityError, match="concurrency_groups_pkey"),
+    ):
+        await ConcurrencyGroupDB().create("team-a", {"core": 2})
+    assert session.rollbacks == 1
+
+
 def _commit_raising(exc: Exception):
     async def _commit():
         raise exc
@@ -464,6 +522,32 @@ async def test_group_update_duplicate_name_raises_value_error():
     with (
         _patched(session, "concurrency"),
         pytest.raises(ValueError, match="already exists"),
+    ):
+        await ConcurrencyGroupDB().update(str(updated.id), name="taken")
+    assert session.rollbacks == 1
+
+
+@pytest.mark.asyncio
+async def test_group_update_keeps_non_duplicate_integrity_errors():
+    updated = _group_row()
+    session = _FakeSession(results=[_FakeResult(scalar_one=updated)])
+    session.commit = _commit_raising(_not_null_error())
+    with (
+        _patched(session, "concurrency"),
+        pytest.raises(IntegrityError, match="not-null"),
+    ):
+        await ConcurrencyGroupDB().update(str(updated.id), limits={"core": 2})
+    assert session.rollbacks == 1
+
+
+@pytest.mark.asyncio
+async def test_group_update_keeps_other_unique_constraint_errors():
+    updated = _group_row()
+    session = _FakeSession(results=[_FakeResult(scalar_one=updated)])
+    session.commit = _commit_raising(_primary_key_error())
+    with (
+        _patched(session, "concurrency"),
+        pytest.raises(IntegrityError, match="concurrency_groups_pkey"),
     ):
         await ConcurrencyGroupDB().update(str(updated.id), name="taken")
     assert session.rollbacks == 1
