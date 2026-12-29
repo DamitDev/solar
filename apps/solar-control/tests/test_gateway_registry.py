@@ -84,7 +84,7 @@ async def test_refresh_recovers_connected_host_with_empty_instance_cache(host):
     ]
 
     gateway = OpenAIGateway()
-    gateway.session = _Session(_Response(200, instances))
+    gateway._poll_session = _Session(_Response(200, instances))
 
     with (
         patch("app.gateway.host_db.get_all_hosts", AsyncMock(return_value=[host])),
@@ -148,7 +148,7 @@ async def test_refresh_keeps_previous_registry_when_polling_fails(host):
     }
 
     gateway = OpenAIGateway()
-    gateway.session = _Session(_Response(503))
+    gateway._poll_session = _Session(_Response(503))
 
     with (
         patch("app.gateway.host_db.get_all_hosts", AsyncMock(return_value=[host])),
@@ -218,7 +218,7 @@ async def test_refresh_drops_stale_alias_on_healthy_host_when_another_host_fails
     }
 
     gateway = OpenAIGateway()
-    gateway.session = _URLSession(
+    gateway._poll_session = _URLSession(
         {
             "http://healthy-host:8000/instances": _Response(200, []),
             "http://dead-host:8000/instances": _Response(503),
@@ -283,7 +283,7 @@ async def test_refresh_does_not_duplicate_carried_forward_entry(host):
     }
 
     gateway = OpenAIGateway()
-    gateway.session = _RaisingSession()
+    gateway._poll_session = _RaisingSession()
 
     with (
         patch("app.gateway.host_db.get_all_hosts", AsyncMock(return_value=[host])),
@@ -328,7 +328,7 @@ async def test_http_registry_preserves_llamacpp_context_size(host):
     ]
 
     gateway = OpenAIGateway()
-    gateway.session = _Session(_Response(200, instances))
+    gateway._poll_session = _Session(_Response(200, instances))
 
     with (
         patch("app.gateway.host_db.get_all_hosts", AsyncMock(return_value=[host])),
@@ -1133,7 +1133,7 @@ async def test_refresh_http_poll_entries_carry_host_api_key(host):
     ]
 
     gateway = OpenAIGateway()
-    gateway.session = _Session(_Response(200, instances))
+    gateway._poll_session = _Session(_Response(200, instances))
 
     with (
         patch("app.gateway.host_db.get_all_hosts", AsyncMock(return_value=[host])),

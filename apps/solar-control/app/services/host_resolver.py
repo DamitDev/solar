@@ -38,6 +38,11 @@ _HTTP_EXECUTOR_WORKERS = 8
 _SUCCESS_TTL_S = 30.0
 _FAILURE_TTL_S = 15.0
 _MAX_CACHE_ENTRIES = 4096
+# Sweeping the whole cache for expired entries is O(entries) on the event loop,
+# so stores only pay for it on a budget: at most once per interval, plus
+# whenever the cache grows past its bound. Reads check their own entry's expiry
+# independently, so a stale entry is never served in between.
+_PRUNE_INTERVAL_S = 1.0
 _now = time.monotonic
 
 
@@ -81,6 +86,7 @@ _http_executor: ThreadPoolExecutor | None = None
 _executor_lock = threading.Lock()
 _probe_primary_active = 0
 _probe_primary_lock = threading.Lock()
+_next_prune_at = 0.0
 
 
 def _get_executor() -> ThreadPoolExecutor:
@@ -177,7 +183,11 @@ atexit.register(shutdown_host_resolver)
 
 def reset_host_resolver_cache() -> None:
     """Clear cached hostname results and completed in-flight entries."""
+    global _next_prune_at
     _cache.clear()
+    # The expiry-sweep budget is measured on the same clock as the entries; a
+    # cleared cache starts over instead of inheriting a foreign clock's budget.
+    _next_prune_at = 0.0
     for key, task in list(_inflight.items()):
         if task.done() and _inflight.get(key) is task:
             _inflight.pop(key, None)
@@ -192,11 +202,14 @@ def _drop_inflight(
 
 
 def _prune_cache(now: float) -> None:
-    expired = [
-        key for key, (expires_at, _addresses) in _cache.items() if expires_at <= now
-    ]
-    for key in expired:
-        _cache.pop(key, None)
+    global _next_prune_at
+    if len(_cache) > _MAX_CACHE_ENTRIES or now >= _next_prune_at:
+        _next_prune_at = now + _PRUNE_INTERVAL_S
+        expired = [
+            key for key, (expires_at, _addresses) in _cache.items() if expires_at <= now
+        ]
+        for key in expired:
+            _cache.pop(key, None)
     while len(_cache) > _MAX_CACHE_ENTRIES:
         oldest = next(iter(_cache), None)
         if oldest is None:

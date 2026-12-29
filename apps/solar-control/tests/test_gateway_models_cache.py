@@ -94,8 +94,8 @@ def test_registry_fingerprint_changes_with_the_instance_url():
 @pytest.mark.anyio
 async def test_refresh_model_registry_invalidates_on_change():
     gw = OpenAIGateway()
-    gw.session = AsyncMock()
-    gw.session.closed = False
+    gw._poll_session = AsyncMock()
+    gw._poll_session.closed = False
     invalidate = MagicMock()
     fingerprints = iter(["first", "second"])
     with (
@@ -116,8 +116,8 @@ async def test_refresh_model_registry_invalidates_on_change():
 @pytest.mark.anyio
 async def test_refresh_model_registry_keeps_the_cache_when_unchanged():
     gw = OpenAIGateway()
-    gw.session = AsyncMock()
-    gw.session.closed = False
+    gw._poll_session = AsyncMock()
+    gw._poll_session.closed = False
     invalidate = MagicMock()
     fingerprints = iter(["same", "same"])
     with (

@@ -243,6 +243,11 @@ class OpenAIGateway:
 
     def __init__(self) -> None:
         self.session: aiohttp.ClientSession | None = None
+        # Host HTTP polling gets its own session: its connector resolves through
+        # the isolated probe resolver and its cache. The data-plane session
+        # above keeps aiohttp's default resolver, so a negative lookup cached
+        # for a probe or poll cannot fail routing to that host for its TTL.
+        self._poll_session: aiohttp.ClientSession | None = None
         # Fingerprint of the last stored registry; the models payload cache is
         # dropped only when the registry actually changed.
         self._registry_fp: frozenset[tuple[Any, ...]] = frozenset()
@@ -293,9 +298,19 @@ class OpenAIGateway:
             return
         async with self._session_lock:
             if self.session is None or self.session.closed:
+                # Forwarding traffic keeps aiohttp's default resolver: it
+                # caches successes only, so a lookup that fails once does not
+                # take routing to that host down for a negative-cache TTL.
+                self.session = aiohttp.ClientSession()
+
+    async def _ensure_poll_session(self) -> None:
+        if self._poll_session is not None and not self._poll_session.closed:
+            return
+        async with self._session_lock:
+            if self._poll_session is None or self._poll_session.closed:
                 # use_dns_cache=False delegates positive/negative caching and
                 # TTL handling to the shared host probe resolver.
-                self.session = aiohttp.ClientSession(
+                self._poll_session = aiohttp.ClientSession(
                     connector=aiohttp.TCPConnector(
                         resolver=HostnameResolver(),
                         use_dns_cache=False,
@@ -305,6 +320,8 @@ class OpenAIGateway:
     async def close(self) -> None:
         if self.session and not self.session.closed:
             await self.session.close()
+        if self._poll_session and not self._poll_session.closed:
+            await self._poll_session.close()
         for t in self._pending_tasks:
             t.cancel()
         self._pending_tasks.clear()
@@ -363,8 +380,8 @@ class OpenAIGateway:
 
     async def refresh_model_registry(self) -> None:
         """Refresh the model registry from all hosts and store in Redis."""
-        await self._ensure_session()
-        if not self.session:
+        await self._ensure_poll_session()
+        if not self._poll_session:
             return
 
         from app.socketio_app.host_handlers import (
@@ -446,7 +463,7 @@ class OpenAIGateway:
                     try:
                         url = f"{host.url}/instances"
                         headers = {"X-API-Key": host.api_key}
-                        async with self.session.get(
+                        async with self._poll_session.get(
                             url,
                             headers=headers,
                             timeout=aiohttp.ClientTimeout(total=5),

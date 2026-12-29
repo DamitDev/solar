@@ -571,7 +571,26 @@ async def test_probe_all_instances_marks_healthy_while_slow_probe_in_flight(
 
 
 @pytest.mark.anyio
-async def test_ensure_session_uses_isolated_hostname_resolver():
+async def test_poll_session_uses_isolated_hostname_resolver():
+    gw = gateway.OpenAIGateway()
+    try:
+        await gw._ensure_poll_session()
+        session = gw._poll_session
+        assert isinstance(session, aiohttp.ClientSession)
+        connector = session.connector
+        assert isinstance(connector, aiohttp.TCPConnector)
+        assert isinstance(getattr(connector, "_resolver", None), HostnameResolver)
+        assert connector.use_dns_cache is False
+
+        await gw._ensure_poll_session()
+        assert gw._poll_session is session
+    finally:
+        await gw.close()
+
+
+@pytest.mark.anyio
+async def test_data_plane_session_keeps_aiohttp_default_resolver():
+    """Routing must not resolve through the probe cache's negative entries."""
     gw = gateway.OpenAIGateway()
     try:
         await gw._ensure_session()
@@ -579,8 +598,7 @@ async def test_ensure_session_uses_isolated_hostname_resolver():
         assert isinstance(session, aiohttp.ClientSession)
         connector = session.connector
         assert isinstance(connector, aiohttp.TCPConnector)
-        assert isinstance(getattr(connector, "_resolver", None), HostnameResolver)
-        assert connector.use_dns_cache is False
+        assert not isinstance(getattr(connector, "_resolver", None), HostnameResolver)
 
         await gw._ensure_session()
         assert gw.session is session

@@ -372,6 +372,32 @@ async def test_resolve_host_cache_prunes_expired_entries_on_write(monkeypatch):
 
 
 @pytest.mark.anyio
+async def test_resolve_host_expiry_sweep_is_budgeted_between_stores(monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(host_resolver, "_now", lambda: now[0])
+    monkeypatch.setattr(
+        host_resolver, "_lookup_sync", lambda hostname, family: (_address("10.0.0.7"),)
+    )
+
+    await resolve_host("first.example", 8001)
+    # An already-expired entry: only a full sweep removes it, and the sweep has
+    # just run for the store above, so this store is inside the budget window.
+    host_resolver._cache[("stale.example", 0)] = (
+        now[0] - 1.0,
+        (_address("10.0.0.9"),),
+    )
+
+    await resolve_host("second.example", 8001)
+
+    assert ("stale.example", 0) in host_resolver._cache
+
+    now[0] += host_resolver._PRUNE_INTERVAL_S
+    await resolve_host("third.example", 8001)
+
+    assert ("stale.example", 0) not in host_resolver._cache
+
+
+@pytest.mark.anyio
 async def test_resolve_host_cache_is_bounded(monkeypatch):
     monkeypatch.setattr(host_resolver, "_MAX_CACHE_ENTRIES", 2)
     monkeypatch.setattr(
