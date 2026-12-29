@@ -1464,6 +1464,41 @@ def test_submit_lookup_logs_debug_when_probe_lanes_are_saturated(monkeypatch, ca
     assert "gpu.dc1.local" in message
 
 
+def test_submit_lookup_leaves_no_primary_slot_charge_when_executor_acquisition_fails(
+    monkeypatch,
+):
+    def fail_executor():
+        raise RuntimeError("cannot schedule new futures after shutdown")
+
+    monkeypatch.setattr(host_resolver, "_get_executor", fail_executor)
+    monkeypatch.setattr(host_resolver, "_probe_primary_active", 0)
+
+    with pytest.raises(RuntimeError):
+        host_resolver._submit_lookup("probe", "gpu.dc1.local", 0)
+
+    assert host_resolver._probe_primary_active == 0
+
+
+def test_submit_lookup_leaves_no_reserve_slot_charge_when_executor_acquisition_fails(
+    monkeypatch,
+):
+    def fail_reserve_executor():
+        raise RuntimeError("cannot schedule new futures after shutdown")
+
+    monkeypatch.setattr(host_resolver, "_get_executor", lambda: object())
+    monkeypatch.setattr(host_resolver, "_get_reserve_executor", fail_reserve_executor)
+    monkeypatch.setattr(
+        host_resolver, "_probe_primary_active", host_resolver._EXECUTOR_WORKERS
+    )
+    monkeypatch.setattr(host_resolver, "_probe_reserve_active", 0)
+
+    with pytest.raises(RuntimeError):
+        host_resolver._submit_lookup("probe", "gpu.dc1.local", 0)
+
+    assert host_resolver._probe_primary_active == host_resolver._EXECUTOR_WORKERS
+    assert host_resolver._probe_reserve_active == 0
+
+
 @pytest.mark.anyio
 async def test_probe_lanes_admit_concurrent_lookups_up_to_capacity(monkeypatch):
     # _probe_all_instances_once sizes its probe-pass semaphore from

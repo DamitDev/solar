@@ -1,4 +1,5 @@
 import asyncio
+import errno
 import socket
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock
@@ -237,20 +238,42 @@ async def test_tcp_connect_ok_preserves_scoped_ipv6_zone(monkeypatch):
 
 @pytest.mark.anyio
 async def test_connect_scoped_address_uses_resolved_sockaddr(monkeypatch):
-    calls = []
+    connect_calls = []
     closed = []
     blocking = []
+    writers = []
 
     class FakeSocket:
         def setblocking(self, flag):
             blocking.append(flag)
+
+        def connect(self, sockaddr):
+            connect_calls.append(sockaddr)
+            raise BlockingIOError(errno.EINPROGRESS, "connect in progress")
+
+        def getsockopt(self, level, optname):
+            assert (level, optname) == (socket.SOL_SOCKET, socket.SO_ERROR)
+            return 0
+
+        def fileno(self):
+            return 7
 
         def close(self):
             closed.append(True)
 
     class FakeLoop:
         async def sock_connect(self, sock, sockaddr):
-            calls.append((sock, sockaddr))
+            raise AssertionError(
+                "scoped connect must not use loop.sock_connect: uvloop "
+                "re-resolves address[:2] and drops the scope id"
+            )
+
+        def add_writer(self, fd, callback):
+            writers.append(("add", fd))
+            callback()
+
+        def remove_writer(self, fd):
+            writers.append(("remove", fd))
 
     fake_socket = FakeSocket()
     monkeypatch.setattr(
@@ -266,8 +289,100 @@ async def test_connect_scoped_address_uses_resolved_sockaddr(monkeypatch):
 
     assert await gateway._connect_scoped_address(address, 0.5) is True
 
-    assert calls == [(fake_socket, ("fe80::1", 8001, 0, 1))]
+    assert connect_calls == [("fe80::1", 8001, 0, 1)]
     assert blocking == [False]
+    assert writers == [("add", 7), ("remove", 7)]
+    assert closed == [True]
+
+
+@pytest.mark.anyio
+async def test_connect_scoped_address_returns_false_when_socket_error_is_set(
+    monkeypatch,
+):
+    closed = []
+
+    class FakeSocket:
+        def setblocking(self, flag):
+            pass
+
+        def connect(self, sockaddr):
+            raise BlockingIOError(errno.EINPROGRESS, "connect in progress")
+
+        def getsockopt(self, level, optname):
+            assert (level, optname) == (socket.SOL_SOCKET, socket.SO_ERROR)
+            return errno.ECONNREFUSED
+
+        def fileno(self):
+            return 7
+
+        def close(self):
+            closed.append(True)
+
+    class FakeLoop:
+        def add_writer(self, fd, callback):
+            callback()
+
+        def remove_writer(self, fd):
+            pass
+
+    fake_socket = FakeSocket()
+    monkeypatch.setattr(
+        gateway.socket, "socket", lambda family, socktype, proto: fake_socket
+    )
+    monkeypatch.setattr(gateway.asyncio, "get_running_loop", lambda: FakeLoop())
+    address = ResolvedAddress(
+        family=socket.AF_INET6,
+        socktype=socket.SOCK_STREAM,
+        proto=socket.IPPROTO_TCP,
+        sockaddr=("fe80::1", 8001, 0, 1),
+    )
+
+    assert await gateway._connect_scoped_address(address, 0.5) is False
+    assert closed == [True]
+
+
+@pytest.mark.anyio
+async def test_connect_scoped_address_returns_false_on_timeout(monkeypatch):
+    closed = []
+    removed = []
+
+    class FakeSocket:
+        def setblocking(self, flag):
+            pass
+
+        def connect(self, sockaddr):
+            raise BlockingIOError(errno.EINPROGRESS, "connect in progress")
+
+        def getsockopt(self, level, optname):
+            raise AssertionError("timed-out connect must not read SO_ERROR")
+
+        def fileno(self):
+            return 7
+
+        def close(self):
+            closed.append(True)
+
+    class FakeLoop:
+        def add_writer(self, fd, callback):
+            pass
+
+        def remove_writer(self, fd):
+            removed.append(fd)
+
+    fake_socket = FakeSocket()
+    monkeypatch.setattr(
+        gateway.socket, "socket", lambda family, socktype, proto: fake_socket
+    )
+    monkeypatch.setattr(gateway.asyncio, "get_running_loop", lambda: FakeLoop())
+    address = ResolvedAddress(
+        family=socket.AF_INET6,
+        socktype=socket.SOCK_STREAM,
+        proto=socket.IPPROTO_TCP,
+        sockaddr=("fe80::1", 8001, 0, 1),
+    )
+
+    assert await gateway._connect_scoped_address(address, 0.01) is False
+    assert removed == [7]
     assert closed == [True]
 
 
@@ -279,18 +394,16 @@ async def test_connect_scoped_address_returns_false_on_error(monkeypatch):
         def setblocking(self, flag):
             pass
 
+        def connect(self, sockaddr):
+            raise ConnectionRefusedError("connection refused")
+
         def close(self):
             closed.append(True)
-
-    class FakeLoop:
-        async def sock_connect(self, sock, sockaddr):
-            raise RuntimeError("uvloop connect failure")
 
     fake_socket = FakeSocket()
     monkeypatch.setattr(
         gateway.socket, "socket", lambda family, socktype, proto: fake_socket
     )
-    monkeypatch.setattr(gateway.asyncio, "get_running_loop", lambda: FakeLoop())
     address = ResolvedAddress(
         family=socket.AF_INET6,
         socktype=socket.SOCK_STREAM,

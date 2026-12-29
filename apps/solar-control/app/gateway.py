@@ -107,9 +107,13 @@ async def _connect_scoped_address(address: ResolvedAddress, timeout: float) -> b
     """Connect directly to a scoped IPv6 sockaddr without host re-parsing.
 
     Passing a ``fe80::1%1`` string to ``asyncio.open_connection`` makes
-    CPython's and uvloop's numeric fast path fall back to loop getaddrinfo.
-    A nonblocking socket connected with the resolved sockaddr keeps the scope
-    id and stays off the loop's shared DNS worker pool.
+    CPython's and uvloop's numeric fast path fall back to loop getaddrinfo,
+    and uvloop's ``loop.sock_connect`` re-resolves only ``address[:2]``
+    through that lookup: the scope id is dropped and, because the numeric
+    fast path needs an explicit socket type, the lookup lands on libuv's
+    shared DNS worker pool. Connecting the nonblocking socket itself keeps
+    the scope id and the probe off that pool; writability is awaited with
+    ``add_writer`` and the outcome read from ``SO_ERROR``.
     """
     try:
         sock = socket.socket(address.family, address.socktype, address.proto)
@@ -117,12 +121,20 @@ async def _connect_scoped_address(address: ResolvedAddress, timeout: float) -> b
         return False
     try:
         sock.setblocking(False)
+        try:
+            sock.connect(address.sockaddr)
+        except BlockingIOError:
+            pass
+        else:
+            return True
         loop = asyncio.get_running_loop()
-        await asyncio.wait_for(
-            loop.sock_connect(sock, address.sockaddr),
-            timeout=timeout,
-        )
-        return True
+        writable = asyncio.Event()
+        loop.add_writer(sock.fileno(), writable.set)
+        try:
+            await asyncio.wait_for(writable.wait(), timeout=timeout)
+        finally:
+            loop.remove_writer(sock.fileno())
+        return sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) == 0
     except (asyncio.TimeoutError, OSError, RuntimeError):
         return False
     finally:

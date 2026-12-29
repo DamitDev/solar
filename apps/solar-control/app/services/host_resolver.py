@@ -203,20 +203,25 @@ def _submit_lookup(
     release = None
     if lane == "http":
         executor = _get_http_executor()
-    elif (primary_generation := _reserve_probe_primary_slot()) is not None:
-        executor = _get_executor()
-        release = partial(_release_probe_primary_slot, primary_generation)
-    elif (reserve_generation := _reserve_probe_reserve_slot()) is not None:
-        executor = _get_reserve_executor()
-        release = partial(_release_probe_reserve_slot, reserve_generation)
     else:
-        # Both probe lanes are saturated: fail fast and let the caller report
-        # busy instead of queueing unbounded behind slow lookups.
-        logger.debug(
-            "Host probe DNS lanes saturated; failing lookup for %s fast as busy",
-            hostname,
-        )
-        return None
+        # Acquire each lane's executor before reserving its slot: an exception
+        # from executor acquisition must not leave a reserved slot behind, as
+        # that would permanently shrink the lane.
+        executor = _get_executor()
+        if (primary_generation := _reserve_probe_primary_slot()) is not None:
+            release = partial(_release_probe_primary_slot, primary_generation)
+        else:
+            executor = _get_reserve_executor()
+            if (reserve_generation := _reserve_probe_reserve_slot()) is not None:
+                release = partial(_release_probe_reserve_slot, reserve_generation)
+            else:
+                # Both probe lanes are saturated: fail fast and let the caller
+                # report busy instead of queueing unbounded behind slow lookups.
+                logger.debug(
+                    "Host probe DNS lanes saturated; failing lookup for %s fast as busy",
+                    hostname,
+                )
+                return None
     try:
         future = executor.submit(_lookup_sync, hostname, family)
     except RuntimeError:
