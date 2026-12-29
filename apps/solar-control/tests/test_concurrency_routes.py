@@ -17,7 +17,7 @@ GROUP_DB = "app.routes.management.concurrency.concurrency_group_db"
 IDEAL_DB = "app.routes.management.concurrency.concurrency_ideal_db"
 STORE = "app.routes.management.concurrency.concurrency_store"
 REGISTRY = "app.routes.management.concurrency.registry_store"
-VIRTUAL_DB = "app.routes.management.concurrency.virtual_model_db"
+VIRTUAL_DB = "app.database.virtual_models.virtual_model_db"
 INVALIDATE = "app.routes.management.concurrency.invalidate_concurrency_policy"
 
 ROUTE_CASES = [
@@ -407,7 +407,6 @@ class TestLoadRoute:
             "qwen3.6:35b",
             "solo",
             "solo-active",
-            "team-chat",
             "wind",
         ]
         by_alias = {entry["alias"]: entry for entry in data["models"]}
@@ -424,16 +423,14 @@ class TestLoadRoute:
             "active": 2,
             "ideal": None,
         }
-        assert by_alias["team-chat"] == {
-            "alias": "team-chat",
-            "active": 0,
-            "ideal": None,
-        }
         assert by_alias["wind"] == {"alias": "wind", "active": 0, "ideal": None}
         assert "stale" not in by_alias
+        # A virtual model name has no admission counter of its own: admission
+        # counts the resolved target alias, so the virtual name must not appear.
+        assert "team-chat" not in by_alias
         invalidation.assert_not_awaited()
 
-    def test_load_degrades_registry_and_virtual_errors(self, client, invalidation):
+    def test_load_degrades_registry_error(self, client, invalidation):
         with (
             patch(f"{STORE}.list_model_active", new=AsyncMock(return_value={})),
             patch(
@@ -444,10 +441,6 @@ class TestLoadRoute:
             patch(
                 f"{REGISTRY}.get_registry",
                 new=AsyncMock(side_effect=RuntimeError("registry down")),
-            ),
-            patch(
-                f"{VIRTUAL_DB}.list_all",
-                new=AsyncMock(side_effect=RuntimeError("db down")),
             ),
         ):
             response = client.get("/api/concurrency/load", headers=MANAGEMENT_KEY)
@@ -472,7 +465,6 @@ class TestLoadRoute:
                 new=AsyncMock(return_value=[_group("team-a", {"wind": 5})]),
             ),
             patch(f"{REGISTRY}.get_registry", new=AsyncMock(return_value={})),
-            patch(f"{VIRTUAL_DB}.list_all", new=AsyncMock(return_value=[])),
         ):
             response = client.get("/api/concurrency/load", headers=MANAGEMENT_KEY)
 
@@ -494,7 +486,6 @@ class TestLoadRoute:
             patch(f"{IDEAL_DB}.list_all", new=AsyncMock(return_value=[])),
             patch(f"{GROUP_DB}.list_all", new=AsyncMock(return_value=[])),
             patch(f"{REGISTRY}.get_registry", new=AsyncMock(return_value={})),
-            patch(f"{VIRTUAL_DB}.list_all", new=AsyncMock(return_value=[])),
         ):
             response = client.get("/api/concurrency/load", headers=MANAGEMENT_KEY)
 

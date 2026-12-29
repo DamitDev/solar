@@ -33,7 +33,6 @@ from app.database.concurrency import (
     normalize_limits_map,
     validate_ideal,
 )
-from app.database.virtual_models import virtual_model_db
 from app.redis_state import concurrency_store, registry_store
 from app.services.concurrency_policy import invalidate_concurrency_policy
 
@@ -214,15 +213,6 @@ async def _registry_aliases() -> set[str]:
     return {alias for alias, instances in registry.items() if instances}
 
 
-async def _virtual_model_aliases() -> set[str]:
-    try:
-        models = await virtual_model_db.list_all()
-    except Exception as exc:  # noqa: BLE001 - degraded page must still render
-        logger.warning("Concurrency load: failed to read virtual models: %s", exc)
-        return set()
-    return {model.name for model in models if model.name}
-
-
 async def _model_active() -> dict[str, int]:
     try:
         return await concurrency_store.list_model_active()
@@ -241,10 +231,7 @@ async def get_concurrency_load() -> ConcurrencyLoadResponse:
     for group in await concurrency_group_db.list_all():
         group_aliases.update(group.limits)
     registry_aliases = await _registry_aliases()
-    virtual_aliases = await _virtual_model_aliases()
-    aliases = (
-        set(active) | set(ideals) | group_aliases | registry_aliases | virtual_aliases
-    )
+    aliases = set(active) | set(ideals) | group_aliases | registry_aliases
     return ConcurrencyLoadResponse(
         generated_at=datetime.now(timezone.utc),
         models=[

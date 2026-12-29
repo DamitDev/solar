@@ -224,10 +224,9 @@ The model list is the sorted union of:
 - aliases with active admission counters;
 - aliases with configured ideals;
 - aliases referenced in any group limits map;
-- aliases present in the live routing registry with at least one instance;
-- virtual model names from the virtual model store.
+- aliases present in the live routing registry with at least one instance.
 
-`active` defaults to 0 when no counter exists and `ideal` is `null` when no ideal is configured. Registry and virtual model lookups degrade to empty sets with a warning on failure, so configured data still renders when one source is unavailable.
+`active` defaults to 0 when no counter exists and `ideal` is `null` when no ideal is configured. Registry lookups degrade to an empty set with a warning on failure, so configured data still renders when the registry is unavailable.
 
 ### 6.4 API key fields
 
