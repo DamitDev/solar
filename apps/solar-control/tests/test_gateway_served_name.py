@@ -561,7 +561,7 @@ class TestAdvertisedModels:
         """A client discovers models here and sends the id straight back, so an
         id only SGLang knows would 404 on the next call."""
         gateway = OpenAIGateway()
-        gateway.session = _RecordingSession(
+        gateway._poll_session = _RecordingSession(
             _Response(200, {"models": [], "data": [{"id": SERVED, "object": "model"}]})
         )
 

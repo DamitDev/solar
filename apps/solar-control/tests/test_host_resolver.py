@@ -482,7 +482,7 @@ async def test_resolve_host_deduplicates_concurrent_lookups(monkeypatch):
                 break
             await asyncio.sleep(0.01)
         assert started.is_set()
-        assert list(host_resolver._inflight) == [("gpu.dc1.local", 0)]
+        assert list(host_resolver._inflight) == [("gpu.dc1.local", 0, "probe")]
         release.set()
         results = await asyncio.gather(*tasks)
         await _wait_for_inflight_cleanup()
@@ -512,7 +512,7 @@ async def test_resolve_host_first_caller_cancellation_keeps_shared_lookup(monkey
     monkeypatch.setattr(host_resolver, "_lookup_sync", lookup)
     first = asyncio.create_task(resolve_host("gpu.dc1.local", 8001))
     second = None
-    key = ("gpu.dc1.local", 0)
+    key = ("gpu.dc1.local", 0, "probe")
     try:
         for _ in range(500):
             if started.is_set():
@@ -556,7 +556,7 @@ async def test_resolve_host_wait_for_timeout_keeps_shared_lookup(monkeypatch):
     monkeypatch.setattr(host_resolver, "_lookup_sync", lookup)
     caller = asyncio.create_task(resolve_host("gpu.dc1.local", 8001))
     second = None
-    key = ("gpu.dc1.local", 0)
+    key = ("gpu.dc1.local", 0, "probe")
     try:
         for _ in range(500):
             if started.is_set():
@@ -620,8 +620,8 @@ async def test_resolve_host_deduplicates_by_family(monkeypatch):
             ("gpu.dc1.local", socket.AF_INET6),
         }
         assert set(host_resolver._inflight) == {
-            ("gpu.dc1.local", socket.AF_INET),
-            ("gpu.dc1.local", socket.AF_INET6),
+            ("gpu.dc1.local", socket.AF_INET, "probe"),
+            ("gpu.dc1.local", socket.AF_INET6, "probe"),
         }
         release.set()
         result_v4, result_v6 = await asyncio.gather(ipv4, ipv6)
@@ -651,7 +651,7 @@ def test_resolve_host_replaces_foreign_loop_inflight_task(monkeypatch):
         foreign_loop.run_until_complete(stale)
     finally:
         foreign_loop.close()
-    key = ("gpu.dc1.local", 0)
+    key = ("gpu.dc1.local", 0, "probe")
     host_resolver._inflight[key] = stale
 
     async def run_resolve():
@@ -697,7 +697,7 @@ async def test_resolve_host_caches_lookup_exception_as_negative_result(monkeypat
 
 @pytest.mark.anyio
 async def test_reset_host_resolver_cache_only_clears_finished_inflight():
-    key = ("gpu.dc1.local", 0)
+    key = ("gpu.dc1.local", 0, "probe")
     gate = asyncio.Event()
 
     async def pending():
@@ -723,7 +723,7 @@ async def test_reset_host_resolver_cache_only_clears_finished_inflight():
 
 @pytest.mark.anyio
 async def test_drop_inflight_only_removes_matching_task():
-    key = ("gpu.dc1.local", 0)
+    key = ("gpu.dc1.local", 0, "probe")
     first = asyncio.create_task(asyncio.sleep(0))
     second = asyncio.create_task(asyncio.sleep(0))
     await asyncio.gather(first, second)
@@ -788,7 +788,7 @@ async def test_run_lookup_propagates_task_cancellation(monkeypatch):
     executor = _QueuedExecutor()
     monkeypatch.setattr(host_resolver, "_get_executor", lambda: executor)
     task = asyncio.create_task(
-        host_resolver._run_lookup(("gpu.dc1.local", 0), "gpu.dc1.local", 0)
+        host_resolver._run_lookup(("gpu.dc1.local", 0, "probe"), "gpu.dc1.local", 0)
     )
     try:
         for _ in range(100):
@@ -1262,7 +1262,7 @@ async def test_run_lookup_skips_cache_when_not_inflight_owner(monkeypatch):
         "_lookup_sync",
         lambda hostname, family: (_address("10.0.0.7"),),
     )
-    key = ("gpu.dc1.local", 0)
+    key = ("gpu.dc1.local", 0, "probe")
     other = asyncio.create_task(asyncio.sleep(10))
     host_resolver._inflight[key] = other
     try:
@@ -1276,3 +1276,95 @@ async def test_run_lookup_skips_cache_when_not_inflight_owner(monkeypatch):
         other.cancel()
         await asyncio.gather(other, return_exceptions=True)
         host_resolver._inflight.pop(key, None)
+
+
+@pytest.mark.anyio
+async def test_http_lane_does_not_join_inflight_probe_lookup(monkeypatch):
+    probe_release = threading.Event()
+    calls: list[tuple[str, int, str]] = []
+
+    def lookup(hostname, family):
+        thread_name = threading.current_thread().name
+        calls.append((hostname, family, thread_name))
+        if thread_name.startswith("solar-host-dns-http"):
+            return (_address("10.0.0.8"),)
+        assert probe_release.wait(timeout=5)
+        return (_address("10.0.0.7"),)
+
+    monkeypatch.setattr(host_resolver, "_lookup_sync", lookup)
+    probe = asyncio.create_task(resolve_host("gpu.dc1.local", 8001))
+    try:
+        for _ in range(500):
+            if calls:
+                break
+            await asyncio.sleep(0.01)
+        assert len(calls) == 1
+
+        http_result = await asyncio.wait_for(
+            resolve_host("gpu.dc1.local", 8002, lane="http"), timeout=2.0
+        )
+
+        assert http_result[0].sockaddr == ("10.0.0.8", 8002)
+        assert len(calls) == 2
+        assert calls[1][2].startswith("solar-host-dns-http")
+        probe_release.set()
+        probe_result = await probe
+        await _wait_for_inflight_cleanup()
+
+        assert probe_result[0].sockaddr == ("10.0.0.7", 8001)
+        assert host_resolver._inflight == {}
+    finally:
+        probe_release.set()
+        await _finish_test_tasks(probe)
+
+
+@pytest.mark.anyio
+async def test_resolve_host_fails_fast_when_probe_lanes_are_saturated(monkeypatch):
+    release = threading.Event()
+    started: list[str] = []
+    started_lock = threading.Lock()
+    capacity = host_resolver._EXECUTOR_WORKERS + host_resolver._RESERVED_PROBE_WORKERS
+
+    def lookup(hostname, family):
+        with started_lock:
+            started.append(hostname)
+        release.wait(timeout=10.0)
+
+    monkeypatch.setattr(host_resolver, "_lookup_sync", lookup)
+    tasks = [
+        asyncio.create_task(resolve_host(f"slow-{index}.dc1.local", 8001))
+        for index in range(capacity)
+    ]
+    try:
+        for _ in range(500):
+            with started_lock:
+                if len(started) == capacity:
+                    break
+            await asyncio.sleep(0.01)
+        with started_lock:
+            assert len(started) == capacity
+
+        result = await asyncio.wait_for(
+            resolve_host("healthy.dc1.local", 8001), timeout=1.0
+        )
+
+        assert result == []
+        assert "healthy.dc1.local" not in started
+        assert ("healthy.dc1.local", 0) not in host_resolver._cache
+    finally:
+        release.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        for _ in range(200):
+            if (
+                host_resolver._probe_primary_active == 0
+                and getattr(host_resolver, "_probe_reserve_active", 0) == 0
+            ):
+                break
+            await asyncio.sleep(0.01)
+        assert host_resolver._probe_primary_active == 0
+        assert getattr(host_resolver, "_probe_reserve_active", 0) == 0
+        await _wait_for_inflight_cleanup()
+
+    after = await resolve_host("healthy.dc1.local", 8001)
+    assert after == []
+    assert "healthy.dc1.local" in started

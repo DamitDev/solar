@@ -61,6 +61,71 @@ async def _reconnect_server():
         await server.close()
 
 
+@asynccontextmanager
+async def _fanout_server():
+    async def handle_models(request):
+        return web.json_response(
+            {
+                "models": [
+                    {
+                        "name": "model-fanout",
+                        "model": "model-fanout",
+                        "details": {"format": "gguf"},
+                    }
+                ],
+                "data": [
+                    {
+                        "id": "model-fanout",
+                        "object": "model",
+                        "meta": {"n_ctx_train": 262144},
+                        "details": {"format": "gguf"},
+                    }
+                ],
+            }
+        )
+
+    async def handle_instance(request):
+        return web.json_response(
+            {
+                "id": "inst-fanout",
+                "config": {"backend_type": "llamacpp", "ctx_size": 40960},
+            }
+        )
+
+    app = web.Application()
+    app.router.add_get("/v1/models", handle_models)
+    app.router.add_get("/instances/{instance_id}", handle_instance)
+    server = TestServer(app, host="127.0.0.1")
+    await server.start_server()
+    try:
+        yield server.port
+    finally:
+        await server.close()
+
+
+@asynccontextmanager
+async def _last_generation_server():
+    async def handle_last_generation(request):
+        return web.json_response(
+            {
+                "prompt_tokens": 12,
+                "generated_tokens": 7,
+                "cached_tokens": 5,
+            }
+        )
+
+    app = web.Application()
+    app.router.add_get(
+        "/instances/{instance_id}/last-generation", handle_last_generation
+    )
+    server = TestServer(app, host="127.0.0.1")
+    await server.start_server()
+    try:
+        yield server.port
+    finally:
+        await server.close()
+
+
 def _patch_refresh(monkeypatch, host, *, cached_instances=None, previous_registry=None):
     from app.socketio_app import host_handlers
 
@@ -848,3 +913,79 @@ async def test_refresh_model_registry_ip_literal_skips_custom_resolver(monkeypat
         registry = mocks["set_registry"].await_args.args[0]
         assert list(registry) == ["model-literal"]
         assert registry["model-literal"][0].instance_id == "inst-literal"
+
+
+@pytest.mark.anyio
+async def test_models_fanout_probes_through_isolated_poll_lane(monkeypatch):
+    lookup_calls = []
+
+    def fake_lookup(hostname, family):
+        lookup_calls.append((hostname, family))
+        return (_address("127.0.0.1"),)
+
+    monkeypatch.setattr(host_resolver, "_lookup_sync", fake_lookup)
+    async with _fanout_server() as port:
+        entry = RegistryEntry(
+            host_id="host-fanout",
+            instance_id="inst-fanout",
+            url=f"http://fanout-probe.dc1.local:{port}",
+            api_key="instance-key",
+            model_alias="model-fanout",
+            backend_type="llamacpp",
+        )
+        host = Host(
+            id="host-fanout",
+            name="Fanout Host",
+            url=f"http://fanout-probe.dc1.local:{port}",
+            api_key="host-key",
+            status=HostStatus.ONLINE,
+        )
+        monkeypatch.setattr(
+            gateway.registry_store,
+            "get_registry",
+            AsyncMock(return_value={"model-fanout": [entry]}),
+        )
+        monkeypatch.setattr(gateway.host_db, "get_host", AsyncMock(return_value=host))
+        gw = gateway.OpenAIGateway()
+        try:
+            result = await gw.get_available_models()
+        finally:
+            await gw.close()
+
+    assert gw.session is None
+    assert result["data"][0]["meta"]["n_ctx_train"] == 40960
+    assert result["models"][0]["details"]["context_length"] == 40960
+    assert lookup_calls
+    assert {call[0] for call in lookup_calls} == {"fanout-probe.dc1.local"}
+
+
+@pytest.mark.anyio
+async def test_last_generation_probe_uses_isolated_poll_lane(monkeypatch):
+    lookup_calls = []
+
+    def fake_lookup(hostname, family):
+        lookup_calls.append((hostname, family))
+        return (_address("127.0.0.1"),)
+
+    monkeypatch.setattr(host_resolver, "_lookup_sync", fake_lookup)
+    async with _last_generation_server() as port:
+        host = Host(
+            id="host-telemetry",
+            name="Telemetry Host",
+            url=f"http://telemetry-probe.dc1.local:{port}",
+            api_key="host-key",
+            status=HostStatus.ONLINE,
+        )
+        monkeypatch.setattr(gateway.host_db, "get_host", AsyncMock(return_value=host))
+        gw = gateway.OpenAIGateway()
+        try:
+            metrics = await gw._fetch_last_generation_metrics(
+                "host-telemetry", "inst-telemetry"
+            )
+        finally:
+            await gw.close()
+
+    assert gw.session is None
+    assert metrics is not None
+    assert metrics["cached_tokens"] == 5
+    assert [call[0] for call in lookup_calls] == ["telemetry-probe.dc1.local"]

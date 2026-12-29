@@ -29,6 +29,8 @@ from aiohttp.abc import AbstractResolver, ResolveResult
 # outage cannot create unbounded threads. Probe lookups overflow into the
 # reserved probe lane once the base executor is occupied; gateway HTTP polling
 # uses its own lane so probe DNS saturation cannot delay registry refreshes.
+# When both probe lanes are full a new lookup fails fast as busy instead of
+# queueing behind multi-second getaddrinfo calls.
 _EXECUTOR_WORKERS = 8
 _RESERVED_PROBE_WORKERS = 8
 _HTTP_EXECUTOR_WORKERS = 8
@@ -79,13 +81,15 @@ _LookupResult = tuple[ResolvedAddress, ...] | None
 _CacheEntry = tuple[float, _LookupResult]
 
 _cache: dict[tuple[str, int], _CacheEntry] = {}
-_inflight: dict[tuple[str, int], asyncio.Task[_LookupResult]] = {}
+_inflight: dict[tuple[str, int, str], asyncio.Task[_LookupResult]] = {}
 _executor: ThreadPoolExecutor | None = None
 _reserve_executor: ThreadPoolExecutor | None = None
 _http_executor: ThreadPoolExecutor | None = None
 _executor_lock = threading.Lock()
 _probe_primary_active = 0
 _probe_primary_lock = threading.Lock()
+_probe_reserve_active = 0
+_probe_reserve_lock = threading.Lock()
 _next_prune_at = 0.0
 
 
@@ -141,27 +145,48 @@ def _release_probe_primary_slot() -> None:
             _probe_primary_active -= 1
 
 
+def _reserve_probe_reserve_slot() -> bool:
+    global _probe_reserve_active
+    with _probe_reserve_lock:
+        if _probe_reserve_active < _RESERVED_PROBE_WORKERS:
+            _probe_reserve_active += 1
+            return True
+    return False
+
+
+def _release_probe_reserve_slot() -> None:
+    global _probe_reserve_active
+    with _probe_reserve_lock:
+        if _probe_reserve_active > 0:
+            _probe_reserve_active -= 1
+
+
 def _submit_lookup(
     lane: str,
     hostname: str,
     family: int,
 ):
-    counted = False
+    release = None
     if lane == "http":
         executor = _get_http_executor()
     elif _reserve_probe_primary_slot():
         executor = _get_executor()
-        counted = True
-    else:
+        release = _release_probe_primary_slot
+    elif _reserve_probe_reserve_slot():
         executor = _get_reserve_executor()
+        release = _release_probe_reserve_slot
+    else:
+        # Both probe lanes are saturated: fail fast and let the caller report
+        # busy instead of queueing unbounded behind slow lookups.
+        return None
     try:
         future = executor.submit(_lookup_sync, hostname, family)
     except RuntimeError:
-        if counted:
-            _release_probe_primary_slot()
+        if release is not None:
+            release()
         raise
-    if counted:
-        future.add_done_callback(lambda _future: _release_probe_primary_slot())
+    if release is not None:
+        future.add_done_callback(lambda _future: release())
     return future
 
 
@@ -194,7 +219,7 @@ def reset_host_resolver_cache() -> None:
 
 
 def _drop_inflight(
-    key: tuple[str, int],
+    key: tuple[str, int, str],
     task: asyncio.Task[_LookupResult],
 ) -> None:
     if _inflight.get(key) is task:
@@ -282,7 +307,7 @@ def _with_port(addresses: _LookupResult, port: int) -> list[ResolvedAddress]:
 
 
 async def _run_lookup(
-    key: tuple[str, int],
+    key: tuple[str, int, str],
     hostname: str,
     family: int,
     *,
@@ -296,6 +321,10 @@ async def _run_lookup(
         except RuntimeError:
             # Executor shutdown during graceful exit is not a DNS failure; do
             # not poison the negative cache with a lifecycle error.
+            return None
+        if future is None:
+            # Both probe lanes are saturated: report busy without queueing
+            # behind slow lookups and without caching a negative answer.
             return None
         try:
             addresses = await asyncio.wrap_future(future, loop=loop)
@@ -311,7 +340,7 @@ async def _run_lookup(
     # A task replaced by another loop must not overwrite the newer owner's
     # cache entry when the old task eventually finishes.
     if cache_result and _inflight.get(key) is asyncio.current_task():
-        _store_cache(key, addresses, _now())
+        _store_cache((hostname, family), addresses, _now())
     return addresses
 
 
@@ -363,22 +392,25 @@ async def resolve_host(
                 return _with_port(cached_addresses, port)
             _cache.pop(key, None)
 
-    task = _inflight.get(key)
+    # In-flight lookups are joined per lane: an HTTP poll must not wait on a
+    # queued probe lookup for the same name. The result cache stays shared.
+    inflight_key = (hostname, family, lane)
+    task = _inflight.get(inflight_key)
     if task is not None and task.get_loop() is not asyncio.get_running_loop():
-        _inflight.pop(key, None)
+        _inflight.pop(inflight_key, None)
         task = None
     if task is None:
         task = asyncio.create_task(
             _run_lookup(
-                key,
+                inflight_key,
                 hostname,
                 family,
                 cache_result=not is_literal,
                 lane=lane,
             )
         )
-        _inflight[key] = task
-        task.add_done_callback(lambda done, key=key: _drop_inflight(key, done))
+        _inflight[inflight_key] = task
+        task.add_done_callback(lambda done, key=inflight_key: _drop_inflight(key, done))
     try:
         addresses = await asyncio.shield(task)
     except Exception:  # noqa: BLE001 - keep probe path failure-safe

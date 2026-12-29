@@ -243,10 +243,12 @@ class OpenAIGateway:
 
     def __init__(self) -> None:
         self.session: aiohttp.ClientSession | None = None
-        # Host HTTP polling gets its own session: its connector resolves through
-        # the isolated probe resolver and its cache. The data-plane session
-        # above keeps aiohttp's default resolver, so a negative lookup cached
-        # for a probe or poll cannot fail routing to that host for its TTL.
+        # Host and instance probes (registry polling, /v1/models fan-out,
+        # context-size and last-generation reads) get their own session: its
+        # connector resolves through the isolated probe resolver and its cache.
+        # The data-plane session above keeps aiohttp's default resolver, so a
+        # negative lookup cached for a probe or poll cannot fail routing to
+        # that host for its TTL.
         self._poll_session: aiohttp.ClientSession | None = None
         # Fingerprint of the last stored registry; the models payload cache is
         # dropped only when the registry actually changed.
@@ -945,8 +947,10 @@ class OpenAIGateway:
         proof that the backend cannot supply ``cached_tokens``.
         """
         try:
-            await self._ensure_session()
-            if not self.session:
+            # Best-effort host probe: use the poll session so an unresolvable
+            # host name resolves on the isolated lane, not the shared pool.
+            await self._ensure_poll_session()
+            if not self._poll_session:
                 return None
             host = await host_db.get_host(host_id)
             if not host:
@@ -956,7 +960,9 @@ class OpenAIGateway:
                 url += f"?within_s={int(within_s)}"
             headers = {"X-API-Key": host.api_key}
             timeout = aiohttp.ClientTimeout(total=3)
-            async with self.session.get(url, headers=headers, timeout=timeout) as resp:
+            async with self._poll_session.get(
+                url, headers=headers, timeout=timeout
+            ) as resp:
                 if resp.status != 200:
                     return None
                 data = await resp.json()
@@ -990,8 +996,10 @@ class OpenAIGateway:
         if instance.backend_type != "llamacpp":
             return None
         try:
-            await self._ensure_session()
-            if not self.session:
+            # Best-effort host probe: use the poll session so an unresolvable
+            # host name resolves on the isolated lane, not the shared pool.
+            await self._ensure_poll_session()
+            if not self._poll_session:
                 return None
             host = await host_db.get_host(instance.host_id)
             if not host:
@@ -999,7 +1007,9 @@ class OpenAIGateway:
             url = f"{host.url}/instances/{instance.instance_id}"
             headers = {"X-API-Key": host.api_key}
             timeout = aiohttp.ClientTimeout(total=settings.models_fanout_timeout_s)
-            async with self.session.get(url, headers=headers, timeout=timeout) as resp:
+            async with self._poll_session.get(
+                url, headers=headers, timeout=timeout
+            ) as resp:
                 if resp.status != 200:
                     return None
                 data = await resp.json()
@@ -1430,8 +1440,8 @@ class OpenAIGateway:
         timeout: one slow backend cannot stall the list, and a failed alias
         falls back to its alias entry.
         """
-        await self._ensure_session()
-        if not self.session:
+        await self._ensure_poll_session()
+        if not self._poll_session:
             return {"models": [], "data": []}
 
         registry = await registry_store.get_registry()
@@ -1447,7 +1457,7 @@ class OpenAIGateway:
         outcomes = await asyncio.gather(
             *(
                 self._models_for_alias(
-                    self.session, alias, instances, semaphore, timeout
+                    self._poll_session, alias, instances, semaphore, timeout
                 )
                 for alias, instances in registry.items()
             ),
