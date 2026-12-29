@@ -473,6 +473,63 @@ async def test_reserve_reports_busy_migration_claim_as_in_progress(
         await holder.release()
 
 
+@pytest.mark.anyio
+async def test_reserve_counts_a_non_claim_409_as_evaluated_migration(
+    host_gpu, host_gpu2, reservation_request
+):
+    """A 409 that is not the instance claim (e.g. active training) was evaluated."""
+    training_refusal = HTTPException(
+        status_code=409,
+        detail=(
+            "Source host 'GPU Node' has 1 active training job(s): job-1. "
+            "Training jobs are non-migratable workloads."
+        ),
+    )
+    with (
+        patch("app.services.reservation.host_db") as mock_db,
+        patch(
+            "app.routes.management.resources._fetch_host_resource_snapshot"
+        ) as mock_fetch,
+        patch("app.services.reservation._call_host_reserve") as mock_reserve,
+        patch("app.services.reservation._store_reservation") as mock_store,
+        patch("app.services.placement.host_store") as mock_host_store,
+        patch("app.services.reservation.execute_migration") as mock_migrate,
+    ):
+        mock_db.get_all_hosts = AsyncMock(return_value=[host_gpu, host_gpu2])
+        mock_fetch.side_effect = [
+            _snap(host_gpu, vram_avail=5.0, ram_avail=10.0),
+            _snap(host_gpu2, vram_avail=10.0, ram_avail=10.0),
+        ]
+        mock_host_store.get_host_instances = AsyncMock(
+            side_effect=lambda hid: (
+                [
+                    {
+                        "instance_id": "inst-ephem",
+                        "config": {
+                            "alias": "old-model",
+                            "priority": "ephemeral",
+                        },
+                        "vram_gb": 6,
+                    }
+                ]
+                if hid == host_gpu.id
+                else []
+            )
+        )
+        mock_migrate.side_effect = training_refusal
+
+        with pytest.raises(HTTPException) as exc:
+            await reserve_resources(reservation_request)
+
+    assert exc.value.status_code == 409
+    assert exc.value.detail["reason"] == "migration_insufficient"
+    assert exc.value.detail["migration_candidates"] == 1
+    assert "in progress" not in exc.value.detail["detail"]
+    mock_migrate.assert_awaited_once()
+    mock_reserve.assert_not_awaited()
+    mock_store.assert_not_awaited()
+
+
 # ── release_reservation ─────────────────────────────────────────
 
 

@@ -914,6 +914,22 @@ async def _resolve_target_gpu_ids(
     return derived
 
 
+class InstanceClaimBusy(HTTPException):
+    """409 raised when the per-instance action claim is held or lost.
+
+    A distinct type because ``execute_migration`` also answers 409 for
+    refusals that have nothing to do with the claim — an active training job
+    on the source (:func:`check_no_active_training`) or an alias already on
+    the target (:func:`check_one_replica_per_host`). Callers that react to a
+    busy claim (the S-038 reservation coordinator) catch this type rather
+    than testing the status code, so those other 409s keep counting as
+    evaluated attempts.
+    """
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(status_code=409, detail=detail)
+
+
 @asynccontextmanager
 async def _instance_claim_guard(
     instance_id: str, claim: RedisLease | None
@@ -922,8 +938,8 @@ async def _instance_claim_guard(
 
     The reconciler already acquired the claim in ``Reconciler._execute_action``
     and passes it through; direct callers (the API route and the S-038
-    reservation coordinator) acquire it here. A busy claim returns 409 before
-    any source instance is stopped.
+    reservation coordinator) acquire it here. A busy claim raises
+    :class:`InstanceClaimBusy` (a 409) before any source instance is stopped.
     """
     owned: RedisLease | None = None
     if claim is None:
@@ -943,9 +959,8 @@ async def _instance_claim_guard(
                 ),
             ) from exc
         if owned is None:
-            raise HTTPException(
-                status_code=409,
-                detail=(f"Instance '{instance_id}' already has an action in progress"),
+            raise InstanceClaimBusy(
+                f"Instance '{instance_id}' already has an action in progress"
             )
     try:
         yield claim or owned
@@ -989,12 +1004,9 @@ async def _run_under_claim_watch(
                 instance_id,
                 exc_info=True,
             )
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                f"Lost the instance claim during {operation} of '{instance_id}'; "
-                "the operation was aborted"
-            ),
+        raise InstanceClaimBusy(
+            f"Lost the instance claim during {operation} of '{instance_id}'; "
+            "the operation was aborted"
         )
     finally:
         if not lost_task.done():

@@ -27,7 +27,7 @@ from app.models.reservation import (
     ReservationResponse,
 )
 from app.redis_state.connection import redis_client
-from app.services.migration import execute_migration
+from app.services.migration import InstanceClaimBusy, execute_migration
 from app.services.placement import (
     find_candidates,
     find_displaceable_instances,
@@ -314,19 +314,24 @@ async def reserve_resources(
                                 target_host_id=other_host.id,
                                 allow_production=False,
                             )
+                        except InstanceClaimBusy as exc:
+                            # Another replica already holds this
+                            # instance's action claim (or it was lost
+                            # mid-operation); skip it without counting it
+                            # as an evaluated migration.
+                            migration_busy += 1
+                            logger.info(
+                                "Skipping busy migration for instance %s to %s: %s",
+                                inst_id,
+                                other_host.id,
+                                exc.detail,
+                            )
+                            continue
                         except HTTPException as exc:
-                            if exc.status_code == 409:
-                                # Another replica already holds this
-                                # instance's action claim; skip it without
-                                # counting it as an evaluated migration.
-                                migration_busy += 1
-                                logger.info(
-                                    "Skipping busy migration for instance %s to %s: %s",
-                                    inst_id,
-                                    other_host.id,
-                                    exc.detail,
-                                )
-                                continue
+                            # Any other refusal — including the 409s raised
+                            # for active training jobs or an existing
+                            # replica of the alias on the target — was an
+                            # evaluated attempt, not a busy claim.
                             migration_evaluated += 1
                             logger.warning(
                                 "Migration attempt failed: %s → %s: %s",
