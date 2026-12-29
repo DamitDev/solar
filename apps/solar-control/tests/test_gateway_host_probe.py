@@ -1339,6 +1339,84 @@ async def test_refresh_model_registry_bounds_concurrent_host_polls(monkeypatch):
 
 
 @pytest.mark.anyio
+async def test_concurrent_registry_refreshes_share_the_poll_bound(monkeypatch):
+    """Overlapping refreshes must share one poll semaphore, not multiply it.
+
+    Host-event handlers spawn refresh_model_registry() concurrently, so a
+    per-invocation semaphore would let each refresh admit its own
+    _HOST_POLL_CONCURRENCY polls and together exceed the HTTP DNS lane's
+    share.
+    """
+    from app.socketio_app import host_handlers
+
+    limit = gateway._HOST_POLL_CONCURRENCY
+    host_count = limit
+    expected_requests = 2 * host_count
+    in_flight = 0
+    max_in_flight = 0
+    all_arrived = asyncio.Event()
+
+    async def handle_instances(request):
+        nonlocal in_flight, max_in_flight
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        if in_flight >= expected_requests:
+            all_arrived.set()
+        try:
+            # Hold the handlers open long enough for an unbounded fan-out to
+            # overlap completely; a bounded fan-out hits the timeout instead.
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(all_arrived.wait(), timeout=0.2)
+        finally:
+            in_flight -= 1
+        return web.json_response([])
+
+    app = web.Application()
+    app.router.add_get("/instances", handle_instances)
+    server = TestServer(app, host="127.0.0.1")
+    await server.start_server()
+    try:
+        host_key = "host-key"
+        hosts = [
+            Host(
+                id=f"host-{index}",
+                name=f"Host {index}",
+                url=f"http://127.0.0.1:{server.port}",
+                api_key=host_key,
+                status=HostStatus.ONLINE,
+            )
+            for index in range(host_count)
+        ]
+        monkeypatch.setattr(
+            gateway.host_db, "get_all_hosts", AsyncMock(return_value=hosts)
+        )
+        monkeypatch.setattr(gateway.host_db, "update_host_status", AsyncMock())
+        monkeypatch.setattr(
+            host_handlers, "is_host_connected", AsyncMock(return_value=False)
+        )
+        monkeypatch.setattr(
+            gateway.host_store, "get_disconnect_time", AsyncMock(return_value=None)
+        )
+        monkeypatch.setattr(gateway.host_store, "set_host_instances", AsyncMock())
+        monkeypatch.setattr(
+            gateway.registry_store, "get_registry", AsyncMock(return_value={})
+        )
+        monkeypatch.setattr(gateway.registry_store, "set_registry", AsyncMock())
+        gw = gateway.OpenAIGateway()
+        try:
+            await asyncio.gather(
+                gw.refresh_model_registry(),
+                gw.refresh_model_registry(),
+            )
+        finally:
+            await gw.close()
+    finally:
+        await server.close()
+
+    assert max_in_flight == limit
+
+
+@pytest.mark.anyio
 async def test_refresh_model_registry_bounds_concurrent_reconnect_posts(monkeypatch):
     from app.socketio_app import host_handlers
 
@@ -1526,3 +1604,36 @@ async def test_last_generation_probes_are_bounded_to_their_lane_share(monkeypatc
     assert len(lookup_calls) == probe_count
     assert max_in_flight == limit
     assert all(result == {"prompt_tokens": 1} for result in results)
+
+
+@pytest.mark.anyio
+async def test_last_generation_fill_wait_is_bounded_without_a_free_slot(monkeypatch):
+    """A fill queued behind a full metrics semaphore must not wait unbounded.
+
+    The usage fill runs on the response path, so waiting for a slot has to
+    share the request deadline instead of queueing indefinitely.
+    """
+    monkeypatch.setattr(gateway, "_USAGE_FILL_TIMEOUT_S", 0.05, raising=False)
+    host_key = "host-key"
+    host = Host(
+        id="host-telemetry",
+        name="Telemetry Host",
+        url="http://telemetry-probe.dc1.local:8001",
+        api_key=host_key,
+        status=HostStatus.ONLINE,
+    )
+    monkeypatch.setattr(gateway.host_db, "get_host", AsyncMock(return_value=host))
+    gw = gateway.OpenAIGateway()
+    semaphore = gw._metrics_semaphore()
+    for _ in range(gateway._HOST_METRICS_CONCURRENCY):
+        await semaphore.acquire()
+    try:
+        result = await asyncio.wait_for(
+            gw._fetch_last_generation_metrics("host-telemetry", "inst-telemetry"),
+            timeout=1.0,
+        )
+        assert result is None
+    finally:
+        for _ in range(gateway._HOST_METRICS_CONCURRENCY):
+            semaphore.release()
+        await gw.close()

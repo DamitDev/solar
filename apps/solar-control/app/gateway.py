@@ -277,6 +277,11 @@ _NEGATIVE_BACKOFF_BASE_S = 4
 # the 5s fetch 404s and the row stays NULL with real data available.
 _CACHED_FILL_WINDOW_S = 120
 
+# Budget for a response-path usage fill: the wait for a semaphore slot and the
+# last-generation request share it, so a burst for distinct instances queued
+# behind the metrics share cannot add unbounded latency to the client request.
+_USAGE_FILL_TIMEOUT_S = 3
+
 # Endpoints whose streaming form accepts ``stream_options.include_usage`` and
 # answers with a terminal usage chunk. Both are relayed by stream_request, and
 # without the option their token counts would fall back to the host's
@@ -302,6 +307,11 @@ class OpenAIGateway:
         # One fan-out semaphore per event loop: it must bound the whole
         # process, not one build, so concurrent scoped builds share it.
         self._fanout_semaphores: dict[int, asyncio.Semaphore] = {}
+        # Same per-loop bound for registry HTTP polls: host-event handlers and
+        # the routing retry can refresh the registry concurrently, and they
+        # must share one semaphore so together they cannot put more polls on
+        # the probe HTTP DNS lane than its share. See _poll_semaphore.
+        self._poll_semaphores: dict[int, asyncio.Semaphore] = {}
         # Same per-loop bound for reconnect posts: a fleet that disconnects at
         # once must not put more lookups on the probe HTTP DNS lane than it has
         # room for. See _reconnect_semaphore.
@@ -434,6 +444,22 @@ class OpenAIGateway:
             cached.append(item)
         return cached
 
+    def _poll_semaphore(self) -> asyncio.Semaphore:
+        """One HTTP-poll semaphore per event loop (one loop per process).
+
+        Host-event handlers and the routing retry can run
+        refresh_model_registry() concurrently; a per-refresh semaphore would
+        let each call admit _HOST_POLL_CONCURRENCY polls and together exceed
+        the probe HTTP DNS lane's share. Keyed by loop like the fan-out
+        semaphore for the test suite's loop-per-test.
+        """
+        loop_id = id(asyncio.get_running_loop())
+        semaphore = self._poll_semaphores.get(loop_id)
+        if semaphore is None:
+            semaphore = asyncio.Semaphore(_HOST_POLL_CONCURRENCY)
+            self._poll_semaphores[loop_id] = semaphore
+        return semaphore
+
     async def refresh_model_registry(self) -> None:
         """Refresh the model registry from all hosts and store in Redis."""
         await self._ensure_poll_session()
@@ -518,8 +544,9 @@ class OpenAIGateway:
                 # HTTP DNS lane than it has room for: the lane is sized above
                 # this bound plus the clamped /v1/models fan-out concurrency
                 # plus the reconnect-post bound plus the last-generation probe
-                # bound.
-                poll_semaphore = asyncio.Semaphore(_HOST_POLL_CONCURRENCY)
+                # bound. The per-loop semaphore makes the bound process-wide,
+                # shared across concurrent refresh calls.
+                poll_semaphore = self._poll_semaphore()
 
                 async def poll_host(host):
                     result_entries: list[RegistryEntry] = []
@@ -1099,36 +1126,43 @@ class OpenAIGateway:
             if within_s is not None and within_s >= 0:
                 url += f"?within_s={int(within_s)}"
             headers = {"X-API-Key": host.api_key}
-            timeout = aiohttp.ClientTimeout(total=3)
-            async with (
-                self._metrics_semaphore(),
-                self._poll_session.get(url, headers=headers, timeout=timeout) as resp,
-            ):
-                if resp.status != 200:
-                    return None
-                data = await resp.json()
-                out: dict[str, Any] = {}
-                if isinstance(data.get("prompt_tokens"), (int, float)):
-                    out["prompt_tokens"] = int(data["prompt_tokens"])
-                if isinstance(data.get("generated_tokens"), (int, float)):
-                    out["completion_tokens"] = int(data["generated_tokens"])
-                if isinstance(data.get("cached_tokens"), (int, float)):
-                    out["cached_tokens"] = int(data["cached_tokens"])
-                if isinstance(data.get("prompt_eval_tokens"), (int, float)):
-                    out["prompt_eval_tokens"] = int(data["prompt_eval_tokens"])
-                if isinstance(data.get("total_tokens"), (int, float)):
-                    out["total_tokens"] = int(data["total_tokens"])
-                elif "prompt_tokens" in out and "completion_tokens" in out:
-                    out["total_tokens"] = (
-                        out["prompt_tokens"] + out["completion_tokens"]
-                    )
-                if data.get("source"):
-                    out["source"] = str(data["source"])
-                if isinstance(data.get("decode_tps"), (int, float)):
-                    out["decode_tps"] = float(data["decode_tps"])
-                if isinstance(data.get("decode_ms_per_token"), (int, float)):
-                    out["decode_ms_per_token"] = float(data["decode_ms_per_token"])
-                return out
+            timeout = aiohttp.ClientTimeout(total=_USAGE_FILL_TIMEOUT_S)
+            # Bound the semaphore queue wait and the request together: a burst
+            # of fills for distinct instances queues behind the metrics share,
+            # and that wait must not add unbounded latency to the response
+            # path.
+            async with asyncio.timeout(_USAGE_FILL_TIMEOUT_S):
+                async with (
+                    self._metrics_semaphore(),
+                    self._poll_session.get(
+                        url, headers=headers, timeout=timeout
+                    ) as resp,
+                ):
+                    if resp.status != 200:
+                        return None
+                    data = await resp.json()
+                    out: dict[str, Any] = {}
+                    if isinstance(data.get("prompt_tokens"), (int, float)):
+                        out["prompt_tokens"] = int(data["prompt_tokens"])
+                    if isinstance(data.get("generated_tokens"), (int, float)):
+                        out["completion_tokens"] = int(data["generated_tokens"])
+                    if isinstance(data.get("cached_tokens"), (int, float)):
+                        out["cached_tokens"] = int(data["cached_tokens"])
+                    if isinstance(data.get("prompt_eval_tokens"), (int, float)):
+                        out["prompt_eval_tokens"] = int(data["prompt_eval_tokens"])
+                    if isinstance(data.get("total_tokens"), (int, float)):
+                        out["total_tokens"] = int(data["total_tokens"])
+                    elif "prompt_tokens" in out and "completion_tokens" in out:
+                        out["total_tokens"] = (
+                            out["prompt_tokens"] + out["completion_tokens"]
+                        )
+                    if data.get("source"):
+                        out["source"] = str(data["source"])
+                    if isinstance(data.get("decode_tps"), (int, float)):
+                        out["decode_tps"] = float(data["decode_tps"])
+                    if isinstance(data.get("decode_ms_per_token"), (int, float)):
+                        out["decode_ms_per_token"] = float(data["decode_ms_per_token"])
+                    return out
         except Exception:  # noqa: BLE001
             return None
 

@@ -123,6 +123,10 @@ _CacheEntry = tuple[float, _LookupResult]
 _cache: dict[tuple[str, int], _CacheEntry] = {}
 # When each (hostname, family) was last invalidated; see invalidate_host().
 _invalidated_at: dict[tuple[str, int], float] = {}
+# Generation bumped whenever invalidate_host() drops a cached entry. A lookup
+# captures it at start and skips _store_cache if the key moved meanwhile, so
+# an in-flight lookup cannot re-publish the address an invalidation dropped.
+_invalidation_generation: dict[tuple[str, int], int] = {}
 _inflight: dict[tuple[str, int, str], asyncio.Task[_LookupResult]] = {}
 _executor: ThreadPoolExecutor | None = None
 _reserve_executor: ThreadPoolExecutor | None = None
@@ -337,6 +341,7 @@ def reset_host_resolver_cache() -> None:
     global _next_prune_at, _bound_swept
     _cache.clear()
     _invalidated_at.clear()
+    _invalidation_generation.clear()
     # The expiry-sweep budget is measured on the same clock as the entries; a
     # cleared cache starts over instead of inheriting a foreign clock's budget.
     _next_prune_at = 0.0
@@ -361,7 +366,9 @@ def invalidate_host(hostname: str, *, family: int = 0) -> None:
     time would force a fresh lookup per tick - the slow-DNS load pattern the
     cache exists to remove. Later invalidations inside the window are ignored;
     the entry then simply expires with its own TTL. An invalidation that finds
-    no cached entry drops nothing and does not start the throttle window.
+    no cached entry drops nothing and does not start the throttle window. An
+    in-flight lookup started before the drop will not store its result, so it
+    cannot re-publish the dropped address.
     """
     key = (hostname, family)
     now = _now()
@@ -374,6 +381,7 @@ def invalidate_host(hostname: str, *, family: int = 0) -> None:
     if _cache.pop(key, None) is None:
         return
     _invalidated_at[key] = now
+    _invalidation_generation[key] = _invalidation_generation.get(key, 0) + 1
     # Records older than the throttle window block nothing anymore.
     expired = [
         old for old, when in _invalidated_at.items() if now - when >= _SUCCESS_TTL_S
@@ -497,6 +505,11 @@ async def _run_lookup(
     cache_result: bool = True,
     lane: str = "probe",
 ) -> _LookupResult:
+    cache_key = (hostname, family)
+    # Capture the key's invalidation generation before awaiting the lookup:
+    # an invalidation that drops the cached entry while this lookup is in
+    # flight must keep its stale result from being stored for another TTL.
+    invalidation_generation = _invalidation_generation.get(cache_key, 0)
     try:
         loop = asyncio.get_running_loop()
         try:
@@ -525,9 +538,15 @@ async def _run_lookup(
     except Exception:  # noqa: BLE001 - resolver failure means unreachable probe
         addresses = None
     # A task replaced by another loop must not overwrite the newer owner's
-    # cache entry when the old task eventually finishes.
-    if cache_result and _inflight.get(key) is asyncio.current_task():
-        _store_cache((hostname, family), addresses, _now())
+    # cache entry when the old task eventually finishes. Nor may a lookup
+    # started before invalidate_host() dropped the entry re-publish its stale
+    # address once the key's invalidation generation has moved.
+    if (
+        cache_result
+        and _inflight.get(key) is asyncio.current_task()
+        and _invalidation_generation.get(cache_key, 0) == invalidation_generation
+    ):
+        _store_cache(cache_key, addresses, _now())
     return addresses
 
 

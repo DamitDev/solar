@@ -310,6 +310,57 @@ async def test_invalidate_host_drops_cached_entry(monkeypatch):
     assert calls == [("gpu.dc1.local", 0), ("gpu.dc1.local", 0)]
 
 
+@pytest.mark.anyio
+async def test_invalidation_prevents_inflight_lookup_from_republishing(monkeypatch):
+    """A lookup started before an invalidation must not re-store its result.
+
+    The probe drops a stale cached success after every address refuses the
+    connect. A lookup already in flight for the same (hostname, family) -
+    started before the drop - would otherwise store the address it resolved
+    after the invalidation and republish it for another success TTL.
+    """
+    started = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    def lookup(hostname, family):
+        calls.append((hostname, family))
+        if len(calls) == 1:
+            started.set()
+            assert release.wait(timeout=5)
+            return (_address("10.0.0.7"),)
+        return (_address("10.0.0.9"),)
+
+    monkeypatch.setattr(host_resolver, "_lookup_sync", lookup)
+    key = ("gpu.dc1.local", 0)
+    probe = asyncio.create_task(resolve_host("gpu.dc1.local", 8001))
+    try:
+        for _ in range(500):
+            if started.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert started.is_set()
+
+        # A concurrent HTTP-lane lookup finishes while the probe lookup is
+        # still blocked and publishes a cached success for the key.
+        cached = await resolve_host("gpu.dc1.local", 8002, lane="http")
+        assert cached[0].host == "10.0.0.9"
+        assert key in host_resolver._cache
+
+        host_resolver.invalidate_host("gpu.dc1.local")
+        assert key not in host_resolver._cache
+
+        release.set()
+        result = await probe
+        await _wait_for_inflight_cleanup()
+
+        assert result[0].host == "10.0.0.7"
+        assert key not in host_resolver._cache
+    finally:
+        release.set()
+        await _finish_test_tasks(probe)
+
+
 def test_invalidate_host_only_drops_the_requested_family():
     host_resolver._cache[("gpu.dc1.local", 0)] = (999.0, ())
     host_resolver._cache[("gpu.dc1.local", socket.AF_INET6)] = (999.0, ())
