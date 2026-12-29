@@ -343,6 +343,28 @@ def test_invalidate_host_acts_at_most_once_per_success_ttl(monkeypatch):
     assert key not in host_resolver._cache
 
 
+def test_invalidate_host_without_cached_entry_does_not_start_throttle(monkeypatch):
+    """An invalidation with nothing cached must not suppress a later real one.
+
+    The probe can call invalidate_host after the entry already expired (or
+    was never stored, e.g. for an IP literal); recording the throttle
+    timestamp for that no-op would leave the next genuine invalidation
+    ignored for a full success TTL.
+    """
+    now = [1000.0]
+    monkeypatch.setattr(host_resolver, "_now", lambda: now[0])
+    key = ("gpu.dc1.local", 0)
+
+    host_resolver.invalidate_host("gpu.dc1.local")
+    assert key not in host_resolver._invalidated_at
+
+    host_resolver._cache[key] = (now[0] + 10.0, (_address("10.0.0.7"),))
+    now[0] += 1.0
+    host_resolver.invalidate_host("gpu.dc1.local")
+
+    assert key not in host_resolver._cache
+
+
 @pytest.mark.anyio
 async def test_resolve_host_caches_negative_result_until_failure_ttl(monkeypatch):
     now = [1000.0]
@@ -535,6 +557,45 @@ async def test_resolve_host_cache_prunes_expired_before_evicting_oldest(monkeypa
     assert ("old.example", 0) in host_resolver._cache
     assert ("new.example", 0) in host_resolver._cache
     assert len(host_resolver._cache) == 2
+
+
+@pytest.mark.anyio
+async def test_resolve_host_bound_overflow_sweeps_only_once_per_crossing(monkeypatch):
+    """Stores at the cache bound evict in O(1), not with a full expiry sweep.
+
+    Once the bound is crossed the cache stays at its bound and every further
+    store evicts one entry; the O(entries) expiry sweep must not run again
+    until the cache drops below the bound or the interval budget elapses.
+    """
+
+    class CountingCache(dict):
+        def __init__(self):
+            super().__init__()
+            self.items_calls = 0
+
+        def items(self):
+            self.items_calls += 1
+            return super().items()
+
+    now = [1000.0]
+    monkeypatch.setattr(host_resolver, "_now", lambda: now[0])
+    monkeypatch.setattr(host_resolver, "_MAX_CACHE_ENTRIES", 2)
+    monkeypatch.setattr(
+        host_resolver, "_lookup_sync", lambda hostname, family: (_address("10.0.0.7"),)
+    )
+    cache = CountingCache()
+    monkeypatch.setattr(host_resolver, "_cache", cache)
+
+    await resolve_host("one.example", 8001)
+    await resolve_host("two.example", 8001)
+    # The cache is at its bound and the initial interval sweep has run.
+    cache.items_calls = 0
+
+    for hostname in ("three.example", "four.example", "five.example"):
+        await resolve_host(hostname, 8001)
+
+    assert cache.items_calls == 1
+    assert len(cache) == 2
 
 
 @pytest.mark.anyio

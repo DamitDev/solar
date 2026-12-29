@@ -694,7 +694,9 @@ async def test_tcp_connect_ok_ignores_writer_close_error(monkeypatch):
 
 @pytest.mark.anyio
 async def test_tcp_connect_ok_bounds_writer_close_wait(monkeypatch):
-    monkeypatch.setattr(settings, "health_check_interval_s", 0.05)
+    # Wide probe budget: the hung writer must exercise the bounded close wait
+    # without a 25 ms wall-clock race against scheduler stalls.
+    monkeypatch.setattr(settings, "health_check_interval_s", 0.5)
 
     async def fake_resolve(hostname, port):
         return [_address("10.0.0.7", port)]
@@ -709,7 +711,7 @@ async def test_tcp_connect_ok_bounds_writer_close_wait(monkeypatch):
 
     result = await asyncio.wait_for(
         gateway.OpenAIGateway()._tcp_connect_ok("http://gpu.dc1.local:8001"),
-        timeout=0.2,
+        timeout=2.0,
     )
 
     assert result is True

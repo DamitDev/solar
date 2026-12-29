@@ -58,9 +58,11 @@ _SUCCESS_TTL_S = 30.0
 _FAILURE_TTL_S = 15.0
 _MAX_CACHE_ENTRIES = 4096
 # Sweeping the whole cache for expired entries is O(entries) on the event loop,
-# so stores only pay for it on a budget: at most once per interval, plus
-# whenever the cache grows past its bound. Reads check their own entry's expiry
-# independently, so a stale entry is never served in between.
+# so stores only pay for it on a budget: at most once per interval, plus one
+# sweep when the cache grows past its bound (expired entries are pruned before
+# the oldest live entry is evicted). Stores at the bound then evict in O(1)
+# until the cache drops below its bound again. Reads check their own entry's
+# expiry independently, so a stale entry is never served in between.
 _PRUNE_INTERVAL_S = 1.0
 _now = time.monotonic
 
@@ -115,6 +117,9 @@ _probe_reserve_active = 0
 _probe_reserve_lock = threading.Lock()
 _probe_reserve_generation = 0
 _next_prune_at = 0.0
+# True once the cache overflowed its bound and paid for a sweep; steady-state
+# stores at the bound evict in O(1) until the cache drops below the bound.
+_bound_swept = False
 
 
 def _get_executor() -> ThreadPoolExecutor:
@@ -266,12 +271,13 @@ atexit.register(shutdown_host_resolver)
 
 def reset_host_resolver_cache() -> None:
     """Clear cached hostname results and completed in-flight entries."""
-    global _next_prune_at
+    global _next_prune_at, _bound_swept
     _cache.clear()
     _invalidated_at.clear()
     # The expiry-sweep budget is measured on the same clock as the entries; a
     # cleared cache starts over instead of inheriting a foreign clock's budget.
     _next_prune_at = 0.0
+    _bound_swept = False
     for key, task in list(_inflight.items()):
         if task.done() and _inflight.get(key) is task:
             _inflight.pop(key, None)
@@ -291,12 +297,18 @@ def invalidate_host(hostname: str, *, family: int = 0) -> None:
     hostname, fails every 1 s probe tick, and dropping the cached success each
     time would force a fresh lookup per tick - the slow-DNS load pattern the
     cache exists to remove. Later invalidations inside the window are ignored;
-    the entry then simply expires with its own TTL.
+    the entry then simply expires with its own TTL. An invalidation that finds
+    no cached entry drops nothing and does not start the throttle window.
     """
     key = (hostname, family)
     now = _now()
     last = _invalidated_at.get(key)
     if last is not None and now - last < _SUCCESS_TTL_S:
+        return
+    # Only an actual drop starts the throttle window: recording the timestamp
+    # when there was no cached entry (already expired or never stored) would
+    # suppress the next genuine invalidation for a full success TTL.
+    if _cache.pop(key, None) is None:
         return
     _invalidated_at[key] = now
     # Records older than the throttle window block nothing anymore.
@@ -305,7 +317,6 @@ def invalidate_host(hostname: str, *, family: int = 0) -> None:
     ]
     for old in expired:
         _invalidated_at.pop(old, None)
-    _cache.pop(key, None)
 
 
 def _drop_inflight(
@@ -317,9 +328,15 @@ def _drop_inflight(
 
 
 def _prune_cache(now: float) -> None:
-    global _next_prune_at
-    if len(_cache) > _MAX_CACHE_ENTRIES or now >= _next_prune_at:
+    global _next_prune_at, _bound_swept
+    size = len(_cache)
+    if size < _MAX_CACHE_ENTRIES:
+        _bound_swept = False
+    over_bound = size > _MAX_CACHE_ENTRIES
+    if now >= _next_prune_at or (over_bound and not _bound_swept):
         _next_prune_at = now + _PRUNE_INTERVAL_S
+        if over_bound:
+            _bound_swept = True
         expired = [
             key for key, (expires_at, _addresses) in _cache.items() if expires_at <= now
         ]
