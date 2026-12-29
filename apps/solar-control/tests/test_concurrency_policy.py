@@ -384,14 +384,56 @@ async def test_database_failure_fails_open_without_raising(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_cache_write_failure_fails_open(monkeypatch):
-    monkeypatch.setattr(concurrency_policy, "_WARNED_FAILURE", False)
+async def test_cache_write_failure_still_returns_resolved_policy(monkeypatch):
+    monkeypatch.setattr(concurrency_policy, "_WARNED_CACHE_WRITE_FAILURE", False)
     fake = _FakeRedis(fail_set=True)
-    key = _api_key(id="key-1")
+    key = _api_key(id="key-1", concurrency_overrides={"core": 2})
     with (
         patch("app.services.concurrency_policy.redis_client", return_value=fake),
-        _dbs(ideal=ConcurrencyIdeal(alias="core", ideal=8), key=key),
+        _dbs(ideal=ConcurrencyIdeal(alias="core", ideal=8), key=key) as (
+            ideal_get,
+            key_get,
+            group_get,
+        ),
     ):
         policy = await resolve_policy("key-1", "core")
 
-    assert policy == EffectivePolicy(ideal=None, user_limit=None)
+    assert policy == EffectivePolicy(ideal=8, user_limit=2)
+    ideal_get.assert_awaited_once_with("core")
+    key_get.assert_awaited_once_with("key-1")
+    group_get.assert_not_awaited()
+    assert fake.stored == {}
+
+
+@pytest.mark.asyncio
+async def test_cache_write_failure_still_resolves_when_raise_on_error(monkeypatch):
+    monkeypatch.setattr(concurrency_policy, "_WARNED_CACHE_WRITE_FAILURE", False)
+    fake = _FakeRedis(fail_set=True)
+    with (
+        patch("app.services.concurrency_policy.redis_client", return_value=fake),
+        _dbs(ideal=ConcurrencyIdeal(alias="core", ideal=8)),
+    ):
+        policy = await resolve_policy(None, "core", raise_on_error=True)
+
+    assert policy == EffectivePolicy(ideal=8, user_limit=None)
+
+
+@pytest.mark.asyncio
+async def test_cache_write_failure_does_not_consume_fail_open_warning(monkeypatch):
+    monkeypatch.setattr(concurrency_policy, "_WARNED_FAILURE", False)
+    monkeypatch.setattr(concurrency_policy, "_WARNED_CACHE_WRITE_FAILURE", False)
+    fake = _FakeRedis(fail_set=True)
+    with (
+        patch("app.services.concurrency_policy.redis_client", return_value=fake),
+        _dbs(ideal=ConcurrencyIdeal(alias="core", ideal=8), key=_api_key(id="key-1")),
+        patch("app.services.concurrency_policy.logger.warning") as warning,
+    ):
+        first = await resolve_policy("key-1", "core")
+        fake.fail_get = True
+        second = await resolve_policy("key-1", "core")
+
+    assert first == EffectivePolicy(ideal=8, user_limit=None)
+    assert second == EffectivePolicy(ideal=None, user_limit=None)
+    messages = [call.args[0] for call in warning.call_args_list]
+    assert any("Failed to cache concurrency policy" in m for m in messages)
+    assert any("Concurrency policy unavailable" in m for m in messages)

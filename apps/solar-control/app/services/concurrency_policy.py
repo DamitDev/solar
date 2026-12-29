@@ -7,9 +7,11 @@ The effective policy for one request is the pair ``(ideal, user_limit)``:
   with an explicit ``None`` override meaning unlimited.
 
 Resolved pairs are cached in Redis for ``POLICY_CACHE_TTL_S`` seconds so the
-hot gateway path does not hit Postgres on every request. Any Redis or database
-error fails open to ``EffectivePolicy(None, None)`` (unlimited), matching the
-existing rate limiter's availability stance, and logs one warning per process.
+hot gateway path does not hit Postgres on every request. A cache read, cache
+payload parse or database error fails open to ``EffectivePolicy(None, None)``
+(unlimited), matching the existing rate limiter's availability stance, and
+logs one warning per process. A cache write error is logged and ignored so the
+resolved pair is still returned and enforced.
 """
 
 import json
@@ -31,6 +33,7 @@ POLICY_CACHE_PREFIX = "solar:concurrency:policy:"
 POLICY_CACHE_TTL_S = 30
 
 _WARNED_FAILURE = False
+_WARNED_CACHE_WRITE_FAILURE = False
 
 
 @dataclass(frozen=True)
@@ -79,6 +82,15 @@ def _warn_policy_failure(exc: Exception) -> None:
     logger.warning("Concurrency policy unavailable, allowing requests: %s", exc)
 
 
+def _warn_cache_write_failure(exc: Exception) -> None:
+    """Log a failed policy cache write once per process, not once per request."""
+    global _WARNED_CACHE_WRITE_FAILURE
+    if _WARNED_CACHE_WRITE_FAILURE:
+        return
+    _WARNED_CACHE_WRITE_FAILURE = True
+    logger.warning("Failed to cache concurrency policy: %s", exc)
+
+
 async def resolve_policy(
     api_key_id: str | None,
     alias: str,
@@ -87,9 +99,10 @@ async def resolve_policy(
 ) -> EffectivePolicy:
     """Resolve and cache the effective policy for an actor and model alias.
 
-    By default any Redis or database error fails open to an unlimited policy.
-    Callers that must distinguish degradation from a legitimate unlimited
-    policy can pass ``raise_on_error=True`` to receive
+    By default a cache-read or database error fails open to an unlimited
+    policy; the cache write is best-effort, so a failed cache write still
+    returns the resolved policy. Callers that must distinguish degradation from
+    a legitimate unlimited policy can pass ``raise_on_error=True`` to receive
     ``PolicyUnavailableError`` instead of the fallback policy.
     """
     try:
@@ -115,17 +128,21 @@ async def resolve_policy(
 
         user_limit = resolve_effective_limit(api_key, group, alias)
         policy = EffectivePolicy(ideal=ideal, user_limit=user_limit)
-        await r.set(
-            cache_key,
-            json.dumps({"ideal": policy.ideal, "user_limit": policy.user_limit}),
-            ex=POLICY_CACHE_TTL_S,
-        )
-        return policy
     except Exception as exc:
         _warn_policy_failure(exc)
         if raise_on_error:
             raise PolicyUnavailableError(str(exc)) from exc
         return EffectivePolicy(None, None)
+
+    try:
+        await r.set(
+            cache_key,
+            json.dumps({"ideal": policy.ideal, "user_limit": policy.user_limit}),
+            ex=POLICY_CACHE_TTL_S,
+        )
+    except Exception as exc:  # noqa: BLE001 - a cache write must not discard the policy
+        _warn_cache_write_failure(exc)
+    return policy
 
 
 async def invalidate_concurrency_policy() -> None:

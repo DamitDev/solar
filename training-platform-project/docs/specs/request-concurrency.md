@@ -85,7 +85,7 @@ For one request, the gateway resolves a pair `(ideal, user_limit)`:
 
 When the request has no API key identity, such as management-key traffic on `/v1`, `user_limit` is `null`; the request still uses the alias ideal through the shared `anonymous` actor bucket. A missing API key row or a missing referenced group is treated as having no overrides and no group, so the user limit is unlimited.
 
-The resolved `(ideal, user_limit)` pair is cached in Redis under `solar:concurrency:policy:{actor}:{alias}` with a 30 second TTL. The actor is the API key id, or `anonymous` when no API key id is present. Every group, ideal and API key mutation invalidates the policy cache by scanning and deleting `solar:concurrency:policy:*`. Cache read or write failures, database lookup failures and invalid cache payloads fail open to `(null, null)` and log one warning per process.
+The resolved `(ideal, user_limit)` pair is cached in Redis under `solar:concurrency:policy:{actor}:{alias}` with a 30 second TTL. The actor is the API key id, or `anonymous` when no API key id is present. Every group, ideal and API key mutation invalidates the policy cache by scanning and deleting `solar:concurrency:policy:*`. Cache read failures, database lookup failures and invalid cache payloads fail open to `(null, null)` and log one warning per process. Cache write failures are logged once per process and ignored: the resolved `(ideal, user_limit)` pair is still returned and enforced.
 
 ## 4. Admission algorithm
 
@@ -236,7 +236,7 @@ The model list is the sorted union of:
 
 ### 7.1 `/concurrency` page
 
-The WebUI adds a `/concurrency` route and a `Concurrency` navigation item using the `Gauge` icon, active only on the exact `/concurrency` path. The page loads groups, ideals and live load on mount, provides a Refresh button, and polls `GET /api/concurrency/load` about every 3 seconds while mounted.
+The WebUI adds a `/concurrency` route and a `Concurrency` navigation item using the `Timer` icon, active only on the exact `/concurrency` path. The page loads groups, ideals and live load on mount, provides a Refresh button, and polls `GET /api/concurrency/load` about every 3 seconds while mounted.
 
 Page behavior:
 

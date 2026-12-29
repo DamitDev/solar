@@ -12,6 +12,8 @@ from httpx import ASGITransport, AsyncClient
 from starlette.requests import ClientDisconnect
 
 from app.config import settings
+from app.database.api_keys import ApiKey
+from app.database.concurrency import ConcurrencyIdeal
 from app.gateway import OpenAIGateway
 from app.main import app
 from app.models import RegistryEntry, WSMessageType
@@ -39,6 +41,7 @@ def _reset_warning_flags(monkeypatch):
     monkeypatch.setattr(concurrency_limit, "_WARNED_ADMISSION_FAILURE", False)
     monkeypatch.setattr(concurrency_limit, "_WARNED_RELEASE_FAILURE", False)
     monkeypatch.setattr(concurrency_policy, "_WARNED_FAILURE", False)
+    monkeypatch.setattr(concurrency_policy, "_WARNED_CACHE_WRITE_FAILURE", False)
     yield
 
 
@@ -569,6 +572,43 @@ class TestAcquireLease:
         warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
         assert len(warnings) == 1
         assert "Concurrency policy unavailable" in warnings[0].getMessage()
+
+    async def test_policy_cache_write_failure_still_enforces_resolved_policy(self):
+        class _FailingCacheWriteRedis:
+            async def get(self, key):
+                return None
+
+            async def set(self, *args, **kwargs):
+                raise RuntimeError("redis down")
+
+        store = SimpleNamespace(
+            try_admit=AsyncMock(return_value=AdmissionResult(allowed=True))
+        )
+        with (
+            patch(
+                "app.services.concurrency_policy.redis_client",
+                return_value=_FailingCacheWriteRedis(),
+            ),
+            patch(
+                "app.services.concurrency_policy.concurrency_ideal_db.get",
+                AsyncMock(return_value=ConcurrencyIdeal(alias="core", ideal=8)),
+            ),
+            patch(
+                "app.services.concurrency_policy.api_key_db.get",
+                AsyncMock(
+                    return_value=ApiKey(
+                        endpoint_id="ep-1",
+                        name="key-a",
+                        concurrency_overrides={"core": 2},
+                    )
+                ),
+            ),
+            patch.object(concurrency_limit, "concurrency_store", store),
+        ):
+            lease = await acquire_lease("core", api_key_id="k1")
+
+        assert lease.active is True
+        store.try_admit.assert_awaited_once_with("core", "k1", ideal=8, user_limit=2)
 
     async def test_cancellation_during_admission_releases_admitted_slot(self):
         started = asyncio.Event()
