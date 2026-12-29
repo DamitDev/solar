@@ -4,8 +4,8 @@ Closed UTC days are aggregated from ``instance_state_history`` into the daily
 rollup tables (per-alias rows and per-instance tick signatures) so status reads
 no longer scan 90 days of raw samples. The current UTC day is never materialized
 here: status reads compute it from raw history so availability stays live.
-Missing markers fall back to raw in the status read one day at a time, so a
-pending catch-up does not blank the page while it is still running.
+Missing markers fall back to raw in the status read as one coalesced statement,
+so a pending catch-up does not add a per-day aggregate to every status build.
 """
 
 import asyncio

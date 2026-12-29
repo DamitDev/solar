@@ -204,6 +204,37 @@ def _merge_windows(
     return merged
 
 
+def _classify_closed_days(
+    start: datetime, closed_start: datetime, closed_end: datetime
+) -> tuple[list[datetime], list[tuple[datetime, datetime]]]:
+    """Split the closed part of a status window into whole days and raw spans.
+
+    A UTC day lying wholly inside ``[start, closed_end)`` is a *closed day*:
+    it is read from the daily rollup when a day marker records it, and from
+    raw history otherwise. The partial days at either edge are *raw windows*,
+    read from raw history because the rollup rows of a day cover the whole
+    day, including the hours outside the requested window. ``closed_start``
+    is the UTC-day start of ``start`` and ``closed_end`` the earlier of the
+    window's end and the start of the still-open UTC day (see ``now``).
+
+    Returns ``(closed_days, raw_windows)``: UTC-day starts and ``[start,
+    end)`` spans. Shared by :meth:`StateHistoryDB.list_components` and
+    :meth:`StateHistoryDB.status_buckets` so the two reads classify a window
+    identically instead of carrying a copy each.
+    """
+    closed_days: list[datetime] = []
+    raw_windows: list[tuple[datetime, datetime]] = []
+    cur = closed_start
+    while cur < closed_end:
+        day_end = cur + timedelta(seconds=DAY_SECONDS)
+        if start <= cur and day_end <= closed_end:
+            closed_days.append(cur)
+        else:
+            raw_windows.append((max(cur, start), min(day_end, closed_end)))
+        cur = day_end
+    return closed_days, raw_windows
+
+
 def _add_bucket(
     mapping: dict[int, tuple[int, int]], epoch: int, ticks: int, ticks_up: int
 ) -> None:
@@ -277,7 +308,7 @@ class StateHistoryDB:
         done by) when the caller passes the refresh deadline, a full
         ``status_refresh_timeout_s`` otherwise. A read that splits its work
         into several statements (:meth:`status_buckets`: the day markers, the
-        rollup reads and each raw window; :meth:`list_components`: the day
+        rollup reads and the raw fallback; :meth:`list_components`: the day
         markers and the alias union) re-arms that timeout to the budget left
         before every statement it issues and issues none once the deadline is
         spent (``status_buckets`` flags its result incomplete,
@@ -403,16 +434,9 @@ class StateHistoryDB:
         closed_start = utc_day_start(start)
         today_start = utc_day_start(end)
         closed_end = min(end, today_start)
-        closed_days: list[datetime] = []
-        raw_windows: list[tuple[datetime, datetime]] = []
-        cur = closed_start
-        while cur < closed_end:
-            day_end = cur + timedelta(seconds=DAY_SECONDS)
-            if start <= cur and day_end <= closed_end:
-                closed_days.append(cur)
-            else:
-                raw_windows.append((max(cur, start), min(day_end, closed_end)))
-            cur = day_end
+        closed_days, raw_windows = _classify_closed_days(
+            start, closed_start, closed_end
+        )
         read_deadline = (
             time.monotonic() + settings.status_refresh_timeout_s
             if deadline is None
@@ -807,13 +831,14 @@ class StateHistoryDB:
 
         Materialized closed days come from the daily rollup tables; missing
         closed days and the still-open current UTC day are computed exactly
-        from raw history with the same per-tick collapse. Each raw window is
-        read by its own statement inside a savepoint, so a day whose read fails
-        (a statement timeout included) does not abort the rest of the read; the
-        day is dropped from the buckets and the result is flagged
-        ``incomplete``, because an absent day would otherwise render as a
-        confident outage instead of unknown. Every statement the read issues
-        (the day markers, the rollup reads and each raw window) re-arms the
+        from raw history with the same per-tick collapse. The whole raw
+        fallback is one coalesced statement inside a savepoint, so a
+        first-deploy catch-up (up to 89 unmarked closed days) does not cost a
+        separate aggregate per day on every read; a statement that fails (a
+        timeout included) drops those raw days from the buckets and flags the
+        result ``incomplete``, because an absent day would otherwise render as
+        a confident outage instead of unknown. Every statement the read issues
+        (the day markers, the rollup reads and the raw fallback) re-arms the
         transaction-local ``statement_timeout`` to the budget that remains, and
         none is issued once that budget is spent; a statement skipped that way
         flags the result ``incomplete`` too. ``deadline`` is the
@@ -857,7 +882,9 @@ class StateHistoryDB:
         by_alias: dict[str, Buckets] = {}
         by_instance: dict[str, Buckets] = {}
         signatures: Signatures = {}
-        raw_windows: list[tuple[datetime, datetime]] = []
+        closed_days, raw_windows = _classify_closed_days(
+            start, closed_start, closed_end
+        )
         # Every statement this read issues re-arms the transaction-local
         # ``statement_timeout`` to the budget still left, and none is issued
         # once the deadline is spent, so a stalled Postgres cannot hold this
@@ -876,15 +903,6 @@ class StateHistoryDB:
         # renders as a confident outage, so the result must say so.
         incomplete = False
         async with self._status_read_session(deadline=deadline) as session:
-            closed_days: list[datetime] = []
-            cur = closed_start
-            while cur < closed_end:
-                day_end = cur + timedelta(seconds=DAY_SECONDS)
-                if start <= cur and day_end <= closed_end:
-                    closed_days.append(cur)
-                else:
-                    raw_windows.append((max(cur, start), min(day_end, closed_end)))
-                cur = day_end
             markers: set[datetime] = set()
             if closed_days:
                 if await self._arm_statement_timeout(session, read_deadline):
@@ -951,21 +969,21 @@ class StateHistoryDB:
                     raw_kwargs["aliases"] = alias_filter
                 if instance_filter is not None:
                     raw_kwargs["instance_ids"] = instance_filter
-                # One statement per window: a cold boot's catch-up leaves up
-                # to 89 days unmarked, and folding them into a single
-                # aggregate lets its statement timeout blank the whole read.
-                # Each window runs in its own savepoint so a cancelled
-                # statement only drops its own day, and the rest of the
-                # transaction stays usable.
-                for window in raw_windows:
-                    if not await self._arm_statement_timeout(session, read_deadline):
-                        logger.warning(
-                            "Status history: raw fallback stopped before %s; "
-                            "refresh budget spent",
-                            window[0].isoformat(),
-                        )
-                        incomplete = True
-                        break
+                # One coalesced statement for the whole raw fallback: a cold
+                # boot's catch-up leaves up to 89 days unmarked, and reading
+                # them one aggregate per day would issue ~90 statements inside
+                # the refresh budget -- and, because an incomplete read is not
+                # cached, repeat that scan on every response-cache miss. The
+                # windows are one statement (adjacent spans merge into a single
+                # range) inside its own savepoint, so a statement that fails (a
+                # timeout included) drops only the raw days, leaves the rolled
+                # up days in the result and flags the read incomplete.
+                if not await self._arm_statement_timeout(session, read_deadline):
+                    logger.warning(
+                        "Status history: raw fallback skipped; refresh budget spent"
+                    )
+                    incomplete = True
+                else:
                     try:
                         async with session.begin_nested():
                             (
@@ -973,21 +991,21 @@ class StateHistoryDB:
                                 raw_instance,
                                 raw_signatures,
                             ) = await self._raw_buckets_in_session(
-                                session, [window], **raw_kwargs
+                                session, raw_windows, **raw_kwargs
                             )
                     except Exception:
                         logger.warning(
                             "Status history: raw fallback read failed for %s..%s",
-                            window[0].isoformat(),
-                            window[1].isoformat(),
+                            raw_windows[0][0].isoformat(),
+                            raw_windows[-1][1].isoformat(),
                             exc_info=True,
                         )
                         incomplete = True
-                        continue
-                    _merge_into(by_alias, raw_alias)
-                    _merge_into(by_instance, raw_instance)
-                    for key, ticks in raw_signatures.items():
-                        signatures[key] = signatures.get(key, 0) + ticks
+                    else:
+                        _merge_into(by_alias, raw_alias)
+                        _merge_into(by_instance, raw_instance)
+                        for key, ticks in raw_signatures.items():
+                            signatures[key] = signatures.get(key, 0) + ticks
         if incomplete:
             logger.warning(
                 "Status history: status buckets read is incomplete for %s..%s",

@@ -272,42 +272,66 @@ class StatusSummaryService:
         to fall back to and waits for the rebuild. If the awaited rebuild
         fails – including a build that runs past ``status_refresh_timeout_s``
         and times out – an existing response is still served and logged
-        rather than failing the status page, and the next reader retries. A
-        build that raced an invalidation is returned but not stored.
+        rather than failing the status page, and the next reader retries,
+        but only while that response is at most ``status_stale_max_age_s``
+        past its expiry: a long outage must not keep answering 200 with
+        last-good data indistinguishable from live, so past that age the
+        failure is re-raised (the route answers 5xx) and a reader whose
+        previous response is that old waits for the rebuild like a cold one.
+        A build that raced an invalidation is returned but not stored.
         ``generated_at`` is re-stamped on every response because the status
         page compares message start times against it.
         """
         now = time.monotonic()
         if self._response is not None and now < self._response_expires_at:
             return self._restamp(self._response)
+        stale = self._serveable_stale()
         in_flight = self._refresh_task
-        if (
-            self._response is not None
-            and in_flight is not None
-            and not in_flight.done()
-        ):
+        if stale is not None and in_flight is not None and not in_flight.done():
             # In-flight refreshes are bounded by ``status_refresh_timeout_s``
             # (see ``_refresh``), so serving the previous response here cannot
             # pin stale data forever: the task fails at the deadline and the
-            # next reader starts a new one.
-            return self._restamp(self._response)
+            # next reader starts a new one. ``_serveable_stale`` keeps it to
+            # a payload within ``status_stale_max_age_s`` of its expiry; past
+            # that the reader waits for the rebuild instead.
+            return self._restamp(stale)
         task = self._ensure_refresh()
         # A reader with a previous response to fall back on waits only
         # ``status_reader_wait_s``: a rebuild slowed by a degraded Postgres
         # keeps running and stores its result for the next reader, while this
         # one is served the previous payload instead of parking the page. A
-        # cold reader has nothing to serve and awaits the rebuild itself.
-        reader_wait = (
-            settings.status_reader_wait_s if self._response is not None else None
-        )
+        # cold reader has nothing to serve and awaits the rebuild itself, and
+        # so does one whose previous payload is past ``status_stale_max_age_s``.
+        reader_wait = settings.status_reader_wait_s if stale is not None else None
         try:
             return self._restamp(
                 await asyncio.wait_for(asyncio.shield(task), timeout=reader_wait)
             )
         except Exception:
-            if self._response is not None:
-                return self._restamp(self._response)
+            stale = self._serveable_stale()
+            if stale is not None:
+                return self._restamp(stale)
             raise
+
+    def _serveable_stale(self) -> StatusSummary | None:
+        """The previous payload while it may still be served, else ``None``.
+
+        A payload past ``_response_expires_at`` may stand in for a rebuild that
+        failed, timed out or is still running, but only up to
+        ``status_stale_max_age_s`` past that expiry. Past the cap it is too old
+        to pass for live: serving it with a fresh ``generated_at`` would make a
+        long outage look like live data, so the caller fails (5xx, the SPA's
+        "The status API is unreachable" alert) instead. ``None`` when there is
+        no previous payload or it is older than the cap.
+        """
+        if self._response is None:
+            return None
+        if (
+            time.monotonic()
+            > self._response_expires_at + settings.status_stale_max_age_s
+        ):
+            return None
+        return self._response
 
     @staticmethod
     def _restamp(summary: StatusSummary) -> StatusSummary:
@@ -698,11 +722,28 @@ def _series_from_buckets(
 def _signature_entries(
     history: StatusBuckets,
 ) -> list[tuple[int, dict[str, bool], int]]:
-    """Decode every per-tick signature JSON once for the virtual models."""
-    return [
-        (epoch, json.loads(signature), ticks)
-        for (epoch, signature), ticks in history.signatures.items()
-    ]
+    """Decode every per-tick signature JSON once for the virtual models.
+
+    An entry whose signature does not decode to an alias -> up mapping is
+    skipped with a warning instead of raising: the signatures are
+    producer-supplied JSON, and one undecodable entry must not fail every
+    status build (a 500 on a cold replica, the last payload forever on a
+    warm one). The virtual models lose only that tick's signature.
+    """
+    entries: list[tuple[int, dict[str, bool], int]] = []
+    for (epoch, signature), ticks in history.signatures.items():
+        try:
+            states = json.loads(signature)
+        except (TypeError, ValueError):
+            states = None
+        if not isinstance(states, dict):
+            logger.warning(
+                "Status summary: skipping undecodable history signature %r",
+                signature,
+            )
+            continue
+        entries.append((epoch, states, ticks))
+    return entries
 
 
 def _combine_target_buckets(

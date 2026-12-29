@@ -1,5 +1,6 @@
 """Tests for the status summary's uptime math and availability rules."""
 
+import logging
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -65,6 +66,25 @@ def test_combine_target_buckets_requires_per_instance_signatures():
 
     with pytest.raises(AttributeError):
         _combine_target_buckets((by_alias, {}), ["wind", "other"])
+
+
+def test_combine_target_buckets_skips_undecodable_signatures(caplog):
+    """A malformed signature entry is skipped, not fatal to the whole build."""
+    epoch = _epoch(1)
+    history = _History(
+        {},
+        {},
+        {
+            (epoch, '{"wind": true}'): 2,
+            (epoch, "{not json"): 1,
+            (epoch, '["wind"]'): 1,
+        },
+    )
+
+    with caplog.at_level(logging.WARNING):
+        assert _combine_target_buckets(history, ["wind"]) == {epoch: (2, 2)}
+
+    assert "skipping undecodable history signature" in caplog.text
 
 
 def test_gap_free_full_uptime():

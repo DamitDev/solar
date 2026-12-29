@@ -3,6 +3,7 @@
 import asyncio
 import copy
 import json
+import logging
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -699,3 +700,29 @@ async def test_virtual_model_signatures_are_decoded_once_for_all_models():
         value for key, (_, value) in svc._cache.items() if key[0] == "status_buckets"
     )
     assert parsed.call_count == len(history.signatures)
+
+
+@pytest.mark.anyio
+async def test_undecodable_signature_does_not_fail_the_build(caplog):
+    """One malformed signature entry must not turn every build into a 500."""
+    today = _day_epoch(0)
+    registry = {"core": [_entry("h1", "i1", "core")]}
+    live = [_sample("core", "i1")]
+    intents = [_intent("core")]
+    history = _status_buckets({"core": {today: (10, 10)}}, {})
+    history.signatures[(today, "{broken")] = 3
+
+    with (
+        _sources(
+            registry=registry,
+            live=live,
+            intents=intents,
+            vms=[_vm("team-chat", ["core"])],
+            status_buckets_effects=[history],
+        ),
+        caplog.at_level(logging.WARNING),
+    ):
+        summary = await StatusSummaryService().build()
+
+    assert summary.virtual_models[0].history[-1].uptime == pytest.approx(1.0)
+    assert "skipping undecodable history signature" in caplog.text

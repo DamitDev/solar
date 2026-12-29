@@ -20,6 +20,7 @@ from app.database.state_history import (
     DAY_SECONDS,
     STATUS_WINDOW_DAYS,
     StateHistoryDB,
+    _classify_closed_days,
     _merge_windows,
     utc_day_start,
 )
@@ -355,6 +356,25 @@ def test_utc_day_start_and_merge_windows(monkeypatch):
         (TODAY - 3 * DAY, TODAY - 2 * DAY),
         (TODAY - DAY, TODAY + DAY),
     ]
+
+
+def test_classify_closed_days_splits_whole_days_from_partial_edges():
+    """Both status reads share one closed-day/raw-window split.
+
+    A UTC day wholly inside the window is a closed day (rollup-backed when it
+    is marked); the partial days at either edge are raw windows because rollup
+    rows cover the whole day, including the hours outside the window.
+    """
+    start = _day(3) + timedelta(hours=6)
+    end = TODAY + timedelta(hours=12)
+    closed_days, raw_windows = _classify_closed_days(
+        start, utc_day_start(start), min(end, TODAY)
+    )
+    assert closed_days == [_day(2), _day(1)]
+    assert raw_windows == [(_day(3) + timedelta(hours=6), _day(3) + DAY)]
+
+    # A day-aligned window classifies every day as closed, with no raw span.
+    assert _classify_closed_days(_day(2), _day(2), TODAY) == ([_day(2), _day(1)], [])
 
 
 @pytest.mark.asyncio
@@ -766,9 +786,7 @@ async def test_status_buckets_falls_back_to_raw_for_missing_marker_day():
             _Result(),
             _Result(signature_rows),
             _Result(),
-            _Result(missing_day_rows),
-            _Result(),
-            _Result(today_rows),
+            _Result(missing_day_rows + today_rows),
         ]
     )
     with _patched(session):
@@ -781,21 +799,19 @@ async def test_status_buckets_falls_back_to_raw_for_missing_marker_day():
             int(TODAY.timestamp()): (2, 2),
         }
     }
-    # The unmarked day and today are read by their own statements: a single
-    # aggregate over the whole raw fallback could outrun the session statement
-    # timeout and blank every history and uptime percentage.
-    missing_day_sql = _sql(session.statements[8], literal=True)
-    assert "sampled_at >= '2026-10-09 00:00:00+00:00'" in missing_day_sql
-    assert "sampled_at < '2026-10-10 00:00:00+00:00'" in missing_day_sql
-    assert "2026-10-08" not in missing_day_sql
-    today_sql = _sql(session.statements[10], literal=True)
-    assert "sampled_at >= '2026-10-10 00:00:00+00:00'" in today_sql
-    assert "sampled_at < '2026-10-10 12:00:00+00:00'" in today_sql
-    assert "2026-10-08" not in today_sql
+    # The unmarked day and today are read by one coalesced statement: adjacent
+    # raw windows merge into a single span, and the whole fallback is one
+    # aggregate instead of a statement per unmarked day.
+    assert len(session.statements) == 9
+    raw_sql = _sql(session.statements[8], literal=True)
+    assert "sampled_at >= '2026-10-09 00:00:00+00:00'" in raw_sql
+    assert "sampled_at < '2026-10-10 12:00:00+00:00'" in raw_sql
+    assert "2026-10-08" not in raw_sql
 
 
 @pytest.mark.asyncio
-async def test_status_buckets_reads_each_unmarked_day_with_its_own_statement():
+async def test_status_buckets_coalesces_unmarked_days_into_one_raw_statement():
+    """A catch-up's unmarked days cost one aggregate, not one per day."""
     day1 = _day(2)
     day2 = _day(1)
     day1_rows = [
@@ -828,11 +844,7 @@ async def test_status_buckets_reads_each_unmarked_day_with_its_own_statement():
             _Result(),
             _Result([]),
             _Result(),
-            _Result(day1_rows),
-            _Result(),
-            _Result(day2_rows),
-            _Result(),
-            _Result(today_rows),
+            _Result(day1_rows + day2_rows + today_rows),
         ]
     )
     with _patched(session):
@@ -847,21 +859,18 @@ async def test_status_buckets_reads_each_unmarked_day_with_its_own_statement():
     }
     assert by_alias == {"core": expected}
     assert by_instance == {"i1": expected}
-    # set_config and the day markers, then one raw aggregate per unmarked day
-    # and one for the still-open current day: every statement is preceded by
-    # its own budget arming.
-    assert len(session.statements) == 9
-    raw_sqls = [_sql(stmt, literal=True) for stmt in session.statements[4::2]]
-    assert "sampled_at >= '2026-10-08 00:00:00+00:00'" in raw_sqls[0]
-    assert "sampled_at < '2026-10-09 00:00:00+00:00'" in raw_sqls[0]
-    assert "sampled_at >= '2026-10-09 00:00:00+00:00'" in raw_sqls[1]
-    assert "sampled_at < '2026-10-10 00:00:00+00:00'" in raw_sqls[1]
-    assert "sampled_at >= '2026-10-10 00:00:00+00:00'" in raw_sqls[2]
-    assert "sampled_at < '2026-10-10 12:00:00+00:00'" in raw_sqls[2]
+    # set_config, the day markers, then ONE raw aggregate over the two
+    # unmarked days and the still-open current day: the coalesced window
+    # merges into a single span, and every statement is preceded by its own
+    # budget arming.
+    assert len(session.statements) == 5
+    raw_sql = _sql(session.statements[4], literal=True)
+    assert "sampled_at >= '2026-10-08 00:00:00+00:00'" in raw_sql
+    assert "sampled_at < '2026-10-10 12:00:00+00:00'" in raw_sql
 
 
 @pytest.mark.asyncio
-async def test_status_buckets_drops_only_the_raw_day_that_times_out():
+async def test_status_buckets_drops_the_raw_fallback_when_its_statement_times_out():
     missing_day = _day(3)
     day_b = _day(2)
     day_c = _day(1)
@@ -872,14 +881,6 @@ async def test_status_buckets_drops_only_the_raw_day_that_times_out():
             instance_id="i1",
             ticks=10,
             ticks_up=9,
-        )
-    ]
-    today_rows = [
-        SimpleNamespace(
-            instance_id="i1",
-            bucket=int(TODAY.timestamp()),
-            signature='{"core": true}',
-            ticks=2,
         )
     ]
     session = _RawTimeoutSession(
@@ -893,7 +894,6 @@ async def test_status_buckets_drops_only_the_raw_day_that_times_out():
             _Result([]),
             _Result(),
             _Result(),
-            _Result(today_rows),
         ],
         timeout_fragment="sampled_at >= '2026-10-07 00:00:00",
     )
@@ -901,20 +901,17 @@ async def test_status_buckets_drops_only_the_raw_day_that_times_out():
         result = await StateHistoryDB().status_buckets(missing_day, NOW, now=NOW)
     by_alias, _ = result
 
-    # The timed-out day is dropped from the buckets, the materialized days and
-    # the current day still come back, and the result is flagged incomplete so
-    # no caller renders the absent day as a 0% outage.
+    # The timed-out raw fallback is dropped from the buckets, the materialized
+    # days still come back, and the result is flagged incomplete so no caller
+    # renders the absent raw days as 0% outages.
     assert result.incomplete is True
-    assert by_alias == {
-        "core": {
-            int(day_b.timestamp()): (10, 9),
-            int(TODAY.timestamp()): (2, 2),
-        }
-    }
+    assert by_alias == {"core": {int(day_b.timestamp()): (10, 9)}}
     assert int(missing_day.timestamp()) not in by_alias["core"]
-    # Every raw window ran inside its own savepoint so the cancelled statement
-    # left the transaction usable for the next day.
-    assert session.nested == 2
+    assert int(TODAY.timestamp()) not in by_alias["core"]
+    # The coalesced raw aggregate ran inside its own savepoint, so the
+    # cancelled statement left the transaction usable for the rollup day's
+    # rows read before it and the read as a whole still returned.
+    assert session.nested == 1
 
 
 @pytest.mark.asyncio

@@ -327,6 +327,90 @@ async def test_failed_expired_refresh_keeps_stale_and_retries(monkeypatch, caplo
 
 
 @pytest.mark.anyio
+async def test_stale_payload_past_the_age_cap_is_not_served(monkeypatch):
+    """A long outage must stop answering 200 with last-good data.
+
+    The previous payload may stand in for a failed rebuild until
+    ``status_stale_max_age_s`` past its expiry; past that bound the failure is
+    re-raised (the route answers 5xx, the SPA's unreachable alert) instead of
+    re-stamping stale data as live.
+    """
+    clock = [100.0]
+    monkeypatch.setattr("app.services.status_summary.time.monotonic", lambda: clock[0])
+    svc = StatusSummaryService()
+    with patch.object(svc, "_build", AsyncMock(return_value=_Payload("old"))):
+        assert (await svc.build()).value == "old"
+    await asyncio.sleep(0)
+    expires_at = svc._response_expires_at
+    assert expires_at == pytest.approx(100.0 + settings.status_response_cache_ttl_s)
+
+    failed = AsyncMock(side_effect=RuntimeError("boom"))
+    with patch.object(svc, "_build", failed):
+        # An hour past expiry the payload is far too old to pass for live: the
+        # failed rebuild re-raises instead of re-stamping it.
+        clock[0] = expires_at + 3600
+        with pytest.raises(RuntimeError):
+            await svc.build()
+        await asyncio.sleep(0)
+        assert svc._refresh_task is None
+        # The next reader fails again instead of being handed the old payload.
+        with pytest.raises(RuntimeError):
+            await svc.build()
+
+        # At the cap the previous payload may still be served ...
+        clock[0] = expires_at + settings.status_stale_max_age_s
+        assert (await svc.build()).value == "old"
+        await asyncio.sleep(0)
+        assert svc._refresh_task is None
+
+        # ... and one second later it is too old.
+        clock[0] += 1
+        with pytest.raises(RuntimeError):
+            await svc.build()
+    assert svc._response is not None
+    assert svc._response.value == "old"
+
+
+@pytest.mark.anyio
+async def test_past_the_age_cap_readers_wait_for_the_rebuild_instead_of_stale(
+    monkeypatch,
+):
+    """An over-age payload is not served even while a rebuild is in flight."""
+    clock = [100.0]
+    monkeypatch.setattr("app.services.status_summary.time.monotonic", lambda: clock[0])
+    svc = StatusSummaryService()
+    with patch.object(svc, "_build", AsyncMock(return_value=_Payload("old"))):
+        assert (await svc.build()).value == "old"
+    await asyncio.sleep(0)
+
+    clock[0] = svc._response_expires_at + settings.status_stale_max_age_s + 1
+    started = asyncio.Event()
+    gate = asyncio.Event()
+
+    async def slow(*_args) -> _Payload:
+        started.set()
+        await gate.wait()
+        return _Payload("new")
+
+    with patch.object(svc, "_build", side_effect=slow):
+        first = asyncio.create_task(svc.build())
+        await started.wait()
+        # Arriving while that rebuild is in flight, a second reader gets no
+        # stale fallback: it waits for the rebuild like a cold reader.
+        second = asyncio.create_task(svc.build())
+        await asyncio.sleep(0)
+        assert not second.done()
+        gate.set()
+        assert (await first).value == "new"
+        assert (await second).value == "new"
+
+    await asyncio.sleep(0)
+    assert svc._refresh_task is None
+    assert svc._response is not None
+    assert svc._response.value == "new"
+
+
+@pytest.mark.anyio
 async def test_cold_waiters_share_one_failed_refresh_and_retry_later():
     svc = StatusSummaryService()
     gate = asyncio.Event()
@@ -397,10 +481,10 @@ async def test_a_hung_refresh_is_bounded_and_the_next_reader_retries(
         assert (await svc.build()).value == "old"
         assert calls == 1
 
-        # The hung build overruns the bound: it is cancelled, the waiting
-        # reader falls back to the previous payload, and the shared slot is
-        # freed so the next reader starts a fresh refresh.
-        clock[0] += 10_000
+        # The hung build overruns the bound: it is cancelled, the shared slot
+        # is freed, and the waiting reader is past neither the reader wait nor
+        # the stale cap, so it still falls back to the previous payload.
+        clock[0] += settings.status_refresh_timeout_s + 1
         for _ in range(5):
             await asyncio.sleep(0)
         assert svc._refresh_task is None

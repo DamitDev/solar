@@ -212,10 +212,23 @@ class Settings(BaseSettings):
     # the next reader. Readers arriving during that rebuild get the previous
     # payload the same way; a cold reader has nothing to fall back to and
     # waits for the rebuild. A failed rebuild keeps serving the previous
-    # payload and the next reader retries. A status-message write invalidates
-    # the writer replica explicitly; the other replicas serve the old payload
-    # until their next successful refresh.
+    # payload and the next reader retries, but only while that payload is at
+    # most ``status_stale_max_age_s`` past its expiry: past that the reader
+    # fails instead of re-stamping last-good data as live. A status-message
+    # write invalidates the writer replica explicitly; the other replicas
+    # serve the old payload until their next successful refresh.
     status_response_cache_ttl_s: float = 10.0
+
+    # Bound on how far past ``status_response_cache_ttl_s`` the previous
+    # /api/status payload may still be served (seconds). A failed or
+    # timed-out rebuild keeps serving that payload with a fresh
+    # ``generated_at`` while the next reader retries, but only up to this
+    # age; past the expiry plus this bound the payload is too old to pass for
+    # live, so the reader fails (a 5xx, which the SPA renders as its "The
+    # status API is unreachable" alert) instead of answering 200 with
+    # last-good data through a long outage. A reader whose previous payload
+    # is that old waits for the rebuild like a cold reader.
+    status_stale_max_age_s: float = Field(default=300.0, gt=0)
 
     # Bound on how long a /api/status reader waits for an expired rebuild
     # (seconds) before it is served the previous payload. The shared refresh
@@ -223,13 +236,16 @@ class Settings(BaseSettings):
     # this only caps how long the page can sit in its loading state behind a
     # degraded Postgres, whose DB reads can queue up to the 30 s pool timeout.
     # A cold reader has no previous payload and waits for the rebuild bound
-    # below.
+    # below, and so does a reader whose previous payload is past
+    # ``status_stale_max_age_s`` and cannot be served.
     status_reader_wait_s: float = Field(default=5.0, gt=0)
 
     # Bound on one shared /api/status rebuild (seconds). A build that hangs
     # rather than raises fails at this deadline like any other refresh, so a
     # stuck build cannot serve the previous payload forever; the next reader
-    # retries. The deadline cancels the awaiting coroutine; the status history
+    # retries, and the previous payload is only served while it is within
+    # ``status_stale_max_age_s`` of its expiry. The deadline cancels the
+    # awaiting coroutine; the status history
     # reads run shielded under ``@isolated_db_op`` and apply what is left of
     # this bound as a server-side ``statement_timeout`` (the refresh passes its
     # deadline down and every statement is armed to the budget still left), so

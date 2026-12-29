@@ -57,6 +57,7 @@ MODELS_CACHE_TTL_S=5
 MODELS_FANOUT_CONCURRENCY=8
 MODELS_FANOUT_TIMEOUT_S=2
 STATUS_RESPONSE_CACHE_TTL_S=10
+STATUS_STALE_MAX_AGE_S=300
 STATUS_READER_WAIT_S=5
 STATUS_REFRESH_TIMEOUT_S=60
 TRUSTED_PROXY_CIDRS=10.42.0.0/16,127.0.0.1/32
@@ -70,8 +71,9 @@ TRUSTED_PROXY_CIDRS=10.42.0.0/16,127.0.0.1/32
 - **MODELS_CACHE_TTL_S** - In-process TTL for the aggregated `/v1/models` payload. A short TTL removes the backend fan-out from the hot path; a registry change shows up within the TTL. Default 5 seconds.
 - **MODELS_FANOUT_CONCURRENCY** / **MODELS_FANOUT_TIMEOUT_S** - Bounded parallel fan-out for the models list: at most N backend probes at once, each bounded by the timeout. A failed or slow alias falls back to its alias entry instead of stalling the list.
 - **STATUS_RESPONSE_CACHE_TTL_S** - In-process TTL for the full public `/api/status` response; a status-message write invalidates it explicitly. Default 10 seconds.
-- **STATUS_READER_WAIT_S** - A `/api/status` olvasó legfeljebb ennyi másodpercet vár a lejárt válasz megosztott újraépítésére; utána a korábbi payloadot kapja meg friss `generated_at`-tel, miközben a rebuild tovább fut és eredményét a következő olvasó kapja meg. A rebuild közben érkező olvasók is a korábbi payloadot kapják; hideg olvasónak nincs mihez visszaesnie, az a rebuildet várja. Alapértelmezés: 5 másodperc.
-- **STATUS_REFRESH_TIMEOUT_S** - Egy megosztott `/api/status` rebuild felső korlátja másodpercben: a beragadó build ezen a határon ugyanúgy elbukik, mint bármely más hiba, ilyenkor a korábbi payload marad kiszolgálva, a következő olvasó pedig újrapróbálja. Alapértelmezés: 60 másodperc.
+- **STATUS_STALE_MAX_AGE_S** - A `/api/status` előző payloadja a `STATUS_RESPONSE_CACHE_TTL_S` lejárta után legfeljebb ennyi másodpercig szolgálható ki friss `generated_at`-tel; efölött a payload már nem számít élőnek, ezért a rebuild hibája (timeout is) 5xx-ként jut el a felületig (a „The status API is unreachable” riasztás), ahelyett hogy egy hosszú kiesés alatt 200-at adna utolsó jó adatokkal. Az ilyen olvasó a rebuildet várja, mint egy hideg olvasó. Alapértelmezés: 300 másodperc.
+- **STATUS_READER_WAIT_S** - A `/api/status` olvasó legfeljebb ennyi másodpercet vár a lejárt válasz megosztott újraépítésére; utána a korábbi payloadot kapja meg friss `generated_at`-tel, miközben a rebuild tovább fut és eredményét a következő olvasó kapja meg. A rebuild közben érkező olvasók is a korábbi payloadot kapják; hideg olvasónak nincs mihez visszaesnie, az a rebuildet várja. Egy `STATUS_STALE_MAX_AGE_S`-nél öregebb payloadot senki sem kap meg, az ilyen olvasó a rebuildet várja. Alapértelmezés: 5 másodperc.
+- **STATUS_REFRESH_TIMEOUT_S** - Egy megosztott `/api/status` rebuild felső korlátja másodpercben: a beragadó build ezen a határon ugyanúgy elbukik, mint bármely más hiba, ilyenkor a korábbi payload marad kiszolgálva (legfeljebb `STATUS_STALE_MAX_AGE_S`-ig a lejárata után), a következő olvasó pedig újrapróbálja. Alapértelmezés: 60 másodperc.
 - **TRUSTED_PROXY_CIDRS** - Comma-separated proxy CIDRs whose `X-Forwarded-For` is trusted for the real client IP. Default `10.42.0.0/16,127.0.0.1/32` (the ingress pods plus the cursor proxy's loopback self-call); a header from anywhere else is ignored.
 
 Gateway API keys are managed through the multi-tenant endpoint system (see `/api/endpoints`).
