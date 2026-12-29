@@ -902,6 +902,112 @@ async def test_api_key_create_keeps_other_integrity_errors():
 
 
 @pytest.mark.asyncio
+async def test_api_key_create_fk_structured_error_maps_to_value_error():
+    session = _FakeSession()
+    session.commit = _commit_raising(
+        _structured_integrity_error(
+            "foreign key violation",
+            sqlstate="23503",
+            constraint_name="api_keys_concurrency_group_id_fkey",
+        )
+    )
+    with (
+        _patched(session, "api_keys"),
+        pytest.raises(ValueError, match="Concurrency group not found"),
+    ):
+        await ApiKeyDB().create("ep-1", "ci", concurrency_group_id="grp-missing")
+    assert session.rollbacks == 1
+
+
+@pytest.mark.asyncio
+async def test_api_key_create_other_constraint_structured_error_is_reraised():
+    session = _FakeSession()
+    session.commit = _commit_raising(
+        _structured_integrity_error(
+            "foreign key violation",
+            sqlstate="23503",
+            constraint_name="api_keys_pkey",
+        )
+    )
+    with (
+        _patched(session, "api_keys"),
+        pytest.raises(IntegrityError, match="foreign key violation"),
+    ):
+        await ApiKeyDB().create("ep-1", "ci", concurrency_group_id="grp-missing")
+    assert session.rollbacks == 1
+
+
+@pytest.mark.asyncio
+async def test_api_key_create_other_sqlstate_structured_error_is_reraised():
+    session = _FakeSession()
+    session.commit = _commit_raising(
+        _structured_integrity_error(
+            "unique violation",
+            sqlstate="23505",
+            constraint_name="api_keys_concurrency_group_id_fkey",
+        )
+    )
+    with (
+        _patched(session, "api_keys"),
+        pytest.raises(IntegrityError, match="unique violation"),
+    ):
+        await ApiKeyDB().create("ep-1", "ci", concurrency_group_id="grp-missing")
+    assert session.rollbacks == 1
+
+
+@pytest.mark.asyncio
+async def test_api_key_create_wrapped_fk_error_maps_to_value_error():
+    session = _FakeSession()
+    session.commit = _commit_raising(
+        IntegrityError(
+            "INSERT",
+            {},
+            _WrappedPgError(
+                "foreign key violation",
+                sqlstate="23503",
+                cause=_PgError(
+                    "foreign key violation",
+                    sqlstate="23503",
+                    constraint_name="api_keys_concurrency_group_id_fkey",
+                ),
+            ),
+        )
+    )
+    with (
+        _patched(session, "api_keys"),
+        pytest.raises(ValueError, match="Concurrency group not found"),
+    ):
+        await ApiKeyDB().create("ep-1", "ci", concurrency_group_id="grp-missing")
+    assert session.rollbacks == 1
+
+
+@pytest.mark.asyncio
+async def test_api_key_create_wrapped_other_constraint_is_reraised():
+    session = _FakeSession()
+    session.commit = _commit_raising(
+        IntegrityError(
+            "INSERT",
+            {},
+            _WrappedPgError(
+                "foreign key violation",
+                sqlstate="23503",
+                cause=_PgError(
+                    "foreign key violation",
+                    sqlstate="23503",
+                    constraint_name="api_keys_pkey",
+                ),
+            ),
+        )
+    )
+    with (
+        _patched(session, "api_keys"),
+        pytest.raises(IntegrityError, match="foreign key violation"),
+    ):
+        await ApiKeyDB().create("ep-1", "ci", concurrency_group_id="grp-missing")
+    assert session.rollbacks == 1
+
+
+@pytest.mark.asyncio
 async def test_api_key_update_sets_and_clears_concurrency_fields():
     cleared_row = _ApiKeyRowFactory(concurrency_group_id=None)
     session = _FakeSession(results=[_FakeResult(scalar_one=cleared_row)])
@@ -963,6 +1069,24 @@ async def test_api_key_update_maps_group_fk_error_to_value_error():
     with (
         _patched(session, "api_keys"),
         pytest.raises(ValueError, match="Concurrency group"),
+    ):
+        await ApiKeyDB().update("key-1", concurrency_group_id="grp-missing")
+    assert session.rollbacks == 1
+
+
+@pytest.mark.asyncio
+async def test_api_key_update_fk_structured_error_maps_to_value_error():
+    session = _FakeSession(results=[_FakeResult(scalar_one=None)])
+    session.commit = _commit_raising(
+        _structured_integrity_error(
+            "foreign key violation",
+            sqlstate="23503",
+            constraint_name="api_keys_concurrency_group_id_fkey",
+        )
+    )
+    with (
+        _patched(session, "api_keys"),
+        pytest.raises(ValueError, match="Concurrency group not found"),
     ):
         await ApiKeyDB().update("key-1", concurrency_group_id="grp-missing")
     assert session.rollbacks == 1

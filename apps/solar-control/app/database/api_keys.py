@@ -46,7 +46,32 @@ _UNSET = object()
 
 
 def _is_concurrency_group_fk_error(exc: IntegrityError) -> bool:
-    """Whether an IntegrityError is the concurrency group foreign key."""
+    """Whether an IntegrityError is the concurrency group foreign key.
+
+    When the driver exposes the structured Postgres error fields on
+    ``exc.orig`` (asyncpg sets ``sqlstate`` and ``constraint_name``), the
+    violation is classified from them: sqlstate ``23503`` on the
+    ``api_keys_concurrency_group_id_fkey`` constraint. SQLAlchemy's asyncpg
+    adapter copies only ``sqlstate`` onto its wrapper error and keeps the
+    asyncpg error carrying ``constraint_name`` as the wrapper's ``__cause__``,
+    so the cause is consulted when the wrapper lacks the field. Drivers and
+    test doubles without those attributes fall back to the rendered text, where
+    Postgres reports the violation as ``insert or update on table "api_keys"
+    violates foreign key constraint "api_keys_concurrency_group_id_fkey"``.
+    """
+    orig = getattr(exc, "orig", None)
+    sqlstate = getattr(orig, "sqlstate", None)
+    constraint_name = getattr(orig, "constraint_name", None)
+    if constraint_name is None:
+        cause = getattr(orig, "__cause__", None)
+        if sqlstate is None:
+            sqlstate = getattr(cause, "sqlstate", None)
+        constraint_name = getattr(cause, "constraint_name", None)
+    if sqlstate is not None:
+        if sqlstate != "23503":
+            return False
+        if constraint_name is not None:
+            return constraint_name == "api_keys_concurrency_group_id_fkey"
     text = str(exc).lower()
     return "foreign key" in text and "concurrency_group_id" in text
 
