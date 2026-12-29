@@ -43,11 +43,11 @@ logger = logging.getLogger(__name__)
 # registry refreshes. Every lane is bounded: when a lookup's lane is full (both
 # probe lanes, or the HTTP lane) it fails fast as busy instead of queueing
 # behind multi-second getaddrinfo calls.
-# The HTTP lane serves two known concurrency bounds at once: registry polls for
-# disconnected hosts (bounded to gateway._HOST_POLL_CONCURRENCY, 8) and the
-# /v1/models alias fan-out (settings.models_fanout_concurrency, default 8). It
-# admits their sum plus headroom for reconnect posts, so neither workload can
-# push the other onto the fail-fast busy path.
+# The HTTP lane serves three bounded workloads at once: registry polls for
+# disconnected hosts (gateway._HOST_POLL_CONCURRENCY, 8), the /v1/models alias
+# fan-out (settings.models_fanout_concurrency, capped at 8 to fit this lane)
+# and reconnect posts (gateway._HOST_RECONNECT_CONCURRENCY, 8). It admits
+# their sum (24), so no workload can push another onto the fail-fast busy path.
 _EXECUTOR_WORKERS = 8
 _RESERVED_PROBE_WORKERS = 12
 _HTTP_EXECUTOR_WORKERS = 24
@@ -543,6 +543,12 @@ async def resolve_host(
     A lookup skipped because its lane was saturated returns an empty list,
     unless *raise_on_busy* is set: then it raises :class:`HostResolverBusyError`
     so the caller can tell the skipped lookup from a name that did not resolve.
+
+    In-flight lookups are joined per lane, not per hostname: a concurrent
+    probe lookup and HTTP poll for the same name each start their own
+    ``getaddrinfo`` (an HTTP poll must not queue behind a slow probe lookup).
+    Their shared result cache limits that to at most one duplicate lookup per
+    name and family per TTL.
     """
     try:
         literal = ipaddress.ip_address(hostname)
@@ -585,7 +591,9 @@ async def resolve_host(
             _cache.pop(key, None)
 
     # In-flight lookups are joined per lane: an HTTP poll must not wait on a
-    # queued probe lookup for the same name. The result cache stays shared.
+    # queued probe lookup for the same name. The result cache stays shared, so
+    # the two lanes start at most one duplicate lookup per name and family per
+    # TTL.
     inflight_key = (hostname, family, lane)
     task = _inflight.get(inflight_key)
     if task is not None and task.get_loop() is not asyncio.get_running_loop():

@@ -54,11 +54,14 @@ logger = logging.getLogger(__name__)
 # while the raised error keeps the full upstream text.
 _MAX_UPSTREAM_ERROR_CHARS = 200
 
-# Registry refreshes poll every disconnected host over HTTP. Bound that
-# fan-out: host_resolver._HTTP_EXECUTOR_WORKERS is sized above this bound plus
-# the /v1/models fan-out concurrency, so registry polls and model fan-out
-# probes cannot push each other onto the resolver's fail-fast busy path.
+# Registry refreshes poll every disconnected host over HTTP and ask hosts past
+# the disconnect grace period to reconnect. Bound both fan-outs: the resolver's
+# HTTP lane (host_resolver._HTTP_EXECUTOR_WORKERS = 24) is sized for this poll
+# bound plus the capped /v1/models fan-out concurrency plus the reconnect
+# bound, so registry polls, model fan-out probes and reconnect posts cannot
+# push each other onto the resolver's fail-fast busy path.
 _HOST_POLL_CONCURRENCY = 8
+_HOST_RECONNECT_CONCURRENCY = 8
 
 
 def _dns_lane_busy(exc: BaseException) -> bool:
@@ -291,6 +294,10 @@ class OpenAIGateway:
         # One fan-out semaphore per event loop: it must bound the whole
         # process, not one build, so concurrent scoped builds share it.
         self._fanout_semaphores: dict[int, asyncio.Semaphore] = {}
+        # Same per-loop bound for reconnect posts: a fleet that disconnects at
+        # once must not put more lookups on the probe HTTP DNS lane than it has
+        # room for. See _reconnect_semaphore.
+        self._reconnect_semaphores: dict[int, asyncio.Semaphore] = {}
         self._bg_tasks: list[asyncio.Task[None]] = []
         self._pending_tasks: set[asyncio.Task] = set()
         self._stop_event: asyncio.Event | None = None
@@ -496,7 +503,8 @@ class OpenAIGateway:
                 # One HTTP poll per disconnected host. Bound the fan-out so a
                 # large disconnected fleet cannot occupy more of the shared
                 # HTTP DNS lane than it has room for: the lane is sized above
-                # this bound plus the /v1/models fan-out concurrency.
+                # this bound plus the capped /v1/models fan-out concurrency
+                # plus the reconnect-post bound.
                 poll_semaphore = asyncio.Semaphore(_HOST_POLL_CONCURRENCY)
 
                 async def poll_host(host):
@@ -672,8 +680,27 @@ class OpenAIGateway:
         except Exception as e:  # noqa: BLE001
             logger.debug("Failed to notify WebUI of host online: %s", e)
 
+    def _reconnect_semaphore(self) -> asyncio.Semaphore:
+        """One reconnect-post semaphore per event loop (one loop per process).
+
+        A disconnect burst spawns one post per host; this bound keeps the
+        burst from putting more lookups on the probe HTTP DNS lane than the
+        lane has room for. Keyed by loop like the fan-out semaphore for the
+        test suite's loop-per-test.
+        """
+        loop_id = id(asyncio.get_running_loop())
+        semaphore = self._reconnect_semaphores.get(loop_id)
+        if semaphore is None:
+            semaphore = asyncio.Semaphore(_HOST_RECONNECT_CONCURRENCY)
+            self._reconnect_semaphores[loop_id] = semaphore
+        return semaphore
+
     async def _request_host_reconnect(self, host) -> None:
-        """Ask a disconnected host to re-establish its Socket.IO connection."""
+        """Ask a disconnected host to re-establish its Socket.IO connection.
+
+        Posts are bounded to _HOST_RECONNECT_CONCURRENCY at a time so a fleet
+        that disconnects at once cannot fill the probe HTTP DNS lane.
+        """
         # The host is disconnected and its name may be slow or unresolvable:
         # post through the poll session so this probe shares the cached,
         # isolated probe resolver instead of the loop's shared DNS pool.
@@ -681,12 +708,18 @@ class OpenAIGateway:
         if not self._poll_session:
             return
         try:
+            # Stamp the request time before waiting for a slot: a post queued
+            # behind the semaphore must still suppress a duplicate spawn on the
+            # next registry refresh tick.
             await host_store.set_reconnect_request_time(host.id)
             url = f"{host.url}/reconnect"
             headers = {"X-API-Key": host.api_key}
-            async with self._poll_session.post(
-                url, headers=headers, timeout=aiohttp.ClientTimeout(total=5)
-            ) as resp:
+            async with (
+                self._reconnect_semaphore(),
+                self._poll_session.post(
+                    url, headers=headers, timeout=aiohttp.ClientTimeout(total=5)
+                ) as resp,
+            ):
                 if resp.status == 200:
                     data = await resp.json()
                     logger.info(

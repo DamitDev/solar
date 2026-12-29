@@ -1,6 +1,7 @@
 import asyncio
 import errno
 import socket
+import time
 from contextlib import asynccontextmanager, suppress
 from unittest.mock import AsyncMock
 
@@ -8,9 +9,10 @@ import aiohttp
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from pydantic import ValidationError
 
 from app import gateway
-from app.config import settings
+from app.config import Settings, settings
 from app.models import Host, HostStatus, RegistryEntry
 from app.services import host_resolver
 from app.services.host_resolver import HostnameResolver, ResolvedAddress
@@ -1335,3 +1337,113 @@ async def test_refresh_model_registry_bounds_concurrent_host_polls(monkeypatch):
         await server.close()
 
     assert max_in_flight == limit
+
+
+@pytest.mark.anyio
+async def test_refresh_model_registry_bounds_concurrent_reconnect_posts(monkeypatch):
+    from app.socketio_app import host_handlers
+
+    limit = gateway._HOST_RECONNECT_CONCURRENCY
+    host_count = limit + 4
+    in_flight = 0
+    max_in_flight = 0
+    handled = 0
+    all_arrived = asyncio.Event()
+    all_handled = asyncio.Event()
+
+    async def handle_reconnect(request):
+        nonlocal in_flight, max_in_flight, handled
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        if in_flight >= host_count:
+            all_arrived.set()
+        try:
+            # Hold the handlers open long enough for an unbounded burst to
+            # overlap completely; a bounded burst hits the timeout instead.
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(all_arrived.wait(), timeout=0.2)
+        finally:
+            in_flight -= 1
+            handled += 1
+            if handled >= host_count:
+                all_handled.set()
+        return web.json_response({"status": "ok"})
+
+    async def handle_instances(request):
+        return web.json_response([])
+
+    app = web.Application()
+    app.router.add_post("/reconnect", handle_reconnect)
+    app.router.add_get("/instances", handle_instances)
+    server = TestServer(app, host="127.0.0.1")
+    await server.start_server()
+    try:
+        hosts = [
+            Host(
+                id=f"host-{index}",
+                name=f"Host {index}",
+                url=f"http://127.0.0.1:{server.port}",
+                api_key="host-key",
+                status=HostStatus.ONLINE,
+            )
+            for index in range(host_count)
+        ]
+        monkeypatch.setattr(
+            gateway.host_db, "get_all_hosts", AsyncMock(return_value=hosts)
+        )
+        monkeypatch.setattr(gateway.host_db, "update_host_status", AsyncMock())
+        monkeypatch.setattr(
+            host_handlers, "is_host_connected", AsyncMock(return_value=False)
+        )
+        monkeypatch.setattr(
+            gateway.host_store,
+            "get_disconnect_time",
+            AsyncMock(return_value=time.time() - 3600),
+        )
+        monkeypatch.setattr(
+            gateway.host_store,
+            "get_reconnect_request_time",
+            AsyncMock(return_value=None),
+        )
+        monkeypatch.setattr(
+            gateway.host_store, "set_reconnect_request_time", AsyncMock()
+        )
+        monkeypatch.setattr(gateway.host_store, "set_host_instances", AsyncMock())
+        monkeypatch.setattr(
+            gateway.registry_store, "get_registry", AsyncMock(return_value={})
+        )
+        monkeypatch.setattr(gateway.registry_store, "set_registry", AsyncMock())
+        gw = gateway.OpenAIGateway()
+        try:
+            await gw.refresh_model_registry()
+            await asyncio.wait_for(all_handled.wait(), timeout=5.0)
+            for _ in range(200):
+                if not gw._pending_tasks:
+                    break
+                await asyncio.sleep(0.01)
+        finally:
+            await gw.close()
+    finally:
+        await server.close()
+
+    assert max_in_flight == limit
+
+
+def test_models_fanout_concurrency_cannot_exceed_its_http_lane_share():
+    """The fan-out setting is capped at the HTTP DNS lane's fan-out share.
+
+    The lane admits the registry poll bound, the /v1/models fan-out and the
+    reconnect-post bound together; a wider configured fan-out would fill the
+    lane on its own and push registry polls onto the fail-fast busy path.
+    """
+    fanout_share = (
+        host_resolver._HTTP_EXECUTOR_WORKERS
+        - gateway._HOST_POLL_CONCURRENCY
+        - gateway._HOST_RECONNECT_CONCURRENCY
+    )
+
+    configured = Settings(models_fanout_concurrency=fanout_share)
+    assert configured.models_fanout_concurrency == fanout_share
+
+    with pytest.raises(ValidationError):
+        Settings(models_fanout_concurrency=fanout_share + 1)

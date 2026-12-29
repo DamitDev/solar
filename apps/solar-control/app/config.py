@@ -65,7 +65,10 @@ class Settings(BaseSettings):
     # Bounded parallel fan-out for the /v1/models payload: at most this many
     # backend probes at once, each bounded by this timeout; an alias that fails
     # or times out falls back to its alias entry instead of stalling the list.
-    models_fanout_concurrency: int = Field(default=8, ge=1)
+    # Capped at 8: the probe DNS HTTP lane admits 8 registry polls + 8 fan-out
+    # probes + 8 reconnect posts (host_resolver._HTTP_EXECUTOR_WORKERS = 24), so
+    # a larger fan-out would fill the lane and push polls onto its busy path.
+    models_fanout_concurrency: int = Field(default=8, ge=1, le=8)
     models_fanout_timeout_s: float = Field(default=2.0, gt=0)
 
     disconnect_grace_period_s: float = 15.0
