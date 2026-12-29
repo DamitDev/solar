@@ -615,14 +615,17 @@ class OpenAIGateway:
 
     async def _request_host_reconnect(self, host) -> None:
         """Ask a disconnected host to re-establish its Socket.IO connection."""
-        await self._ensure_session()
-        if not self.session:
+        # The host is disconnected and its name may be slow or unresolvable:
+        # post through the poll session so this probe shares the cached,
+        # isolated probe resolver instead of the loop's shared DNS pool.
+        await self._ensure_poll_session()
+        if not self._poll_session:
             return
         try:
             await host_store.set_reconnect_request_time(host.id)
             url = f"{host.url}/reconnect"
             headers = {"X-API-Key": host.api_key}
-            async with self.session.post(
+            async with self._poll_session.post(
                 url, headers=headers, timeout=aiohttp.ClientTimeout(total=5)
             ) as resp:
                 if resp.status == 200:

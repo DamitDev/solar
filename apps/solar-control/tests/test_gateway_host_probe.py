@@ -46,6 +46,21 @@ async def _instances_server(instances):
         await server.close()
 
 
+@asynccontextmanager
+async def _reconnect_server():
+    async def handle_reconnect(request):
+        return web.json_response({"status": "ok"})
+
+    app = web.Application()
+    app.router.add_post("/reconnect", handle_reconnect)
+    server = TestServer(app, host="127.0.0.1")
+    await server.start_server()
+    try:
+        yield server.port
+    finally:
+        await server.close()
+
+
 def _patch_refresh(monkeypatch, host, *, cached_instances=None, previous_registry=None):
     from app.socketio_app import host_handlers
 
@@ -604,6 +619,37 @@ async def test_data_plane_session_keeps_aiohttp_default_resolver():
         assert gw.session is session
     finally:
         await gw.close()
+
+
+@pytest.mark.anyio
+async def test_host_reconnect_resolves_through_isolated_poll_lane(monkeypatch):
+    """Reconnect probes share the cached poll DNS lane, not the default pool."""
+    lookup_calls = []
+
+    def fake_lookup(hostname, family):
+        lookup_calls.append((hostname, family))
+        return (_address("127.0.0.1"),)
+
+    monkeypatch.setattr(host_resolver, "_lookup_sync", fake_lookup)
+    set_reconnect = AsyncMock()
+    monkeypatch.setattr(gateway.host_store, "set_reconnect_request_time", set_reconnect)
+    async with _reconnect_server() as port:
+        host = Host(
+            id="host-reconnect",
+            name="Reconnect Host",
+            url=f"http://reconnect-probe.dc1.local:{port}",
+            api_key="host-key",
+            status=HostStatus.OFFLINE,
+        )
+        gw = gateway.OpenAIGateway()
+        try:
+            await gw._request_host_reconnect(host)
+        finally:
+            await gw.close()
+
+    assert [call[0] for call in lookup_calls] == ["reconnect-probe.dc1.local"]
+    assert gw.session is None
+    set_reconnect.assert_awaited_once_with("host-reconnect")
 
 
 @pytest.mark.anyio
