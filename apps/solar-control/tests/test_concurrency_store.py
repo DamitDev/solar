@@ -203,6 +203,85 @@ def test_evaluate_admission_unlimited_and_ideal_boundary():
     )
 
 
+def test_admit_script_contract_pins_the_mirrored_admission_rule():
+    """The Lua admission script must keep the logic the mirror above emulates.
+
+    The walk-through and boundary tests only run the test-local mirror and the
+    dict-backed fake, so a Lua edit that reordered the checks, dropped the
+    zero-active exception, or incremented before denying would otherwise pass
+    every non-Docker unit test. Exact substrings from the current script make
+    that edit fail here; update this test together with an intentional change.
+    """
+    script = _ADMIT_SCRIPT
+
+    user_limit_check = (
+        "if user_limit ~= '' and user_active >= tonumber(user_limit) then\n"
+        f"    return {{0, '{REASON_USER_LIMIT}', model_active, user_active}}\n"
+        "end"
+    )
+    ideal_check = (
+        "if ideal ~= '' and model_active >= tonumber(ideal) "
+        "and user_active > 0 then\n"
+        f"    return {{0, '{REASON_IDEAL}', model_active, user_active}}\n"
+        "end"
+    )
+
+    # The user limit denies at >= first; the ideal check follows and carries
+    # the zero-active first-request exception. Both return the mirror's reasons.
+    assert user_limit_check in script
+    assert ideal_check in script
+    assert script.index(user_limit_check) < script.index(ideal_check)
+
+    increments = "redis.call('incr', KEYS[1])\nredis.call('incr', KEYS[2])"
+    expires = (
+        "local ttl = tonumber(ARGV[3])\n"
+        "redis.call('expire', KEYS[1], ttl)\n"
+        "redis.call('expire', KEYS[2], ttl)"
+    )
+
+    # Both denials return before any counter is incremented.
+    assert increments in script
+    assert script.index(ideal_check) < script.index(increments)
+    assert script.count("redis.call('incr'") == 2
+
+    # An allowed admission increments both buckets and arms both TTLs from the
+    # TTL argument, then returns the pre-admission counts.
+    assert expires in script
+    assert script.index(increments) < script.index(expires)
+    assert script.count("redis.call('expire'") == 2
+    assert script.index(expires) < script.index(
+        "return {1, '', model_active, user_active}"
+    )
+
+    # The argument slots the store passes: ideal, user limit, TTL.
+    assert "local ideal = ARGV[1]" in script
+    assert "local user_limit = ARGV[2]" in script
+
+
+def test_release_script_contract_never_creates_or_negatives_a_counter():
+    """The Lua release script must keep the guards the fake ``_release`` mirrors.
+
+    Missing counters read as 0, a counter already at 0 is left alone, a counter
+    at 1 is deleted instead of left at 0, and nothing in the script can create
+    or increment a key.
+    """
+    script = _RELEASE_SCRIPT
+
+    assert "local current = tonumber(redis.call('get', key) or '0') or 0" in script
+    assert "if current <= 0 then\n        return\n    end" in script
+    assert (
+        "if current == 1 then\n        redis.call('del', key)\n        return\n    end"
+    ) in script
+    assert script.count("redis.call('decr', key)") == 1
+    decr_at = script.index("redis.call('decr', key)")
+    assert script.index("if current <= 0 then") < decr_at
+    assert script.index("if current == 1 then") < decr_at
+    # Both buckets are released; nothing in the script can create a missing key.
+    assert "release(KEYS[1])\nrelease(KEYS[2])" in script
+    assert "'incr'" not in script
+    assert "'set'" not in script
+
+
 @pytest.mark.asyncio
 async def test_store_admit_passes_keys_arguments_and_ttl(fake_redis):
     store = ConcurrencyStore()
