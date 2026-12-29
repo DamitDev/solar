@@ -1,6 +1,8 @@
 """PostgreSQL-backed instance state history (batch insert + windowed reads)."""
 
 import json
+import logging
+import time
 from collections.abc import Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -31,6 +33,8 @@ from .tables import (
     InstanceStateDailyRollupSignatureRow,
     InstanceStateHistoryRow,
 )
+
+logger = logging.getLogger(__name__)
 
 STATE_RUNNING = "running"
 STATE_OFFLINE = "offline"
@@ -251,7 +255,11 @@ class StateHistoryDB:
         SQL statement would keep running and holding its pool connection after
         the refresh failed. The same ``status_refresh_timeout_s`` bound is set
         as a transaction-local ``statement_timeout`` so Postgres cancels the
-        query itself and releases its connection.
+        query itself and releases its connection. A read that splits its work
+        into several statements (the per-day raw fallback in
+        :meth:`status_buckets`) stops issuing new ones once that bound is
+        spent, so chunking cannot keep the shielded task alive for a multiple
+        of it.
         """
         timeout_ms = max(1, int(settings.status_refresh_timeout_s * 1000))
         async with self._session() as session:
@@ -647,9 +655,13 @@ class StateHistoryDB:
 
         Materialized closed days come from the daily rollup tables; missing
         closed days and the still-open current UTC day are computed exactly
-        from raw history with the same per-tick collapse. Returns sparse
-        ``(by_alias, by_instance)`` maps keyed by bucket epoch seconds, plus
-        ``signatures`` on the returned :class:`StatusBuckets`.
+        from raw history with the same per-tick collapse. Each raw window is
+        read by its own statement inside a savepoint: a day whose read fails
+        (a statement timeout included) is dropped on its own instead of
+        blanking every history and uptime percentage, and no further window is
+        issued once the ``status_refresh_timeout_s`` budget is spent. Returns
+        sparse ``(by_alias, by_instance)`` maps keyed by bucket epoch seconds,
+        plus ``signatures`` on the returned :class:`StatusBuckets`.
 
         A same-timestamp instance tick reported under conflicting aliases
         collapses once for ``by_instance`` and for alias unions (virtual-model
@@ -683,6 +695,11 @@ class StateHistoryDB:
         by_instance: dict[str, Buckets] = {}
         signatures: Signatures = {}
         raw_windows: list[tuple[datetime, datetime]] = []
+        # Each raw window is one statement and every statement gets a fresh
+        # ``statement_timeout``; stop issuing windows once the refresh bound is
+        # spent so a stalled Postgres cannot hold this shielded read and its
+        # pool connection for a multiple of it.
+        read_deadline = time.monotonic() + settings.status_refresh_timeout_s
         async with self._status_read_session() as session:
             closed_days: list[datetime] = []
             cur = utc_day_start(start)
@@ -748,17 +765,41 @@ class StateHistoryDB:
                     raw_kwargs["aliases"] = alias_filter
                 if instance_filter is not None:
                     raw_kwargs["instance_ids"] = instance_filter
-                (
-                    raw_alias,
-                    raw_instance,
-                    raw_signatures,
-                ) = await self._raw_buckets_in_session(
-                    session, raw_windows, **raw_kwargs
-                )
-                _merge_into(by_alias, raw_alias)
-                _merge_into(by_instance, raw_instance)
-                for key, ticks in raw_signatures.items():
-                    signatures[key] = signatures.get(key, 0) + ticks
+                # One statement per window: a cold boot's catch-up leaves up
+                # to 89 days unmarked, and folding them into a single
+                # aggregate lets its statement timeout blank the whole read.
+                # Each window runs in its own savepoint so a cancelled
+                # statement only drops its own day, and the rest of the
+                # transaction stays usable.
+                for window in raw_windows:
+                    if time.monotonic() >= read_deadline:
+                        logger.warning(
+                            "Status history: raw fallback stopped before %s; "
+                            "refresh budget spent",
+                            window[0].isoformat(),
+                        )
+                        break
+                    try:
+                        async with session.begin_nested():
+                            (
+                                raw_alias,
+                                raw_instance,
+                                raw_signatures,
+                            ) = await self._raw_buckets_in_session(
+                                session, [window], **raw_kwargs
+                            )
+                    except Exception:
+                        logger.warning(
+                            "Status history: raw fallback read failed for %s..%s",
+                            window[0].isoformat(),
+                            window[1].isoformat(),
+                            exc_info=True,
+                        )
+                        continue
+                    _merge_into(by_alias, raw_alias)
+                    _merge_into(by_instance, raw_instance)
+                    for key, ticks in raw_signatures.items():
+                        signatures[key] = signatures.get(key, 0) + ticks
         return StatusBuckets(by_alias, by_instance, signatures)
 
 

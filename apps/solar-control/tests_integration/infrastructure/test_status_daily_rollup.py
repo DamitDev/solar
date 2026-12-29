@@ -490,7 +490,8 @@ async def test_status_buckets_falls_back_to_raw_when_marker_missing(rollup_db):
     db._raw_buckets_in_session = spy_raw  # type: ignore[method-assign]
     by_alias, by_instance = await db.status_buckets(WINDOW_START, NOW, now=NOW)
 
-    assert raw_windows == [[(missing_day, missing_day + DAY), (TODAY, NOW)]]
+    # The unmarked day and the current day are read by their own statements.
+    assert raw_windows == [[(missing_day, missing_day + DAY)], [(TODAY, NOW)]]
     old_alias, old_instance = await _old_maps(
         rollup_db, ["core", "wind", "other"], ["core-1", "core-2", "wind-1"]
     )

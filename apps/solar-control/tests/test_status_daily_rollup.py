@@ -4,6 +4,7 @@ import asyncio
 import importlib.util
 import os
 import time
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,6 +15,7 @@ import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql
 
 from app.config import settings
+from app.database import state_history as state_history_module
 from app.database.state_history import (
     DAY_SECONDS,
     STATUS_WINDOW_DAYS,
@@ -48,12 +50,18 @@ class _FakeSession:
         self.statements = []
         self.params = []
         self.commits = 0
+        self.nested = 0
 
     async def __aenter__(self):
         return self
 
     async def __aexit__(self, *exc):
         return False
+
+    @asynccontextmanager
+    async def begin_nested(self):
+        self.nested += 1
+        yield self
 
     async def execute(self, stmt, params=None):
         self.statements.append(stmt)
@@ -65,6 +73,25 @@ class _FakeSession:
 
     async def commit(self):
         self.commits += 1
+
+
+class _RawTimeoutSession(_FakeSession):
+    """Fake session whose raw aggregate for one window times out."""
+
+    def __init__(self, responses, timeout_fragment):
+        super().__init__(responses)
+        self.timeout_fragment = timeout_fragment
+
+    async def execute(self, stmt, params=None):
+        if isinstance(stmt, sa.sql.Select):
+            sql = _sql(stmt, literal=True)
+            if "jsonb_object_agg" in sql and self.timeout_fragment in sql:
+                self.statements.append(stmt)
+                self.params.append(params)
+                raise sa.exc.OperationalError(
+                    sql, params or {}, Exception("canceling statement")
+                )
+        return await super().execute(stmt, params)
 
 
 def _patched(session):
@@ -592,19 +619,21 @@ async def test_status_buckets_falls_back_to_raw_for_missing_marker_day():
             ticks=1,
         ),
     ]
-    raw_rows = [
+    missing_day_rows = [
         SimpleNamespace(
             instance_id="i1",
             bucket=int(day2.timestamp()),
             signature='{"core": true}',
             ticks=8,
-        ),
+        )
+    ]
+    today_rows = [
         SimpleNamespace(
             instance_id="i1",
             bucket=int(TODAY.timestamp()),
             signature='{"core": true}',
             ticks=2,
-        ),
+        )
     ]
     session = _FakeSession(
         [
@@ -612,7 +641,8 @@ async def test_status_buckets_falls_back_to_raw_for_missing_marker_day():
             _Result([day1]),
             _Result(rollup_rows),
             _Result(signature_rows),
-            _Result(raw_rows),
+            _Result(missing_day_rows),
+            _Result(today_rows),
         ]
     )
     with _patched(session):
@@ -625,10 +655,157 @@ async def test_status_buckets_falls_back_to_raw_for_missing_marker_day():
             int(TODAY.timestamp()): (2, 2),
         }
     }
-    raw_sql = _sql(session.statements[4], literal=True)
-    assert "2026-10-09" in raw_sql
-    assert "2026-10-10" in raw_sql
-    assert "2026-10-08" not in raw_sql
+    # The unmarked day and today are read by their own statements: a single
+    # aggregate over the whole raw fallback could outrun the session statement
+    # timeout and blank every history and uptime percentage.
+    missing_day_sql = _sql(session.statements[4], literal=True)
+    assert "sampled_at >= '2026-10-09 00:00:00+00:00'" in missing_day_sql
+    assert "sampled_at < '2026-10-10 00:00:00+00:00'" in missing_day_sql
+    assert "2026-10-08" not in missing_day_sql
+    today_sql = _sql(session.statements[5], literal=True)
+    assert "sampled_at >= '2026-10-10 00:00:00+00:00'" in today_sql
+    assert "sampled_at < '2026-10-10 12:00:00+00:00'" in today_sql
+    assert "2026-10-08" not in today_sql
+
+
+@pytest.mark.asyncio
+async def test_status_buckets_reads_each_unmarked_day_with_its_own_statement():
+    day1 = _day(2)
+    day2 = _day(1)
+    day1_rows = [
+        SimpleNamespace(
+            instance_id="i1",
+            bucket=int(day1.timestamp()),
+            signature='{"core": true}',
+            ticks=4,
+        )
+    ]
+    day2_rows = [
+        SimpleNamespace(
+            instance_id="i1",
+            bucket=int(day2.timestamp()),
+            signature='{"core": true}',
+            ticks=3,
+        )
+    ]
+    today_rows = [
+        SimpleNamespace(
+            instance_id="i1",
+            bucket=int(TODAY.timestamp()),
+            signature='{"core": true}',
+            ticks=2,
+        )
+    ]
+    session = _FakeSession(
+        [
+            _Result(),
+            _Result([]),
+            _Result(day1_rows),
+            _Result(day2_rows),
+            _Result(today_rows),
+        ]
+    )
+    with _patched(session):
+        by_alias, by_instance = await StateHistoryDB().status_buckets(
+            day1, NOW, now=NOW
+        )
+
+    expected = {
+        int(day1.timestamp()): (4, 4),
+        int(day2.timestamp()): (3, 3),
+        int(TODAY.timestamp()): (2, 2),
+    }
+    assert by_alias == {"core": expected}
+    assert by_instance == {"i1": expected}
+    # set_config and the day markers, then one raw aggregate per unmarked day
+    # and one for the still-open current day.
+    assert len(session.statements) == 5
+    raw_sqls = [_sql(stmt, literal=True) for stmt in session.statements[2:]]
+    assert "sampled_at >= '2026-10-08 00:00:00+00:00'" in raw_sqls[0]
+    assert "sampled_at < '2026-10-09 00:00:00+00:00'" in raw_sqls[0]
+    assert "sampled_at >= '2026-10-09 00:00:00+00:00'" in raw_sqls[1]
+    assert "sampled_at < '2026-10-10 00:00:00+00:00'" in raw_sqls[1]
+    assert "sampled_at >= '2026-10-10 00:00:00+00:00'" in raw_sqls[2]
+    assert "sampled_at < '2026-10-10 12:00:00+00:00'" in raw_sqls[2]
+
+
+@pytest.mark.asyncio
+async def test_status_buckets_drops_only_the_raw_day_that_times_out():
+    missing_day = _day(3)
+    day_b = _day(2)
+    day_c = _day(1)
+    rollup_rows = [
+        SimpleNamespace(
+            bucket_start=day_b,
+            alias="core",
+            instance_id="i1",
+            ticks=10,
+            ticks_up=9,
+        )
+    ]
+    today_rows = [
+        SimpleNamespace(
+            instance_id="i1",
+            bucket=int(TODAY.timestamp()),
+            signature='{"core": true}',
+            ticks=2,
+        )
+    ]
+    session = _RawTimeoutSession(
+        [
+            _Result(),
+            _Result([day_b, day_c]),
+            _Result(rollup_rows),
+            _Result([]),
+            _Result(today_rows),
+        ],
+        timeout_fragment="sampled_at >= '2026-10-07 00:00:00",
+    )
+    with _patched(session):
+        by_alias, _ = await StateHistoryDB().status_buckets(missing_day, NOW, now=NOW)
+
+    # The timed-out day is dropped on its own: the materialized days and the
+    # current day still render instead of the whole history blanking.
+    assert by_alias == {
+        "core": {
+            int(day_b.timestamp()): (10, 9),
+            int(TODAY.timestamp()): (2, 2),
+        }
+    }
+    assert int(missing_day.timestamp()) not in by_alias["core"]
+    # Every raw window ran inside its own savepoint so the cancelled statement
+    # left the transaction usable for the next day.
+    assert session.nested == 2
+
+
+@pytest.mark.asyncio
+async def test_status_buckets_stops_raw_fallback_when_refresh_budget_is_spent(
+    monkeypatch,
+):
+    day1 = _day(2)
+    day1_rows = [
+        SimpleNamespace(
+            instance_id="i1",
+            bucket=int(day1.timestamp()),
+            signature='{"core": true}',
+            ticks=4,
+        )
+    ]
+    session = _FakeSession([_Result(), _Result([]), _Result(day1_rows)])
+    ticks = iter([0.0, settings.status_refresh_timeout_s + 1.0])
+    monkeypatch.setattr(
+        state_history_module,
+        "time",
+        SimpleNamespace(monotonic=lambda: next(ticks)),
+        raising=False,
+    )
+    with _patched(session):
+        result = await StateHistoryDB().status_buckets(day1, NOW, now=NOW)
+
+    assert result == ({}, {})
+    # No raw statement is issued once the refresh budget is already spent.
+    assert len(session.statements) == 2
+    assert session.nested == 0
 
 
 @pytest.mark.asyncio

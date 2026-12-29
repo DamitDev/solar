@@ -4,8 +4,8 @@ Closed UTC days are aggregated from ``instance_state_history`` into the daily
 rollup tables (per-alias rows and per-instance tick signatures) so status reads
 no longer scan 90 days of raw samples. The current UTC day is never materialized
 here: status reads compute it from raw history so availability stays live.
-Missing markers fall back to raw in the status read, so a pending catch-up never
-makes the page wrong.
+Missing markers fall back to raw in the status read one day at a time, so a
+pending catch-up does not blank the page while it is still running.
 """
 
 import asyncio
@@ -130,8 +130,8 @@ class StatusRollup:
         """Materialize every due closed day missing a marker.
 
         Returns the number of days materialized successfully. Per-day failures
-        are logged and left for the next pass; the raw fallback keeps status
-        reads correct in the meantime.
+        are logged and left for the next pass; the raw fallback covers those
+        days in the meantime.
         """
         now = now or datetime.now(timezone.utc)
         today_start = utc_day_start(now)
