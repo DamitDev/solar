@@ -196,7 +196,7 @@ def _table_spec(create_table_call):
 def test_migration_creates_all_tables_only_when_missing():
     module = _load_migration("0015_add_instance_state_daily_rollup")
     assert module.revision == "0015"
-    assert module.down_revision == "0013"
+    assert module.down_revision == "0014"
     with (
         patch("alembic.op.get_bind", return_value=_FakeConn()),
         patch("alembic.op.create_table") as create_table,
