@@ -17,5 +17,5 @@
 #       tests_integration/fixtures/generate_test_model.py
 pytest>=9.2.0
 pytest-asyncio>=1.5.0
-testcontainers[postgres,redis]>=4.15.0
+testcontainers[postgres,redis]>=4.16.0
 httpx>=0.29.0
