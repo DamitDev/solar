@@ -5,6 +5,7 @@ requiring the management key. Data sources are patched so the response shape
 and the auth boundary are pinned without Redis or Postgres.
 """
 
+import json
 from datetime import datetime, timedelta, timezone
 from itertools import pairwise
 from types import SimpleNamespace
@@ -14,6 +15,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.config import settings
+from app.database.state_history import StatusBuckets
 from app.models.gateway import RegistryEntry
 from app.models.intent import IntentPhase
 from app.models.status_message import StatusMessageResponse
@@ -67,19 +69,47 @@ def _day_epoch(days_ago: int) -> int:
     return today - days_ago * 86400
 
 
+def _status_buckets(by_alias, by_instance):
+    """Bundle test alias/instance buckets as the rollup read returns them.
+
+    The response carries per-instance tick signatures too; mirror each
+    per-alias count as one up and one down signature so the virtual-model
+    target union built from them matches the per-alias sums.
+    """
+    signatures = {}
+    for alias, buckets in by_alias.items():
+        for epoch, (ticks, ticks_up) in buckets.items():
+            for up, count in ((True, ticks_up), (False, ticks - ticks_up)):
+                if count:
+                    key = (
+                        epoch,
+                        json.dumps({alias: up}, sort_keys=True, separators=(",", ":")),
+                    )
+                    signatures[key] = signatures.get(key, 0) + count
+    return StatusBuckets(by_alias, by_instance, signatures)
+
+
 def _patched(
     registry,
     *,
     failing=(),
     vms=(),
     intents=(),
-    buckets=None,
+    by_alias=None,
+    by_instance=None,
     components=(),
     messages=(),
     cached_instances=None,
 ):
-    async def availability_buckets(start, end, bucket_s, **kwargs):
-        return buckets if buckets is not None else {}
+    alias_buckets = dict(by_alias or {})
+    instance_buckets = dict(by_instance or {})
+
+    async def status_buckets(
+        start, end, *, now=None, aliases=None, instance_ids=None, deadline=None
+    ):
+        assert now == end
+        assert start <= end
+        return _status_buckets(dict(alias_buckets), dict(instance_buckets))
 
     cached = cached_instances or {}
     sources = {
@@ -107,7 +137,7 @@ def _patched(
         "app.services.status_summary.state_history_db.list_components": AsyncMock(
             return_value=list(components)
         ),
-        "app.services.status_summary.state_history_db.availability_buckets": availability_buckets,
+        "app.services.status_summary.state_history_db.status_buckets": status_buckets,
     }
     # A failing source raises like an unreachable Redis/Postgres would.
     for target in failing:
@@ -169,7 +199,13 @@ def test_response_shape(client: TestClient):
     vms = [_vm("team-chat", ["core", "ghost"])]
     buckets = {_day_epoch(0): (10, 10)}
 
-    body = _get(client, registry, vms=vms, intents=intents, buckets=buckets).json()
+    body = _get(
+        client,
+        registry,
+        vms=vms,
+        intents=intents,
+        by_alias={"core": buckets, "wind": buckets, "adhoc": buckets},
+    ).json()
 
     [vm] = body["virtual_models"]
     assert vm["name"] == "team-chat"
@@ -267,7 +303,7 @@ def test_history_is_gap_free_90_day_series(client: TestClient):
     registry = {"core": [_entry("h1", "i1", "core")]}
     buckets = {_day_epoch(0): (10, 10), _day_epoch(5): (10, 5)}
 
-    body = _get(client, registry, buckets=buckets).json()
+    body = _get(client, registry, by_alias={"core": buckets}).json()
 
     [core] = body["aliases"]
     history = core["history"]
@@ -286,7 +322,7 @@ def test_requestless_outage_still_counts_as_downtime(client: TestClient):
     registry = {"core": [_entry("h1", "i1", "core")]}
     buckets = {_day_epoch(2): (10, 10), _day_epoch(0): (10, 10)}
 
-    body = _get(client, registry, buckets=buckets).json()
+    body = _get(client, registry, by_alias={"core": buckets}).json()
 
     [core] = body["aliases"]
     # Day -1 has no samples at all: it is downtime. Today is still in
@@ -304,7 +340,8 @@ def test_retired_instance_is_not_a_component(client: TestClient):
         client,
         registry,
         components=["core"],
-        buckets=buckets,
+        by_alias={"core": buckets},
+        by_instance={"i1": buckets},
     ).json()
 
     # "gone" is absent from both the registry and the host instance cache, so
@@ -457,7 +494,7 @@ def test_failing_history_read_keeps_live_availability(client: TestClient):
         vms=[_vm("team-chat", ["core"])],
         failing=[
             "app.services.status_summary.state_history_db.list_components",
-            "app.services.status_summary.state_history_db.availability_buckets",
+            "app.services.status_summary.state_history_db.status_buckets",
         ],
     )
 
@@ -476,3 +513,22 @@ def test_failing_history_read_keeps_live_availability(client: TestClient):
     assert vm["availability"] == "operational"
     assert vm["uptime_pct"] is None
     assert vm["history"] == []
+
+
+def test_failed_cold_build_surfaces_as_a_server_error(client: TestClient):
+    """A cold pod whose shared rebuild fails must not answer an empty 200.
+
+    The page renders a 200 with empty lists as "No active incidents or
+    upcoming maintenance." and "No components are reported yet." – a false
+    all-clear during the very incident the page exists for. The failure must
+    reach the page instead, as a 5xx that shows its "The status API is
+    unreachable." alert.
+    """
+    with patch.object(
+        status_summary_service,
+        "_build",
+        AsyncMock(side_effect=RuntimeError("build failed")),
+    ):
+        resp = TestClient(client.app, raise_server_exceptions=False).get("/api/status")
+
+    assert resp.status_code == 500

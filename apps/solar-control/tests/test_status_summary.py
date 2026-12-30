@@ -1,5 +1,6 @@
 """Tests for the status summary's uptime math and availability rules."""
 
+import logging
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -7,10 +8,10 @@ from unittest.mock import patch
 import pytest
 from sqlalchemy.dialects import postgresql
 
-from app.database.state_history import StateHistoryDB
+from app.database.state_history import STATUS_WINDOW_DAYS, StateHistoryDB
 from app.models.status_message import StatusMessageResponse
 from app.services.status_summary import (
-    WINDOW_DAYS,
+    _combine_target_buckets,
     availability_of,
     uptime_series,
     visible_messages,
@@ -30,18 +31,71 @@ def test_window_spans_exactly_90_daily_buckets():
     start = window_start(NOW)
     assert start == datetime(2026, 7, 24, tzinfo=timezone.utc)
     points, _ = uptime_series(start, NOW, {})
-    assert len(points) == WINDOW_DAYS
+    assert len(points) == STATUS_WINDOW_DAYS
+
+
+class _History(tuple):
+    """Stand-in for the status history bundle with per-instance signatures."""
+
+    def __new__(cls, by_alias, by_instance, signatures):
+        instance = super().__new__(cls, (by_alias, by_instance))
+        instance.signatures = signatures
+        return instance
+
+
+def test_combine_target_buckets_dedupes_cross_alias_duplicate_ticks():
+    """A same-timestamp tick under two aliases counts once for a target union."""
+    epoch = _epoch(1)
+    by_alias = {"wind": {epoch: (3, 3)}, "other": {epoch: (2, 1)}}
+    signatures = {
+        (epoch, '{"wind": true}'): 2,
+        (epoch, '{"other": true}'): 1,
+        (epoch, '{"other": false, "wind": true}'): 1,
+    }
+    history = _History(by_alias, {}, signatures)
+
+    assert _combine_target_buckets(history, ["wind", "other"]) == {epoch: (4, 4)}
+    assert _combine_target_buckets(history, ["wind"]) == {epoch: (3, 3)}
+    assert _combine_target_buckets(history, ["other"]) == {epoch: (2, 1)}
+
+
+def test_combine_target_buckets_requires_per_instance_signatures():
+    """A plain two-tuple history must fail loudly, not sum alias buckets."""
+    epoch = _epoch(1)
+    by_alias = {"wind": {epoch: (3, 3)}, "other": {epoch: (2, 1)}}
+
+    with pytest.raises(AttributeError):
+        _combine_target_buckets((by_alias, {}), ["wind", "other"])
+
+
+def test_combine_target_buckets_skips_undecodable_signatures(caplog):
+    """A malformed signature entry is skipped, not fatal to the whole build."""
+    epoch = _epoch(1)
+    history = _History(
+        {},
+        {},
+        {
+            (epoch, '{"wind": true}'): 2,
+            (epoch, "{not json"): 1,
+            (epoch, '["wind"]'): 1,
+        },
+    )
+
+    with caplog.at_level(logging.WARNING):
+        assert _combine_target_buckets(history, ["wind"]) == {epoch: (2, 2)}
+
+    assert "skipping undecodable history signature" in caplog.text
 
 
 def test_gap_free_full_uptime():
-    buckets = {_epoch(d): (100, 100) for d in range(WINDOW_DAYS)}
+    buckets = {_epoch(d): (100, 100) for d in range(STATUS_WINDOW_DAYS)}
     points, pct = uptime_series(window_start(NOW), NOW, buckets)
     assert all(p.uptime == 1.0 and p.samples == 100 for p in points)
     assert pct == 100.0
 
 
 def test_partial_day_outage_lowers_that_day_only():
-    buckets = {_epoch(d): (100, 100) for d in range(WINDOW_DAYS)}
+    buckets = {_epoch(d): (100, 100) for d in range(STATUS_WINDOW_DAYS)}
     buckets[_epoch(3)] = (100, 25)
     points, pct = uptime_series(window_start(NOW), NOW, buckets)
     assert points[-4].uptime == 0.25
@@ -64,7 +118,7 @@ def test_missing_days_are_zero_filled_and_count_as_downtime():
 def test_days_before_first_sample_are_not_counted():
     buckets = {_epoch(1): (100, 100), _epoch(0): (100, 100)}
     points, pct = uptime_series(window_start(NOW), NOW, buckets)
-    assert len(points) == WINDOW_DAYS
+    assert len(points) == STATUS_WINDOW_DAYS
     assert points[0].uptime == 0.0
     assert pct == 100.0
 
@@ -84,7 +138,7 @@ def test_all_down_samples_is_zero_uptime():
 
 def test_in_progress_day_is_not_counted_in_the_percentage():
     """A few ticks since midnight must not outvote the complete days."""
-    buckets = {_epoch(d): (100, 100) for d in range(1, WINDOW_DAYS)}
+    buckets = {_epoch(d): (100, 100) for d in range(1, STATUS_WINDOW_DAYS)}
     buckets[_epoch(0)] = (3, 0)  # three down ticks so far today
     points, pct = uptime_series(window_start(NOW), NOW, buckets)
     # The bar still renders today's partial ratio...

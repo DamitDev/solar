@@ -9,10 +9,13 @@ import pytest
 from sqlalchemy.dialects import postgresql
 
 from app.config import settings
-from app.database.state_history import StateHistoryDB
+from app.database.state_history import STATUS_WINDOW_DAYS, StateHistoryDB
 from app.services.state_retention import StateHistoryRetention
 
 NOW = datetime(2026, 10, 21, 12, 0, tzinfo=timezone.utc)
+# Rollup rows are read only inside the status page's 90-day window, so they are
+# pruned at that window plus a one-day margin instead of the raw retention.
+ROLLUP_RETENTION_CUTOFF = NOW - timedelta(days=STATUS_WINDOW_DAYS + 1)
 
 
 class _FakeHistory:
@@ -21,6 +24,7 @@ class _FakeHistory:
     def __init__(self, sampled_at: list[datetime]):
         self.rows = list(sampled_at)
         self.cutoffs: list[datetime] = []
+        self.rollup_cutoffs: list[datetime] = []
 
     async def delete_older_than(self, cutoff: datetime) -> int:
         self.cutoffs.append(cutoff)
@@ -28,6 +32,10 @@ class _FakeHistory:
         deleted = len(self.rows) - len(kept)
         self.rows = kept
         return deleted
+
+    async def delete_rollup_older_than(self, cutoff: datetime) -> tuple[int, int]:
+        self.rollup_cutoffs.append(cutoff)
+        return (0, 0)
 
 
 @pytest.mark.asyncio
@@ -48,6 +56,7 @@ async def test_retention_boundary_keeps_inside_and_deletes_beyond():
 
     assert deleted == 2
     assert fake.cutoffs == [boundary]
+    assert fake.rollup_cutoffs == [ROLLUP_RETENTION_CUTOFF]
     assert fake.rows == [boundary, boundary + timedelta(seconds=1), NOW]
 
 
@@ -66,7 +75,39 @@ async def test_retention_window_is_configurable():
         deleted = await StateHistoryRetention().cleanup_once(NOW)
 
     assert deleted == 1
+    # The rollup tables follow the status read window, not the configured
+    # raw-history retention.
+    assert fake.rollup_cutoffs == [ROLLUP_RETENTION_CUTOFF]
     assert fake.rows == [NOW - timedelta(days=2)]
+
+
+@pytest.mark.asyncio
+async def test_rollup_tables_are_pruned_at_the_status_window_not_the_raw_retention():
+    """Status reads never look past the 90-day window, so rollup rows and day
+    markers older than it are pruned instead of accumulating for five years."""
+    fake = _FakeHistory([])
+    with patch("app.services.state_retention.state_history_db", fake):
+        await StateHistoryRetention().cleanup_once(NOW)
+
+    raw_cutoff = NOW - timedelta(days=settings.state_history_retention_days)
+    assert fake.cutoffs == [raw_cutoff]
+    [rollup_cutoff] = fake.rollup_cutoffs
+    assert rollup_cutoff == ROLLUP_RETENTION_CUTOFF
+    # Years newer than the raw cutoff, but far past the read window, are gone.
+    assert raw_cutoff < rollup_cutoff
+
+
+@pytest.mark.asyncio
+async def test_cleanup_logs_rollup_rows_and_markers_separately(caplog):
+    fake = _FakeHistory([])
+    fake.delete_rollup_older_than = AsyncMock(return_value=(4, 2))
+    with (
+        patch("app.services.state_retention.state_history_db", fake),
+        caplog.at_level("INFO", logger="app.services.state_retention"),
+    ):
+        await StateHistoryRetention().cleanup_once(NOW)
+
+    assert "removed 4 rows and 2 day markers" in caplog.text
 
 
 @pytest.mark.asyncio

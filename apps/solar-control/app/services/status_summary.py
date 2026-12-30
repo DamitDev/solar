@@ -22,16 +22,23 @@ an unreadable registry, history or message table yields empty data and an
 """
 
 import asyncio
+import json
 import logging
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from datetime import datetime, timezone
 from typing import Any
 
 from app.config import settings
 from app.database.intents import intent_db
 from app.database.logs import TIMESERIES_BUCKETS, fill_buckets, resolve_bucket
-from app.database.state_history import STATE_RUNNING, StateSample, state_history_db
+from app.database.state_history import (
+    STATE_RUNNING,
+    STATUS_WINDOW_DAYS,
+    StateSample,
+    StatusBuckets,
+    state_history_db,
+)
 from app.database.status_messages import status_message_db
 from app.database.virtual_models import virtual_model_db
 from app.models.gateway import RegistryEntry
@@ -52,7 +59,6 @@ from app.services.virtual_model_contract import enrich_target_status
 
 logger = logging.getLogger(__name__)
 
-WINDOW_DAYS = 90
 BUCKET = "1d"
 # Intent listing page size; far above any realistic number of intents.
 _INTENT_LIMIT = 10_000
@@ -76,7 +82,9 @@ def window_start(now: datetime) -> datetime:
     """Start of the oldest 1d bucket so the window spans exactly 90 buckets."""
     bucket_s = TIMESERIES_BUCKETS[resolve_bucket(now, now, BUCKET)]
     today = int(now.timestamp()) // bucket_s * bucket_s
-    return datetime.fromtimestamp(today - (WINDOW_DAYS - 1) * bucket_s, tz=timezone.utc)
+    return datetime.fromtimestamp(
+        today - (STATUS_WINDOW_DAYS - 1) * bucket_s, tz=timezone.utc
+    )
 
 
 def uptime_series(
@@ -162,7 +170,11 @@ class StatusSummaryService:
         self._cache: dict[Any, tuple[float, Any]] = {}
         self._response: StatusSummary | None = None
         self._response_expires_at = 0.0
-        self._build_lock = asyncio.Lock()
+        self._refresh_task: asyncio.Task[StatusSummary] | None = None
+        # Strong references to tasks detached by clear_cache(); asyncio only
+        # keeps weak task references, so an in-flight detached refresh must be
+        # held here until its done callback runs.
+        self._detached_tasks: set[asyncio.Task[StatusSummary]] = set()
         self._generation = 0
 
     def clear_cache(self) -> None:
@@ -170,43 +182,156 @@ class StatusSummaryService:
         self._response = None
         self._response_expires_at = 0.0
         # A build already in flight must not store the pre-write payload
-        # with a fresh deadline after this invalidation.
+        # with a fresh deadline after this invalidation. Detaching the task
+        # lets the next reader start a fresh build; the old task is kept in a
+        # strong-reference set until it finishes, and its generation snapshot
+        # makes it discard the result.
         self._generation += 1
+        task = self._refresh_task
+        self._refresh_task = None
+        if task is not None and not task.done():
+            self._detached_tasks.add(task)
+
+    def _ensure_refresh(self) -> asyncio.Task[StatusSummary]:
+        task = self._refresh_task
+        if task is None or task.done():
+            generation = self._generation
+            task = asyncio.create_task(self._refresh(generation))
+            self._refresh_task = task
+            task.add_done_callback(self._refresh_done)
+        return task
+
+    def _refresh_done(self, task: asyncio.Task[StatusSummary]) -> None:
+        self._detached_tasks.discard(task)
+        if self._refresh_task is task:
+            self._refresh_task = None
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.warning(
+                "Status summary: refresh failed",
+                exc_info=(type(exc), exc, exc.__traceback__),
+            )
+
+    async def _refresh(self, generation: int) -> StatusSummary:
+        """Build one shared response and store it if still current.
+
+        The build is bounded by ``status_refresh_timeout_s``: a source that
+        hangs rather than raising times out and fails this refresh like any
+        other error, so a stuck build cannot pin the previous payload
+        indefinitely; the next reader retries. The deadline cancels the
+        awaiting coroutine; the status history read is shielded by
+        ``@isolated_db_op``, so its sessions also apply that same deadline as a
+        Postgres ``statement_timeout`` and a hung query is cancelled
+        server-side instead of holding its pool connection. The deadline is
+        taken once here and passed down, so the history read arms its
+        statements against what the refresh has left rather than a fresh full
+        bound measured from the moment the read starts.
+        """
+        now = time.monotonic()
+        if self._response is not None and now < self._response_expires_at:
+            return self._response
+        deadline = time.monotonic() + settings.status_refresh_timeout_s
+        async with asyncio.timeout(settings.status_refresh_timeout_s):
+            result = self._restamp(await self._build(deadline))
+        if generation == self._generation:
+            self._response = result
+            self._response_expires_at = (
+                time.monotonic() + settings.status_response_cache_ttl_s
+            )
+        return result
+
+    async def stop(self) -> None:
+        """Cancel any in-flight refresh tasks before clients shut down."""
+        self._generation += 1
+        tasks: set[asyncio.Task[StatusSummary]] = set(self._detached_tasks)
+        if self._refresh_task is not None:
+            tasks.add(self._refresh_task)
+        self._refresh_task = None
+        self._detached_tasks.clear()
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def build(self) -> StatusSummary:
         """Reuse the whole response for ``status_response_cache_ttl_s``.
 
-        A single-flight lock makes a burst of misses trigger one build; the
-        deadline starts after the build, and a build that raced an invalidation
-        is returned but not stored. ``generated_at`` is re-stamped on every
-        response because the status page compares message start times against it.
-        The lock wait is bounded: a stuck build must not queue every
-        unauthenticated reader behind it.
+        A burst of misses shares one refresh task (and one attempt: if that
+        build fails, every cold waiter observes the same failure and a later
+        request starts a new refresh). Readers await that task through
+        ``asyncio.shield`` so a request cancellation does not cancel the shared
+        build. When the cached response expires, the first reader awaits one
+        shared rebuild and returns its fresh payload; when a previous response
+        exists the wait is bounded by ``status_reader_wait_s``, after which
+        the reader is served that response with a fresh ``generated_at`` while
+        the shared rebuild keeps running and stores its result for the next
+        reader. Readers that arrive while a refresh is already in flight are
+        served the previous response the same way; a cold reader has nothing
+        to fall back to and waits for the rebuild. If the awaited rebuild
+        fails – including a build that runs past ``status_refresh_timeout_s``
+        and times out – an existing response is still served and logged
+        rather than failing the status page, and the next reader retries,
+        but only while that response is at most ``status_stale_max_age_s``
+        past its expiry: a long outage must not keep answering 200 with
+        last-good data indistinguishable from live, so past that age the
+        failure is re-raised (the route answers 5xx) and a reader whose
+        previous response is that old waits for the rebuild like a cold one.
+        A build that raced an invalidation is returned but not stored.
+        ``generated_at`` is re-stamped on every response because the status
+        page compares message start times against it.
         """
         now = time.monotonic()
         if self._response is not None and now < self._response_expires_at:
             return self._restamp(self._response)
+        stale = self._serveable_stale()
+        in_flight = self._refresh_task
+        if stale is not None and in_flight is not None and not in_flight.done():
+            # In-flight refreshes are bounded by ``status_refresh_timeout_s``
+            # (see ``_refresh``), so serving the previous response here cannot
+            # pin stale data forever: the task fails at the deadline and the
+            # next reader starts a new one. ``_serveable_stale`` keeps it to
+            # a payload within ``status_stale_max_age_s`` of its expiry; past
+            # that the reader waits for the rebuild instead.
+            return self._restamp(stale)
+        task = self._ensure_refresh()
+        # A reader with a previous response to fall back on waits only
+        # ``status_reader_wait_s``: a rebuild slowed by a degraded Postgres
+        # keeps running and stores its result for the next reader, while this
+        # one is served the previous payload instead of parking the page. A
+        # cold reader has nothing to serve and awaits the rebuild itself, and
+        # so does one whose previous payload is past ``status_stale_max_age_s``.
+        reader_wait = settings.status_reader_wait_s if stale is not None else None
         try:
-            await asyncio.wait_for(
-                self._build_lock.acquire(),
-                timeout=settings.status_cache_wait_timeout_s,
+            return self._restamp(
+                await asyncio.wait_for(asyncio.shield(task), timeout=reader_wait)
             )
-        except TimeoutError:
-            return self._restamp(await self._build())
-        try:
-            now = time.monotonic()
-            if self._response is not None and now < self._response_expires_at:
-                return self._restamp(self._response)
-            generation = self._generation
-            result = self._restamp(await self._build())
-            if generation == self._generation:
-                self._response = result
-                self._response_expires_at = (
-                    time.monotonic() + settings.status_response_cache_ttl_s
-                )
-            return result
-        finally:
-            self._build_lock.release()
+        except Exception:
+            stale = self._serveable_stale()
+            if stale is not None:
+                return self._restamp(stale)
+            raise
+
+    def _serveable_stale(self) -> StatusSummary | None:
+        """The previous payload while it may still be served, else ``None``.
+
+        A payload past ``_response_expires_at`` may stand in for a rebuild that
+        failed, timed out or is still running, but only up to
+        ``status_stale_max_age_s`` past that expiry. Past the cap it is too old
+        to pass for live: serving it with a fresh ``generated_at`` would make a
+        long outage look like live data, so the caller fails (5xx, the SPA's
+        "The status API is unreachable" alert) instead. ``None`` when there is
+        no previous payload or it is older than the cap.
+        """
+        if self._response is None:
+            return None
+        if (
+            time.monotonic()
+            > self._response_expires_at + settings.status_stale_max_age_s
+        ):
+            return None
+        return self._response
 
     @staticmethod
     def _restamp(summary: StatusSummary) -> StatusSummary:
@@ -215,65 +340,96 @@ class StatusSummaryService:
             update={"generated_at": datetime.now(timezone.utc).isoformat()}
         )
 
-    async def _cached(self, key: Any, loader: Callable[[], Awaitable[Any]]) -> Any:
+    async def _cached(
+        self,
+        key: Any,
+        loader: Callable[[], Awaitable[Any]],
+        *,
+        cache_if: Callable[[Any], bool] | None = None,
+    ) -> Any:
         """Reuse a history aggregation for ``status_history_cache_ttl_s``.
 
         Every key owns its deadline; a slow query must not shorten the window
-        of the aggregations already cached.
+        of the aggregations already cached. ``cache_if`` lets the caller keep a
+        degraded value out of the cache (an incomplete history read), so the
+        next build loads again instead of reusing it for the whole TTL.
         """
         now = time.monotonic()
+        # Prune expired entries so superseded component-set snapshots do not
+        # retain whole-window maps for the lifetime of the process.
+        for stale_key in [
+            cached_key
+            for cached_key, (expires_at, _) in self._cache.items()
+            if expires_at <= now
+        ]:
+            del self._cache[stale_key]
         entry = self._cache.get(key)
-        if entry is not None and now < entry[0]:
+        if entry is not None:
             return entry[1]
         value = await loader()
-        self._cache[key] = (
-            time.monotonic() + settings.status_history_cache_ttl_s,
-            value,
-        )
+        if cache_if is None or cache_if(value):
+            self._cache[key] = (
+                time.monotonic() + settings.status_history_cache_ttl_s,
+                value,
+            )
         return value
 
-    async def _buckets(
+    async def _history_buckets(
         self,
         start: datetime,
         end: datetime,
         *,
-        aliases: list[str] | None = None,
-        instance_id: str | None = None,
-    ) -> Buckets | None:
-        """Cached per-component buckets, ``None`` when history is unreadable."""
-        bucket_s = TIMESERIES_BUCKETS[resolve_bucket(start, end, BUCKET)]
+        aliases: list[str],
+        instance_ids: list[str],
+        deadline: float,
+    ) -> StatusBuckets | None:
+        """One cached rollup + current-day raw read for the status components.
+
+        The read is filtered to the requested aliases and unmanaged instance
+        ids, and the cache key carries that component set so a change misses
+        and reloads the window once; closed days stay cheap because they come
+        from the materialized rollup table, not from cross-key cache reuse.
+        History has one Postgres dependency, so a failed read blanks histories
+        and uptime percentages for every component while live availability
+        stays intact. A read that came back incomplete – a raw day Postgres
+        could not read, a statement skipped once the refresh budget was spent –
+        blanks the histories the same way and is not cached: its absent days
+        would otherwise render as confident outages instead of unknown, and the
+        next build retries the read. ``deadline`` is the refresh deadline the
+        read is bounded by (see :meth:`_refresh`). ``None`` when history is
+        unreadable.
+        """
         key = (
-            "buckets",
+            "status_buckets",
             start,
-            tuple(aliases) if aliases is not None else None,
-            instance_id,
+            tuple(sorted(aliases)),
+            tuple(sorted(instance_ids)),
         )
         try:
-            return await self._cached(
+            history = await self._cached(
                 key,
-                lambda: state_history_db.availability_buckets(
-                    start, end, bucket_s, aliases=aliases, instance_id=instance_id
+                lambda: state_history_db.status_buckets(
+                    start,
+                    end,
+                    now=end,
+                    aliases=aliases,
+                    instance_ids=instance_ids,
+                    deadline=deadline,
                 ),
+                cache_if=lambda result: not result.incomplete,
             )
         except Exception:
             logger.warning("Status summary: uptime history read failed", exc_info=True)
             return None
-
-    async def _uptime(
-        self,
-        start: datetime,
-        end: datetime,
-        *,
-        aliases: list[str] | None = None,
-        instance_id: str | None = None,
-    ) -> tuple[list[UptimePoint], float | None] | None:
-        """Uptime series for one component, ``None`` when unreadable."""
-        buckets = await self._buckets(
-            start, end, aliases=aliases, instance_id=instance_id
-        )
-        if buckets is None:
+        if history.incomplete:
+            logger.warning(
+                "Status summary: uptime history read incomplete for %s..%s; "
+                "history treated as unreadable",
+                start.isoformat(),
+                end.isoformat(),
+            )
             return None
-        return uptime_series(start, end, buckets)
+        return history
 
     async def _registry(self) -> dict[str, list[RegistryEntry]] | None:
         """Live registry, ``None`` when Redis cannot be read."""
@@ -304,12 +460,18 @@ class StatusSummaryService:
             return {}
         return {intent.alias: intent.status.phase.value for intent in intents}
 
-    async def _components(self, start: datetime, end: datetime) -> list[str] | None:
-        """Aliases sampled in the window, ``None`` when unreadable."""
+    async def _components(
+        self, start: datetime, end: datetime, *, deadline: float
+    ) -> list[str] | None:
+        """Aliases sampled in the window, ``None`` when unreadable.
+
+        ``deadline`` is the refresh deadline the shielded read is armed
+        against (see :meth:`_refresh`), like the history read.
+        """
         try:
             return await self._cached(
                 ("components", start),
-                lambda: state_history_db.list_components(start, end),
+                lambda: state_history_db.list_components(start, end, deadline=deadline),
             )
         except Exception:
             logger.warning(
@@ -337,7 +499,7 @@ class StatusSummaryService:
             logger.warning("Status summary: virtual model read failed", exc_info=True)
             return []
 
-    async def _build(self) -> StatusSummary:
+    async def _build(self, deadline: float) -> StatusSummary:
         now = datetime.now(timezone.utc)
         start = window_start(now)
 
@@ -349,19 +511,8 @@ class StatusSummaryService:
         intent_phase = await self._intent_phase()
 
         running_by_alias, total_by_alias = _count_by_alias(live or [])
-
-        virtual_models = [
-            await self._virtual_model(
-                vm,
-                registry,
-                running_by_alias,
-                total_by_alias,
-                live is not None,
-                start,
-                now,
-            )
-            for vm in await self._virtual_models()
-        ]
+        virtual_model_entries = await self._virtual_models()
+        managed_aliases = set(intent_phase)
 
         # Every intent-managed alias is published even when neither the registry
         # nor the history knows it: an intent whose instances all failed to
@@ -373,20 +524,69 @@ class StatusSummaryService:
         # a deleted instance would otherwise linger as a "down" row for the whole
         # window. When the live source is unreadable, keep the history aliases
         # instead of hiding components we cannot verify.
-        alias_names = set(registry or {}) | set(intent_phase)
+        alias_names = set(registry or {}) | managed_aliases
         if live is not None:
             alias_names |= {sample.alias for sample in live}
         else:
             # Only this fallback needs the history aliases: the live path would
             # discard the query.
-            alias_names |= set(await self._components(start, now) or [])
+            alias_names |= set(
+                await self._components(start, now, deadline=deadline) or []
+            )
         alias_names = sorted(alias_names)
+        live_by_id: dict[str, StateSample] = {
+            sample.instance_id: sample for sample in live or []
+        }
+        instance_ids = sorted(
+            instance_id
+            for instance_id, sample in live_by_id.items()
+            if sample.alias not in managed_aliases
+        )
+        history_aliases = set(alias_names)
+        for vm in virtual_model_entries:
+            history_aliases.update(vm.targets)
+        if history_aliases or instance_ids:
+            history = await self._history_buckets(
+                start,
+                now,
+                aliases=sorted(history_aliases),
+                instance_ids=instance_ids,
+                deadline=deadline,
+            )
+        else:
+            # Nothing to render from history; skip the full-window query.
+            history = StatusBuckets({}, {}, {})
+
+        decoded_signatures = (
+            _signature_entries(history)
+            if history is not None and virtual_model_entries
+            else None
+        )
+        virtual_models = [
+            self._virtual_model(
+                vm,
+                registry,
+                running_by_alias,
+                total_by_alias,
+                live is not None,
+                start,
+                now,
+                _combine_target_buckets(
+                    history, vm.targets, decoded=decoded_signatures
+                ),
+            )
+            for vm in virtual_model_entries
+        ]
+
         aliases = []
+        by_alias_buckets = history[0] if history is not None else None
         for name in alias_names:
             running = running_by_alias.get(name, 0)
             total = total_by_alias.get(name, 0)
-            uptime = await self._uptime(start, now, aliases=[name])
-            points, pct = uptime if uptime is not None else ([], None)
+            buckets = (
+                by_alias_buckets.get(name, {}) if by_alias_buckets is not None else None
+            )
+            points, pct = _series_from_buckets(start, now, buckets)
             aliases.append(
                 AliasStatus(
                     alias=name,
@@ -400,15 +600,19 @@ class StatusSummaryService:
                 )
             )
 
-        instances = await self._instances(
-            live, managed_aliases=set(intent_phase), start=start, end=now
+        instances = self._instances(
+            live_by_id.values(),
+            managed_aliases=managed_aliases,
+            start=start,
+            end=now,
+            history=history,
         )
 
         messages = await self._messages(now)
 
         return StatusSummary(
             generated_at=now.isoformat(),
-            window_days=WINDOW_DAYS,
+            window_days=STATUS_WINDOW_DAYS,
             bucket=BUCKET,
             virtual_models=virtual_models,
             aliases=aliases,
@@ -416,7 +620,7 @@ class StatusSummaryService:
             messages=messages,
         )
 
-    async def _virtual_model(
+    def _virtual_model(
         self,
         vm: VirtualModelResponse,
         registry: dict[str, list[RegistryEntry]] | None,
@@ -425,6 +629,7 @@ class StatusSummaryService:
         live_ok: bool,
         start: datetime,
         end: datetime,
+        buckets: Buckets | None,
     ) -> VirtualModelStatus:
         # An unreadable registry has no per-target verdicts: "missing" would
         # contradict the "unknown" availability below.
@@ -449,8 +654,7 @@ class StatusSummaryService:
         availability = availability_of(fully_serving, len(vm.targets))
         if partially_serving and availability == "down":
             availability = "degraded"
-        uptime = await self._uptime(start, end, aliases=list(vm.targets))
-        points, pct = uptime if uptime is not None else ([], None)
+        points, pct = _series_from_buckets(start, end, buckets)
         return VirtualModelStatus(
             name=vm.name,
             description=vm.description,
@@ -461,34 +665,40 @@ class StatusSummaryService:
             history=points,
         )
 
-    async def _instances(
+    def _instances(
         self,
-        live: list[StateSample] | None,
+        live_samples: Iterable[StateSample],
         *,
         managed_aliases: set[str],
         start: datetime,
         end: datetime,
+        history: StatusBuckets | None,
     ) -> list[InstanceStatus]:
         """Instances the live observation knows and no intent manages.
 
         The history only supplies each instance's uptime series: an instance that
         survives there alone was deleted or decommissioned, gone from both the
         registry and the host instance cache, so it must not linger as a "down"
-        row for the whole window.
+        row for the whole window. The series folds a same-timestamp tick once per
+        instance even when conflicting aliases reported it: the history read
+        names every instance rendered here in ``instance_ids``, so each one
+        keeps its full per-alias signature instead of the requested-alias subset
+        a filtered read gives an instance it was not asked for.
         """
-        live_by_id: dict[str, StateSample] = {
-            sample.instance_id: sample for sample in live or []
-        }
+        api_by_instance = history[1] if history is not None else None
         result = []
-        for instance_id in sorted(live_by_id):
-            sample = live_by_id[instance_id]
+        for sample in sorted(live_samples, key=lambda item: item.instance_id):
             if sample.alias in managed_aliases:
                 continue
-            uptime = await self._uptime(start, end, instance_id=instance_id)
-            points, pct = uptime if uptime is not None else ([], None)
+            buckets = (
+                api_by_instance.get(sample.instance_id, {})
+                if api_by_instance is not None
+                else None
+            )
+            points, pct = _series_from_buckets(start, end, buckets)
             result.append(
                 InstanceStatus(
-                    instance_id=instance_id,
+                    instance_id=sample.instance_id,
                     alias=sample.alias,
                     availability=(
                         "operational" if sample.state == STATE_RUNNING else "down"
@@ -498,6 +708,82 @@ class StatusSummaryService:
                 )
             )
         return result
+
+
+def _series_from_buckets(
+    start: datetime, end: datetime, buckets: Buckets | None
+) -> tuple[list[UptimePoint], float | None]:
+    """Uptime series for one component, empty when history is unreadable."""
+    if buckets is None:
+        return [], None
+    return uptime_series(start, end, buckets)
+
+
+def _signature_entries(
+    history: StatusBuckets,
+) -> list[tuple[int, dict[str, bool], int]]:
+    """Decode every per-tick signature JSON once for the virtual models.
+
+    An entry whose signature does not decode to an alias -> up mapping is
+    skipped with a warning instead of raising: the signatures are
+    producer-supplied JSON, and one undecodable entry must not fail every
+    status build (a 500 on a cold replica, the last payload forever on a
+    warm one). The virtual models lose only that tick's signature.
+    """
+    entries: list[tuple[int, dict[str, bool], int]] = []
+    for (epoch, signature), ticks in history.signatures.items():
+        try:
+            states = json.loads(signature)
+        except (TypeError, ValueError):
+            states = None
+        if not isinstance(states, dict):
+            logger.warning(
+                "Status summary: skipping undecodable history signature %r",
+                signature,
+            )
+            continue
+        entries.append((epoch, states, ticks))
+    return entries
+
+
+def _combine_target_buckets(
+    history: StatusBuckets | None,
+    targets: list[str],
+    *,
+    decoded: list[tuple[int, dict[str, bool], int]] | None = None,
+) -> Buckets | None:
+    """Sum the per-tick buckets of a virtual model's targets per day.
+
+    ``None`` when history is unreadable. A same-timestamp instance tick
+    reported under two target aliases counts once for the union (with ``up``
+    from the ``bool_or`` of the matched aliases), matching the legacy
+    ``alias IN (...)`` query; duplicate targets collapse the same way. The
+    per-instance tick signatures are the only source: summing the per-alias
+    buckets would double-count a same-timestamp cross-alias tick.
+
+    ``decoded`` is the list built once by :func:`_signature_entries`; the
+    status build passes it so each signature JSON is parsed once for all
+    virtual models instead of once per model.
+    """
+    if history is None:
+        return None
+    entries = decoded if decoded is not None else _signature_entries(history)
+    target_set = set(targets)
+    combined: Buckets = {}
+    for epoch, states, ticks in entries:
+        matched = [up for alias, up in states.items() if alias in target_set]
+        if not matched:
+            continue
+        previous = combined.get(epoch)
+        entry = (ticks, ticks if any(matched) else 0)
+        if previous is None:
+            combined[epoch] = entry
+        else:
+            combined[epoch] = (
+                previous[0] + entry[0],
+                previous[1] + entry[1],
+            )
+    return combined
 
 
 def _availability(running: int, total: int, *, known: bool) -> Availability:

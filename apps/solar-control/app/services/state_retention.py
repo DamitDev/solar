@@ -1,7 +1,10 @@
 """Daily retention job for the instance-state history table.
 
 Deletes samples older than ``state_history_retention_days`` so the table that
-backs the status page stays bounded while the last five years are kept.
+backs the status page stays bounded while the last five years are kept. The
+daily rollup rows and day markers are pruned at the status page's 90-day read
+window plus a margin instead: status reads never look past that window, so
+rollup rows older than it would never be read again.
 """
 
 import asyncio
@@ -9,7 +12,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 
 from app.config import settings
-from app.database.state_history import state_history_db
+from app.database.state_history import STATUS_WINDOW_DAYS, state_history_db
 from app.redis_state.connection import redis_client
 
 logger = logging.getLogger(__name__)
@@ -18,6 +21,9 @@ _LOCK_KEY = "solar:state_retention:lock"
 # Fraction of the interval the run lock is held. Below 1 so a replica can take
 # the next run despite scheduling jitter.
 _LOCK_INTERVAL_FRACTION = 0.9
+# Margin beyond the status read window kept in the rollup tables, covering the
+# boundary day and a retention pass that runs at any hour of it.
+_ROLLUP_RETENTION_MARGIN_DAYS = 1
 
 
 class StateHistoryRetention:
@@ -99,6 +105,23 @@ class StateHistoryRetention:
                 "State history cleanup removed %d rows older than %s",
                 deleted,
                 cutoff.isoformat(),
+            )
+        # Status reads only ever query the last STATUS_WINDOW_DAYS (90) days
+        # of the rollup tables, so they follow that window (with a margin)
+        # instead of the five-year raw-history retention.
+        rollup_cutoff = now - timedelta(
+            days=STATUS_WINDOW_DAYS + _ROLLUP_RETENTION_MARGIN_DAYS
+        )
+        rollup_deleted, marker_deleted = (
+            await state_history_db.delete_rollup_older_than(rollup_cutoff)
+        )
+        if rollup_deleted or marker_deleted:
+            logger.info(
+                "Status daily rollup cleanup removed %d rows and %d day markers "
+                "older than %s",
+                rollup_deleted,
+                marker_deleted,
+                rollup_cutoff.isoformat(),
             )
         return deleted
 

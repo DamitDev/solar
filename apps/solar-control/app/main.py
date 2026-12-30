@@ -95,6 +95,12 @@ async def lifespan(app: FastAPI):
     await state_history_retention.start()
     logger.info("State history retention started")
 
+    # Start status-page daily rollup materializer (closed UTC days)
+    from app.services.status_rollup import status_rollup
+
+    await status_rollup.start()
+    logger.info("Status daily rollup started")
+
     # Periodic authoritative routing snapshot: one replica per interval
     # re-broadcasts it so connected WebUI clients reconcile instead of drifting.
     from app.socketio_app.webui_handlers import start_snapshot_broadcaster
@@ -152,6 +158,18 @@ async def lifespan(app: FastAPI):
         await state_history_retention.stop()
     except Exception as e:  # noqa: BLE001
         logger.error("Error stopping state history retention: %s", e)
+
+    try:
+        await status_rollup.stop()
+    except Exception as e:  # noqa: BLE001
+        logger.error("Error stopping status daily rollup: %s", e)
+
+    try:
+        from app.services.status_summary import status_summary_service
+
+        await status_summary_service.stop()
+    except Exception as e:  # noqa: BLE001
+        logger.error("Error stopping status summary refresh: %s", e)
 
     await close_redis()
     await close_db()
