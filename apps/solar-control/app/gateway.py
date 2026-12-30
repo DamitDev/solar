@@ -25,6 +25,12 @@ from app.models import HostStatus, RegistryEntry, WSMessageType
 from app.models.virtual_model import VirtualModelContract
 from app.redis_state import health_store, host_store, registry_store, routing_store
 from app.redis_state.routing import request_ttl_s
+from app.services.concurrency_limit import (
+    LEASE_UNSET,
+    ConcurrencyLease,
+    LeaseUnset,
+    acquire_lease,
+)
 from app.services.model_access import filter_aliases_for_patterns
 from app.services.model_list_cache import model_list_cache
 from app.services.virtual_model_cache import virtual_model_cache
@@ -51,6 +57,18 @@ def _abandon_reason(exc: BaseException | None) -> str:
     if exc is None:
         return "Request ended without a terminal event"
     return f"{type(exc).__name__}: {exc}"
+
+
+_WARNED_ADMIT_ALIAS_FAILURE = False
+
+
+def _warn_admit_alias_failure(exc: Exception) -> None:
+    """Log the alias-resolution fail-open path once per process, not per request."""
+    global _WARNED_ADMIT_ALIAS_FAILURE
+    if _WARNED_ADMIT_ALIAS_FAILURE:
+        return
+    _WARNED_ADMIT_ALIAS_FAILURE = True
+    logger.warning("Concurrency admission skipped; alias resolution failed: %s", exc)
 
 
 class SystemOneAssetConflictError(ValueError):
@@ -1583,7 +1601,11 @@ class OpenAIGateway:
         return virtuals
 
     async def _resolve_virtual(
-        self, model: str, model_patterns: list[str] | None
+        self,
+        model: str,
+        model_patterns: list[str] | None,
+        *,
+        cheap_registry: bool = False,
     ) -> tuple[str | None, dict[str, str], VirtualModelContract | None]:
         """Pre-resolution for virtual models (S-060).
 
@@ -1600,6 +1622,10 @@ class OpenAIGateway:
         Virtuals honor endpoint model scoping: when patterns are set and the
         virtual name does not match, it is treated as unknown so a scoped
         endpoint cannot reach it by any spelling.
+
+        With ``cheap_registry`` (admission path) target instances and aliases
+        are fetched with targeted HKEYS/HGET lookups instead of loading the
+        whole registry; resolution semantics are unchanged.
 
         Returns ``(target_alias, reasons, contract)``; ``target_alias`` is
         None when the name is not a virtual model (normal registry flow) or
@@ -1618,10 +1644,13 @@ class OpenAIGateway:
         if not vm.targets:
             return None, {"<none>": "no targets configured"}, vm.contract
 
-        registry = await registry_store.get_registry()
+        registry = {} if cheap_registry else await registry_store.get_registry()
         reasons: dict[str, str] = {}
         for target in vm.targets:
-            instances = registry.get(target)
+            if cheap_registry:
+                instances = await registry_store.get_instances_for_model(target)
+            else:
+                instances = registry.get(target)
             if not instances:
                 reasons[target] = "unavailable"
                 continue
@@ -1644,7 +1673,11 @@ class OpenAIGateway:
             # virtual name is the scope boundary, so endpoints may bind to a
             # virtual whose targets rotate outside their glob scope. The
             # contract rides along as a per-instance candidate filter.
-            resolved = await self._resolve_model_name(target, None)
+            resolved = await (
+                self._resolve_model_name_for_admission(target, None)
+                if cheap_registry
+                else self._resolve_model_name(target, None)
+            )
             if resolved is None:
                 reasons[target] = "unavailable"
                 continue
@@ -1728,6 +1761,29 @@ class OpenAIGateway:
         matching = [m for m in registry if m.startswith(model) and registry[m]]
         if matching:
             return min(matching)
+        return None
+
+    async def _resolve_model_name_for_admission(
+        self, model: str, model_patterns: list[str] | None = None
+    ) -> str | None:
+        """Resolve an alias for admission with targeted registry lookups.
+
+        Same exact-then-prefix semantics as ``_resolve_model_name`` — a name
+        matches only when it has at least one instance, and prefix matches
+        pick the lexicographically smallest non-empty alias — without the
+        full HGETALL plus validation of every registry entry on the hot path.
+        """
+        names = await registry_store.get_all_model_names()
+        if model_patterns is not None:
+            names = filter_aliases_for_patterns(model_patterns, names)
+        if model in names and await registry_store.get_instances_for_model(model):
+            return model
+        matching = sorted(
+            name for name in names if name.startswith(model) and name != model
+        )
+        for candidate in matching:
+            if await registry_store.get_instances_for_model(candidate):
+                return candidate
         return None
 
     def _parse_model_size(self, alias: str) -> float | None:
@@ -2470,6 +2526,51 @@ class OpenAIGateway:
 
     # ── Public routing API ────────────────────────────────────
 
+    async def admit(
+        self,
+        model: str,
+        *,
+        model_patterns: list[str] | None,
+        api_key_id: str | None,
+        api_key_name: str | None = None,
+    ) -> ConcurrencyLease | None:
+        """Resolve the served alias and reserve a concurrency slot.
+
+        Virtual models are admitted under the first available target alias;
+        regular names use the same exact/prefix registry resolution as the
+        placement path. ``None`` means admission was skipped (unknown model,
+        unavailable virtual, or a transient resolution failure) so the existing
+        routing error path takes over without touching a counter.
+        """
+        try:
+            virtuals = await self._get_virtuals()
+            if any(vm.name == model for vm in virtuals):
+                virtual_target, virtual_reasons, _ = await self._resolve_virtual(
+                    model, model_patterns, cheap_registry=True
+                )
+                if virtual_target is not None:
+                    alias = virtual_target
+                elif virtual_reasons:
+                    return None
+                else:
+                    alias = await self._resolve_model_name_for_admission(
+                        model, model_patterns
+                    )
+            else:
+                alias = await self._resolve_model_name_for_admission(
+                    model, model_patterns
+                )
+        except Exception as exc:  # noqa: BLE001 - lookup failure skips admission
+            _warn_admit_alias_failure(exc)
+            return None
+        if alias is None:
+            return None
+        return await acquire_lease(
+            alias,
+            api_key_id=api_key_id,
+            api_key_name=api_key_name,
+        )
+
     async def route_request(
         self,
         model: str,
@@ -2484,12 +2585,20 @@ class OpenAIGateway:
         multipart: MultipartUpload | None = None,
         timeout_s: float | None = None,
         relay_statuses: frozenset[int] | None = None,
+        lease: ConcurrencyLease | None | LeaseUnset = LEASE_UNSET,
     ) -> dict[str, Any] | UpstreamResponse:
         request_id = str(uuid.uuid4())
         start_time = time.time()
         original_model = model
 
         try:
+            if isinstance(lease, LeaseUnset):
+                lease = await self.admit(
+                    original_model,
+                    model_patterns=model_patterns,
+                    api_key_id=api_key_id,
+                    api_key_name=api_key_name,
+                )
             # The start event is what creates the registry entry and arms its
             # heartbeat (see _update_active_registry), so it belongs inside this
             # lifecycle: a cancellation or error while it is being fanned out
@@ -2904,22 +3013,27 @@ class OpenAIGateway:
                 raise ValueError(error_msg)
             raise ValueError(error_msg)
         finally:
-            # Every exit that never reached a terminal event leaves a registry
-            # entry whose heartbeat keeps refreshing it, so only the ceiling
-            # would reap it. The heartbeat registry is the cheap test (a
-            # terminal emit pops it synchronously); the schedule itself is
-            # idempotent per request, so a path that already cleaned up here
-            # keeps its own (first) reason and this call is a no-op.
-            if request_id in self._request_heartbeats:
-                self._schedule_abandoned_request(
-                    request_id,
-                    model,
-                    endpoint_id,
-                    reason=_abandon_reason(sys.exc_info()[1]),
-                    client_ip=client_ip,
-                    api_key_id=api_key_id,
-                    api_key_name=api_key_name,
-                )
+            abandon_reason = _abandon_reason(sys.exc_info()[1])
+            try:
+                if isinstance(lease, ConcurrencyLease):
+                    await lease.release()
+            finally:
+                # Every exit that never reached a terminal event leaves a registry
+                # entry whose heartbeat keeps refreshing it, so only the ceiling
+                # would reap it. The heartbeat registry is the cheap test (a
+                # terminal emit pops it synchronously); the schedule itself is
+                # idempotent per request, so a path that already cleaned up here
+                # keeps its own (first) reason and this call is a no-op.
+                if request_id in self._request_heartbeats:
+                    self._schedule_abandoned_request(
+                        request_id,
+                        model,
+                        endpoint_id,
+                        reason=abandon_reason,
+                        client_ip=client_ip,
+                        api_key_id=api_key_id,
+                        api_key_name=api_key_name,
+                    )
 
     async def stream_request(
         self,
@@ -2932,6 +3046,7 @@ class OpenAIGateway:
         model_patterns: list[str] | None = None,
         api_key_id: str | None = None,
         api_key_name: str | None = None,
+        lease: ConcurrencyLease | None | LeaseUnset = LEASE_UNSET,
     ):
         request_id = str(uuid.uuid4())
         start_time = time.time()
@@ -2939,6 +3054,13 @@ class OpenAIGateway:
         original_model = model
 
         try:
+            if isinstance(lease, LeaseUnset):
+                lease = await self.admit(
+                    original_model,
+                    model_patterns=model_patterns,
+                    api_key_id=api_key_id,
+                    api_key_name=api_key_name,
+                )
             # Same lifecycle rule as route_request: the start event creates the
             # registry entry and arms its heartbeat, so a cancellation while it
             # is being fanned out has to reach the finally below.
@@ -3262,22 +3384,27 @@ class OpenAIGateway:
                 raise ValueError(error_msg)
             raise ValueError(error_msg)
         finally:
-            # Every exit that never reached a terminal event leaves a registry
-            # entry whose heartbeat keeps refreshing it, so only the ceiling
-            # would reap it. The heartbeat registry is the cheap test (a
-            # terminal emit pops it synchronously); the schedule itself is
-            # idempotent per request, so the silent cleanup the streaming path
-            # already scheduled above keeps its reason and this call is a no-op.
-            if request_id in self._request_heartbeats:
-                self._schedule_abandoned_request(
-                    request_id,
-                    model,
-                    endpoint_id,
-                    reason=_abandon_reason(sys.exc_info()[1]),
-                    client_ip=client_ip,
-                    api_key_id=api_key_id,
-                    api_key_name=api_key_name,
-                )
+            abandon_reason = _abandon_reason(sys.exc_info()[1])
+            try:
+                if isinstance(lease, ConcurrencyLease):
+                    await lease.release()
+            finally:
+                # Every exit that never reached a terminal event leaves a registry
+                # entry whose heartbeat keeps refreshing it, so only the ceiling
+                # would reap it. The heartbeat registry is the cheap test (a
+                # terminal emit pops it synchronously); the schedule itself is
+                # idempotent per request, so the silent cleanup the streaming path
+                # already scheduled above keeps its reason and this call is a no-op.
+                if request_id in self._request_heartbeats:
+                    self._schedule_abandoned_request(
+                        request_id,
+                        model,
+                        endpoint_id,
+                        reason=abandon_reason,
+                        client_ip=client_ip,
+                        api_key_id=api_key_id,
+                        api_key_name=api_key_name,
+                    )
 
 
 gateway = OpenAIGateway()

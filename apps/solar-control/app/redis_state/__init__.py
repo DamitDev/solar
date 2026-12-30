@@ -1,3 +1,4 @@
+from .concurrency import concurrency_store
 from .connection import close_redis, init_redis, redis_client
 from .health import HealthStore
 from .hosts import HostConnectionStore
@@ -13,6 +14,7 @@ instance_states_store = InstanceStatesStore()
 
 __all__ = [
     "close_redis",
+    "concurrency_store",
     "health_store",
     "host_store",
     "init_redis",

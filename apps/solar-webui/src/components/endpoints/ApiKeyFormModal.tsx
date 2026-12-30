@@ -1,11 +1,64 @@
-import { useState } from 'react';
-import { AlertCircle, AlertTriangle, Check, Copy, Globe2, KeyRound, ListChecks, RefreshCw, X } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import {
+  AlertCircle,
+  AlertTriangle,
+  Check,
+  Copy,
+  Globe2,
+  KeyRound,
+  ListChecks,
+  Plus,
+  RefreshCw,
+  Trash2,
+  X,
+} from 'lucide-react';
 import solarClient from '@/api/client';
-import type { ApiEndpoint, ApiKey } from '@/api/types';
+import type { ApiEndpoint, ApiKey, ConcurrencyGroup } from '@/api/types';
+import { ModelAliasInput } from '../concurrency/ModelAliasInput';
 import { useModelScopePreview } from './modelScope';
 
 /** Keep the inherited-scope hint from growing taller than the form. */
 const ALIAS_PREVIEW_LIMIT = 8;
+
+interface OverrideRow {
+  alias: string;
+  limit: string;
+}
+
+function overridesToRows(overrides: Record<string, number | null> | undefined): OverrideRow[] {
+  return Object.entries(overrides ?? {}).map(([alias, limit]) => ({
+    alias,
+    limit: limit === null ? '' : String(limit),
+  }));
+}
+
+function parseOverrideRows(rows: OverrideRow[]): { overrides: Record<string, number | null>; error: string | null } {
+  const overrides: Record<string, number | null> = {};
+  for (const row of rows) {
+    const alias = row.alias.trim();
+    const rawLimit = row.limit.trim();
+    if (alias === '' && rawLimit === '') continue;
+    if (alias === '') {
+      return { overrides: {}, error: 'Enter a model alias for each concurrency override.' };
+    }
+    if (Object.prototype.hasOwnProperty.call(overrides, alias)) {
+      return { overrides: {}, error: `Duplicate concurrency override for model "${alias}".` };
+    }
+    if (rawLimit === '') {
+      overrides[alias] = null;
+      continue;
+    }
+    const limit = Number(rawLimit);
+    if (!/^\d+$/.test(rawLimit) || !Number.isSafeInteger(limit) || limit <= 0) {
+      return {
+        overrides: {},
+        error: `Concurrency limit for "${alias}" must be a positive whole number, or blank for unlimited.`,
+      };
+    }
+    overrides[alias] = limit;
+  }
+  return { overrides, error: null };
+}
 
 interface ApiKeyFormModalProps {
   /** Selectable endpoints (create/reassign). Omit in fixed-endpoint contexts. */
@@ -33,6 +86,7 @@ export function ApiKeyFormModal({
 }: ApiKeyFormModalProps) {
   const targets = endpoints && endpoints.length > 0 ? endpoints : endpoint ? [endpoint] : [];
   const fixedTarget = targets.length <= 1;
+  const isRotating = !!rotatingKey;
 
   const [endpointId, setEndpointId] = useState(
     endpoint?.id ?? defaultEndpointId ?? editingKey?.endpoint_id ?? targets[0]?.id ?? '',
@@ -43,8 +97,14 @@ export function ApiKeyFormModal({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
-
-  const isRotating = !!rotatingKey;
+  const [concurrencyGroups, setConcurrencyGroups] = useState<ConcurrencyGroup[]>([]);
+  const [concurrencyGroupId, setConcurrencyGroupId] = useState(editingKey?.concurrency_group_id ?? '');
+  const [overrideRows, setOverrideRows] = useState<OverrideRow[]>(() =>
+    overridesToRows(editingKey?.concurrency_overrides),
+  );
+  const [modelAliases, setModelAliases] = useState<string[]>([]);
+  const [groupsLoading, setGroupsLoading] = useState(!isRotating);
+  const [groupsError, setGroupsError] = useState<string | null>(null);
 
   // A key has no scope of its own: it inherits whatever its endpoint serves.
   // Showing that here is what makes reassignment (and the absence of per-key
@@ -53,6 +113,46 @@ export function ApiKeyFormModal({
   const serveAll = selectedEndpoint?.serve_all_models ?? true;
   const { matched, available, ready } = useModelScopePreview(serveAll, selectedEndpoint?.model_patterns ?? []);
   const granted = serveAll ? available : matched;
+  const savedGroupId = editingKey?.concurrency_group_id ?? '';
+  const savedGroupMissing = savedGroupId !== '' && !concurrencyGroups.some((group) => group.id === savedGroupId);
+
+  useEffect(() => {
+    if (isRotating) return;
+    let cancelled = false;
+    solarClient
+      .getConcurrencyGroups()
+      .then((groups) => {
+        if (cancelled) return;
+        setConcurrencyGroups(Array.isArray(groups) ? groups : []);
+        setGroupsError(null);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setConcurrencyGroups([]);
+        setGroupsError(`Could not load concurrency groups: ${err instanceof Error ? err.message : 'Unknown error'}`);
+      })
+      .finally(() => {
+        if (!cancelled) setGroupsLoading(false);
+      });
+    solarClient
+      .getConcurrencyLoad()
+      .then((data) => {
+        if (cancelled) return;
+        setModelAliases(Array.isArray(data?.models) ? data.models.map((model) => model.alias).filter(Boolean) : []);
+      })
+      .catch(() => {
+        if (!cancelled) setModelAliases([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isRotating]);
+
+  const addOverrideRow = () => setOverrideRows((rows) => [...rows, { alias: '', limit: '' }]);
+  const updateOverrideRow = (index: number, patchValue: Partial<OverrideRow>) =>
+    setOverrideRows((rows) => rows.map((row, rowIndex) => (rowIndex === index ? { ...row, ...patchValue } : row)));
+  const removeOverrideRow = (index: number) =>
+    setOverrideRows((rows) => rows.filter((_, rowIndex) => rowIndex !== index));
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -62,6 +162,15 @@ export function ApiKeyFormModal({
       !confirm(`Rotate key "${rotatingKey?.name}"? The old credential stops working immediately.`)
     ) {
       return;
+    }
+    let concurrencyOverrides: Record<string, number | null> = {};
+    if (!isRotating) {
+      const parsed = parseOverrideRows(overrideRows);
+      if (parsed.error) {
+        setError(parsed.error);
+        return;
+      }
+      concurrencyOverrides = parsed.overrides;
     }
     setLoading(true);
     setError(null);
@@ -74,6 +183,8 @@ export function ApiKeyFormModal({
           name,
           description: description || null,
           endpoint_id: endpointId,
+          concurrency_group_id: concurrencyGroupId || null,
+          concurrency_overrides: concurrencyOverrides,
         });
         onDone();
       } else {
@@ -81,6 +192,8 @@ export function ApiKeyFormModal({
           endpoint_id: endpointId,
           name,
           description: description || null,
+          concurrency_group_id: concurrencyGroupId || null,
+          concurrency_overrides: concurrencyOverrides,
         });
         setGenerated(newKey);
       }
@@ -100,7 +213,7 @@ export function ApiKeyFormModal({
 
   return (
     <div className="fixed inset-0 bg-black bg-opacity-70 flex items-center justify-center z-50">
-      <div className="bg-nord-1 rounded-lg shadow-2xl w-full max-w-md border border-nord-3">
+      <div className="bg-nord-1 rounded-lg shadow-2xl w-full max-w-md max-h-[90vh] overflow-y-auto border border-nord-3">
         <div className="flex items-center justify-between p-4 border-b border-nord-3">
           <h2 className="text-lg font-semibold text-nord-6 flex items-center gap-2">
             {isRotating ? (
@@ -230,6 +343,86 @@ export function ApiKeyFormModal({
                     placeholder="What uses this key?"
                     className="w-full px-3 py-2 bg-nord-2 border border-nord-3 text-nord-6 placeholder-nord-4 placeholder:opacity-60 rounded-md focus:outline-none focus:ring-2 focus:ring-nord-10"
                   />
+                </div>
+                <div className="space-y-3">
+                  <div>
+                    <label htmlFor="api-key-concurrency-group" className="block text-sm font-medium mb-1 text-nord-4">
+                      Concurrency group
+                    </label>
+                    <select
+                      id="api-key-concurrency-group"
+                      value={concurrencyGroupId}
+                      onChange={(e) => setConcurrencyGroupId(e.target.value)}
+                      className="w-full px-3 py-2 bg-nord-2 border border-nord-3 text-nord-6 rounded-md focus:outline-none focus:ring-2 focus:ring-nord-10"
+                    >
+                      <option value="">No group (unlimited)</option>
+                      {savedGroupMissing && (
+                        <option value={savedGroupId}>
+                          {groupsLoading ? 'Current group (loading...)' : 'Current group (unavailable)'}
+                        </option>
+                      )}
+                      {concurrencyGroups.map((group) => (
+                        <option key={group.id} value={group.id}>
+                          {group.name}
+                        </option>
+                      ))}
+                    </select>
+                    {groupsLoading && <p className="text-xs text-nord-5 mt-1">Loading concurrency groups...</p>}
+                    {groupsError && <p className="text-xs text-nord-11 mt-1">{groupsError}</p>}
+                    <p className="text-xs text-nord-5 mt-1">
+                      Effective limit: override &gt; group limit &gt; unlimited. Leave an override limit blank to make
+                      it unlimited for this key.
+                    </p>
+                  </div>
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-sm font-medium text-nord-4">Overrides</span>
+                      <button
+                        type="button"
+                        onClick={addOverrideRow}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-nord-3 text-nord-4 hover:text-nord-6 transition-colors text-xs"
+                      >
+                        <Plus size={13} />
+                        Add override
+                      </button>
+                    </div>
+                    {overrideRows.length === 0 ? (
+                      <p className="text-xs text-nord-5">
+                        No overrides. This key inherits the group limit, or is unlimited without a group.
+                      </p>
+                    ) : (
+                      <div className="space-y-2">
+                        {overrideRows.map((row, index) => (
+                          <div key={index} className="flex items-center gap-2">
+                            <ModelAliasInput
+                              value={row.alias}
+                              onChange={(value) => updateOverrideRow(index, { alias: value })}
+                              suggestions={modelAliases}
+                              placeholder="Model alias"
+                              ariaLabel={`Override model ${index + 1}`}
+                            />
+                            <input
+                              type="number"
+                              value={row.limit}
+                              onChange={(e) => updateOverrideRow(index, { limit: e.target.value })}
+                              placeholder="Limit"
+                              aria-label={`Override limit ${index + 1}`}
+                              className="w-24 px-3 py-2 bg-nord-2 border border-nord-3 text-nord-6 placeholder-nord-4 placeholder:opacity-60 rounded-md focus:outline-none focus:ring-2 focus:ring-nord-10"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => removeOverrideRow(index)}
+                              aria-label={`Remove override ${index + 1}`}
+                              title="Remove override"
+                              className="p-2 rounded hover:bg-nord-3 text-nord-4 hover:text-nord-11 transition-colors"
+                            >
+                              <Trash2 size={14} />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
                 </div>
               </>
             )}

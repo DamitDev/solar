@@ -5,6 +5,7 @@ from datetime import datetime
 from sqlalchemy import (
     BigInteger,
     Boolean,
+    CheckConstraint,
     DateTime,
     Double,
     ForeignKey,
@@ -55,6 +56,7 @@ class ApiKeyRow(Base):
         Index("ix_api_keys_endpoint_id", "endpoint_id"),
         Index("ix_api_keys_key", "key", unique=True),
         Index("uq_api_keys_endpoint_name", "endpoint_id", "name", unique=True),
+        Index("ix_api_keys_concurrency_group_id", "concurrency_group_id"),
     )
 
     id: Mapped[str] = mapped_column(
@@ -71,9 +73,55 @@ class ApiKeyRow(Base):
     enabled: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default=text("true")
     )
+    concurrency_group_id: Mapped[str | None] = mapped_column(
+        PG_UUID(as_uuid=False),
+        ForeignKey("concurrency_groups.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    concurrency_overrides: Mapped[dict] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
     last_used_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class ConcurrencyGroupRow(Base):
+    """A named concurrency policy: per-model concurrent request limits."""
+
+    __tablename__ = "concurrency_groups"
+
+    id: Mapped[str] = mapped_column(
+        PG_UUID(as_uuid=False), primary_key=True, server_default=func.gen_random_uuid()
+    )
+    name: Mapped[str] = mapped_column(Text, unique=True, nullable=False)
+    limits: Mapped[dict] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class ConcurrencyIdealRow(Base):
+    """Per-alias ideal concurrency consumed by the admission check."""
+
+    __tablename__ = "concurrency_ideals"
+    __table_args__ = (
+        CheckConstraint("ideal > 0", name="ck_concurrency_ideals_ideal_positive"),
+    )
+
+    alias: Mapped[str] = mapped_column(Text, primary_key=True)
+    ideal: Mapped[int] = mapped_column(Integer, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
