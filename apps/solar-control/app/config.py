@@ -79,6 +79,13 @@ class Settings(BaseSettings):
 
     database_url: str = "postgresql://solar:solar@localhost:5432/solar_gateway"
     redis_url: str = "redis://localhost:6379/0"
+    # Per-command socket timeout (seconds) for the shared Redis client.
+    # Unset/None leaves command waits unbounded, as before: the reconcile
+    # leases already bound their own round trips with asyncio.wait_for, and a
+    # finite value applies to every reader/writer of the shared client
+    # (instance map, registry, drain stalls, rate limiter), turning a
+    # slow-but-successful command into redis.exceptions.TimeoutError.
+    redis_socket_timeout_s: float | None = None
 
     # HMAC key for hashing API keys inside endpoint-cache Redis key names
     # (IT Sec #97). Must be identical on every replica, or hashed lookups
@@ -113,6 +120,10 @@ class Settings(BaseSettings):
 
     # Reconciliation (S-041)
     reconcile_interval_s: float = 10.0
+    # Maximum number of intent reconcile tasks that may run concurrently on
+    # one control replica. Each task holds its own renewable per-intent lease;
+    # the bound caps host/DB work while letting independent intents progress.
+    reconcile_max_concurrency: int = Field(default=8, ge=1)
 
     # Strategy health gate timeout (S-042)
     # Maximum seconds to wait for a replacement instance to become healthy

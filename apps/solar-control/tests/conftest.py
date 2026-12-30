@@ -61,3 +61,49 @@ def repo_settings():
         mock_settings.data_repository_api_key = ""
         mock_settings.data_repository_timeout_s = 10.0
         yield mock_settings
+
+
+class _LeaseRedis:
+    """Minimal in-memory lease backend for unit tests without Redis."""
+
+    def __init__(self) -> None:
+        self._values: dict[str, str] = {}
+
+    async def set(self, key, value, nx=False, px=None):
+        if nx and key in self._values:
+            return False
+        self._values[key] = str(value)
+        return True
+
+    async def get(self, key):
+        return self._values.get(key)
+
+    async def delete(self, key):
+        return 1 if self._values.pop(key, None) is not None else 0
+
+    async def eval(self, script, numkeys, key, *args):
+        from app.services.reconcile_lease import RELEASE_SCRIPT, RENEW_SCRIPT
+
+        token = args[0]
+        if script == RELEASE_SCRIPT:
+            if self._values.get(key) == token:
+                self._values.pop(key, None)
+                return 1
+            return 0
+        if script == RENEW_SCRIPT:
+            return 1 if self._values.get(key) == token else 0
+        raise AssertionError(f"unexpected lease script: {script}")
+
+
+@pytest.fixture(autouse=True)
+def _fake_reconcile_lease_redis(monkeypatch):
+    """Give unit tests an in-memory Redis for per-instance action claims.
+
+    Every action that touches an existing instance now takes a non-blocking
+    instance lease through ``reconcile_lease.redis_client``. Most reconciler
+    unit tests mock host work and never initialize Redis; tests that exercise
+    lease behavior install their own fake on top of this fixture.
+    """
+    fake = _LeaseRedis()
+    monkeypatch.setattr("app.services.reconcile_lease.redis_client", lambda: fake)
+    return fake

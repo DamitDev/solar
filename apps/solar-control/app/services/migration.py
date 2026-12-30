@@ -28,6 +28,8 @@ serving throughout a drain.
 import asyncio
 import logging
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
 
 import aiohttp
@@ -38,6 +40,7 @@ from app.model_resolvers import resolve
 from app.models import Host
 from app.models.migration import MigrationResult, MigrationStep
 from app.redis_state import host_store
+from app.services.reconcile_lease import RedisLease, acquire_instance_claim
 from app.validation import validate_priority
 
 logger = logging.getLogger(__name__)
@@ -228,6 +231,43 @@ async def check_one_replica_per_host(target_host: Host, alias: str) -> None:
             )
 
 
+def _refuse_draining_target(host: Host) -> None:
+    """Refuse a draining or drained target host (S-043).
+
+    A draining host must not receive new work, wherever the check lands:
+    before the migration or again after the model pull that precedes the
+    destructive steps.
+    """
+    drain_state = getattr(host, "drain_state", None)
+    if drain_state is None:
+        return
+    state_label = getattr(drain_state, "value", drain_state)
+    raise HTTPException(
+        status_code=422,
+        detail=(
+            f"Target host '{host.name}' is {state_label} "
+            "and cannot accept new workloads"
+        ),
+    )
+
+
+async def _recheck_target_not_draining(target_host_id: str, target_host: Host) -> Host:
+    """Re-read *target_host_id* and refuse it if it started draining.
+
+    ``validate_target_fitness`` checks ``drain_state`` before the model pull,
+    which can take up to ``model_pull_timeout_s`` (30 min by default). A host
+    that starts draining during that window must not receive the replacement,
+    so the host is re-read from the DB (where ``drain_state`` lives) and
+    re-checked before the steps that touch either host. Returns the refreshed
+    host, or *target_host* when the row has gone.
+    """
+    refreshed = await host_db.get_host(target_host_id)
+    if refreshed is not None:
+        target_host = refreshed
+    _refuse_draining_target(target_host)
+    return target_host
+
+
 async def validate_target_fitness(
     target_host: Host,
     instance_config: dict[str, Any],
@@ -254,6 +294,9 @@ async def validate_target_fitness(
                 f"'inference' role. Roles: {roles}"
             ),
         )
+
+    # Drain check: a draining or drained host must not receive new work.
+    _refuse_draining_target(target_host)
 
     # Production safeguard
     config = instance_config.get("config", instance_config)
@@ -738,7 +781,7 @@ async def _settle_owning_intent(alias: str) -> None:
         )
         return
     if intent is not None:
-        reconciler.settle_intent(intent.id, _MIGRATE_SETTLE_S)
+        await reconciler.settle_intent(intent.id, _MIGRATE_SETTLE_S)
 
 
 def _build_target_create(
@@ -899,6 +942,135 @@ async def _resolve_target_gpu_ids(
     return derived
 
 
+class InstanceClaimBusy(HTTPException):
+    """409 raised when the per-instance action claim is already held.
+
+    A distinct type because ``execute_migration`` also answers 409 for
+    refusals that have nothing to do with the claim — an active training job
+    on the source (:func:`check_no_active_training`) or an alias already on
+    the target (:func:`check_one_replica_per_host`). Callers that react to a
+    busy claim (the S-038 reservation coordinator) catch this type rather
+    than testing the status code, so those other 409s keep counting as
+    evaluated attempts.
+
+    This type means the claim was unavailable *before* the action started —
+    nothing has been mutated yet. A claim lost after an action started raises
+    :class:`InstanceClaimLost`.
+    """
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(status_code=409, detail=detail)
+
+
+class InstanceClaimLost(InstanceClaimBusy):
+    """409 raised when a held instance claim is lost mid-operation.
+
+    :func:`_run_under_claim_watch` cancels the implementation and raises
+    this after the source may already have been stopped or disowned. It is a
+    subclass of :class:`InstanceClaimBusy` so callers that only treat claim
+    conflicts as a 409 keep working, while callers that separate a busy
+    claim (nothing started) from an aborted destructive action can catch this
+    type first.
+    """
+
+
+@asynccontextmanager
+async def _instance_claim_guard(
+    instance_id: str, claim: RedisLease | None
+) -> AsyncIterator[RedisLease | None]:
+    """Hold the per-instance action claim for the duration of a migration.
+
+    The reconciler already acquired the claim in ``Reconciler._execute_action``
+    and passes it through; direct callers (the API route and the S-038
+    reservation coordinator) acquire it here. A busy claim raises
+    :class:`InstanceClaimBusy` (a 409) before any source instance is stopped.
+    """
+    owned: RedisLease | None = None
+    if claim is None:
+        try:
+            owned = await acquire_instance_claim(instance_id)
+        except Exception as exc:
+            logger.warning(
+                "Could not acquire instance claim for %s",
+                instance_id,
+                exc_info=True,
+            )
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    f"Could not acquire instance claim for '{instance_id}'; "
+                    "refusing to migrate without serialization"
+                ),
+            ) from exc
+        if owned is None:
+            raise InstanceClaimBusy(
+                f"Instance '{instance_id}' already has an action in progress"
+            )
+    try:
+        yield claim or owned
+    finally:
+        if owned is not None:
+            await owned.release()
+
+
+async def _run_under_claim_watch(
+    claim: RedisLease,
+    coro: Any,
+    *,
+    instance_id: str,
+    operation: str,
+) -> Any:
+    """Run *coro* while watching a self-acquired instance claim for loss.
+
+    Direct API and reservation callers do not have the reconciler's outer
+    action watcher. If the claim expires or is taken over during a slow
+    stop/disown/create/start sequence, cancel the implementation before it
+    keeps mutating an instance another replica can now claim.
+    """
+    action_task = asyncio.ensure_future(coro)
+    lost_task = asyncio.ensure_future(claim.wait_lost())
+    try:
+        done, _pending = await asyncio.wait(
+            {action_task, lost_task}, return_when=asyncio.FIRST_COMPLETED
+        )
+        if action_task in done:
+            return action_task.result()
+        if not action_task.done():
+            action_task.cancel()
+        try:
+            await action_task
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            logger.debug(
+                "Discarded %s error after claim loss for instance %s",
+                operation,
+                instance_id,
+                exc_info=True,
+            )
+        raise InstanceClaimLost(
+            f"Lost the instance claim during {operation} of '{instance_id}'; "
+            "the operation was aborted"
+        )
+    finally:
+        if not lost_task.done():
+            lost_task.cancel()
+            try:
+                await lost_task
+            except asyncio.CancelledError:
+                pass
+        if not action_task.done():
+            action_task.cancel()
+            try:
+                await action_task
+            except BaseException:  # noqa: BLE001 - cancellation and task errors alike
+                logger.debug(
+                    "Cancelled in-flight %s for instance %s after claim loss",
+                    operation,
+                    instance_id,
+                )
+
+
 async def execute_migration(
     *,
     instance_id: str,
@@ -906,6 +1078,7 @@ async def execute_migration(
     target_host_id: str,
     allow_production: bool = False,
     gpu_ids: list[int] | None = None,
+    claim: RedisLease | None = None,
 ) -> MigrationResult:
     """Execute a full migration of *instance_id* from source to target host.
 
@@ -921,7 +1094,36 @@ async def execute_migration(
     the other target-fitness 507s: a device-set shortfall must fail the
     migration *before* the source is stopped and disowned, or the instance
     would end up stopped and unmanaged on neither host.
+
+    The per-instance Redis claim serializes this operation with reconcile
+    actions on the same instance. The reconciler passes its already-held
+    *claim*; direct callers leave it ``None`` so this function acquires and
+    watches the claim around the whole migration.
     """
+    async with _instance_claim_guard(instance_id, claim) as held_claim:
+        coro = _execute_migration_impl(
+            instance_id=instance_id,
+            source_host_id=source_host_id,
+            target_host_id=target_host_id,
+            allow_production=allow_production,
+            gpu_ids=gpu_ids,
+        )
+        if claim is None and held_claim is not None:
+            return await _run_under_claim_watch(
+                held_claim, coro, instance_id=instance_id, operation="migration"
+            )
+        return await coro
+
+
+async def _execute_migration_impl(
+    *,
+    instance_id: str,
+    source_host_id: str,
+    target_host_id: str,
+    allow_production: bool = False,
+    gpu_ids: list[int] | None = None,
+) -> MigrationResult:
+    """Implementation of :func:`execute_migration` under a held instance claim."""
     migration_id = str(uuid.uuid4())
     steps: list[MigrationStep] = []
 
@@ -1063,6 +1265,19 @@ async def execute_migration(
             error=f"Ensure model failed: {e.detail}",
         )
 
+    # Refresh the settle after the (potentially multi-minute) model pull:
+    # the pre-migration window expires while the target pulls, and with
+    # independent intents reconciled concurrently the displaced intent's
+    # own task can otherwise see the disowned source as a shortfall and
+    # duplicate-CREATE the target before the WS push lands (D-017).
+    await _settle_owning_intent(alias)
+
+    # The drain check in validate_target_fitness ran before the (potentially
+    # 30-minute) model pull. Re-read the target and refuse it if it started
+    # draining since — past here the source is stopped and disowned, so a
+    # draining target would end up holding the only replica.
+    target_host = await _recheck_target_not_draining(target_host_id, target_host)
+
     # ── 6. Stop source instance ─────────────────────────────────
     try:
         await stop_source_instance(source_host, instance_id)
@@ -1199,6 +1414,7 @@ async def execute_evacuation(
     source_host_id: str,
     target_host_id: str,
     gpu_ids: list[int] | None = None,
+    claim: RedisLease | None = None,
 ) -> MigrationResult:
     """Evacuate *instance_id* off a draining *source_host* (S-043 §4.2).
 
@@ -1206,8 +1422,8 @@ async def execute_evacuation(
     replacement is created and started on the target (blocking on
     log-gated readiness) BEFORE the source is stopped, so the alias keeps
     serving throughout — a drain never reduces serving capacity on its
-    own (host-draining.md §1). The source is then stopped and deleted.
-    There is no disown step: the source is removed entirely, and staying
+    own (host-draining.md §1). The source is then stopped and deleted. There
+    is no disown step: the source is removed entirely, and staying
     owned until the delete succeeds keeps a failed delete retryable — the
     next drain tick's STOP action (stop + delete) picks up the stopped
     managed replica and finishes the job. A disowned leftover would be
@@ -1218,11 +1434,38 @@ async def execute_evacuation(
     on the target; when absent (direct API use) it is re-derived on the
     target before the create.
 
+    The per-instance Redis claim serializes this operation with reconcile
+    actions on the same instance. The reconciler passes its already-held
+    *claim*; direct callers leave it ``None`` so this function acquires and
+    watches the claim around the whole evacuation.
+
     Returns a ``MigrationResult`` with per-step status. On any step
     failure the result is ``status="failed"`` with the failing step
     marked; the source is only touched after the target is confirmed
     running.
     """
+    async with _instance_claim_guard(instance_id, claim) as held_claim:
+        coro = _execute_evacuation_impl(
+            instance_id=instance_id,
+            source_host_id=source_host_id,
+            target_host_id=target_host_id,
+            gpu_ids=gpu_ids,
+        )
+        if claim is None and held_claim is not None:
+            return await _run_under_claim_watch(
+                held_claim, coro, instance_id=instance_id, operation="evacuation"
+            )
+        return await coro
+
+
+async def _execute_evacuation_impl(
+    *,
+    instance_id: str,
+    source_host_id: str,
+    target_host_id: str,
+    gpu_ids: list[int] | None = None,
+) -> MigrationResult:
+    """Implementation of :func:`execute_evacuation` under a held instance claim."""
     migration_id = str(uuid.uuid4())
     steps: list[MigrationStep] = []
 
@@ -1357,6 +1600,11 @@ async def execute_evacuation(
             status="failed",
             error=f"Ensure model failed: {e.detail}",
         )
+
+    # As in execute_migration: the drain check in validate_target_fitness ran
+    # before the (potentially 30-minute) pull. Re-read the target and refuse
+    # it if it started draining since, before creating the replacement on it.
+    target_host = await _recheck_target_not_draining(target_host_id, target_host)
 
     # ── 6. Create target instance FIRST (create-then-stop) ──────
     # The source is still serving at this point; it only goes down after

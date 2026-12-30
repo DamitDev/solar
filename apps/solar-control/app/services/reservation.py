@@ -27,7 +27,11 @@ from app.models.reservation import (
     ReservationResponse,
 )
 from app.redis_state.connection import redis_client
-from app.services.migration import execute_migration
+from app.services.migration import (
+    InstanceClaimBusy,
+    InstanceClaimLost,
+    execute_migration,
+)
 from app.services.placement import (
     find_candidates,
     find_displaceable_instances,
@@ -221,6 +225,11 @@ async def reserve_resources(
     )
     snapshots: dict[str, HostResourceSnapshot] = {s.host_id: s for s in snapshots_list}
 
+    # A host can start draining while the snapshots are being gathered.
+    # Refresh host metadata before placement so both the candidate path and
+    # the displacement fallback use current drain_state.
+    hosts = await host_db.get_all_hosts()
+
     # ── 3. Find candidates ──────────────────────────────────────
     candidates = await find_candidates(
         hosts,
@@ -251,8 +260,11 @@ async def reserve_resources(
             reservation_id,
             request.vram_gb,
         )
-
+        # A host can start draining while this request is in flight; hosts was
+        # refreshed after snapshot gathering so drain_state is current for
+        # choosing sources and targets here too.
         migration_evaluated = 0
+        migration_busy = 0
         for host in hosts:
             snap = snapshots.get(host.id)
             if snap is None or not snap.reachable:
@@ -261,6 +273,7 @@ async def reserve_resources(
             displaceable = await find_displaceable_instances(
                 host.id,
                 request.priority,
+                host=host,
                 preserve_alias=request.preserve_alias,
             )
 
@@ -277,6 +290,8 @@ async def reserve_resources(
                 # Find a target host for migration
                 for other_host in hosts:
                     if other_host.id == host.id:
+                        continue
+                    if getattr(other_host, "drain_state", None) is not None:
                         continue
                     other_snap = snapshots.get(other_host.id)
                     if other_snap is None or not other_snap.reachable:
@@ -296,7 +311,6 @@ async def reserve_resources(
                         None,
                         gpu_count=inst_gpu_count,
                     ):
-                        migration_evaluated += 1
                         try:
                             mig_result = await execute_migration(
                                 instance_id=inst_id,
@@ -304,6 +318,62 @@ async def reserve_resources(
                                 target_host_id=other_host.id,
                                 allow_production=False,
                             )
+                        except InstanceClaimLost as exc:
+                            # The migration started and then lost its
+                            # per-instance claim mid-operation; the source
+                            # may already be stopped or disowned. Count it
+                            # as an evaluated failed attempt, not as a busy
+                            # claim that never began, and stop trying this
+                            # instance (the claim is per instance).
+                            migration_evaluated += 1
+                            logger.warning(
+                                "Migration lost its instance claim: %s → %s: %s",
+                                host.id,
+                                other_host.id,
+                                exc,
+                            )
+                            break
+                        except InstanceClaimBusy as exc:
+                            # Another replica already holds this
+                            # instance's action claim before the migration
+                            # starts; skip it without counting it as an
+                            # evaluated migration. The claim is per instance,
+                            # not per target, so no other target host can
+                            # start it either: count the candidate once and
+                            # stop trying targets for it.
+                            migration_busy += 1
+                            logger.info(
+                                "Skipping busy migration for instance %s to %s: %s",
+                                inst_id,
+                                other_host.id,
+                                exc.detail,
+                            )
+                            break
+                        except HTTPException as exc:
+                            # Any other refusal — including the 409s raised
+                            # for active training jobs or an existing
+                            # replica of the alias on the target — was an
+                            # evaluated attempt, not a busy claim.
+                            migration_evaluated += 1
+                            logger.warning(
+                                "Migration attempt failed: %s → %s: %s",
+                                host.id,
+                                other_host.id,
+                                exc,
+                            )
+                            continue
+                        except Exception as e:  # noqa: BLE001
+                            migration_evaluated += 1
+                            logger.warning(
+                                "Migration attempt failed: %s → %s: %s",
+                                host.id,
+                                other_host.id,
+                                e,
+                            )
+                            continue
+
+                        migration_evaluated += 1
+                        try:
                             migration_details.append(
                                 {
                                     "migration_id": mig_result.migration_id,
@@ -347,30 +417,43 @@ async def reserve_resources(
                 break
 
         if target_host is None:
+            if migration_evaluated == 0 and migration_busy > 0:
+                failure_reason = "migration_in_progress"
+                failure_detail = (
+                    f"No host with sufficient capacity for "
+                    f"{request.vram_gb} GB VRAM"
+                    + (f" ({request.ram_gb} GB RAM)" if request.ram_gb else "")
+                    + f" across {len(hosts)} hosts. "
+                    f"{migration_busy} migration candidate(s) are already "
+                    "in progress."
+                )
+            else:
+                failure_reason = (
+                    "insufficient_capacity"
+                    if migration_evaluated == 0
+                    else "migration_insufficient"
+                )
+                failure_detail = (
+                    f"No host with sufficient capacity for "
+                    f"{request.vram_gb} GB VRAM"
+                    + (f" ({request.ram_gb} GB RAM)" if request.ram_gb else "")
+                    + (
+                        f" across {len(hosts)} hosts. "
+                        f"Evaluated {migration_evaluated} migration "
+                        f"candidates but none freed enough capacity."
+                        if migration_evaluated > 0
+                        else (
+                            f" across {len(hosts)} hosts. "
+                            "No lower-priority workloads available "
+                            "for migration."
+                        )
+                    )
+                )
             raise HTTPException(
                 status_code=409,
                 detail=ReservationFailure(
-                    reason=(
-                        "insufficient_capacity"
-                        if migration_evaluated == 0
-                        else "migration_insufficient"
-                    ),
-                    detail=(
-                        f"No host with sufficient capacity for "
-                        f"{request.vram_gb} GB VRAM"
-                        + (f" ({request.ram_gb} GB RAM)" if request.ram_gb else "")
-                        + (
-                            f" across {len(hosts)} hosts. "
-                            f"Evaluated {migration_evaluated} migration "
-                            f"candidates but none freed enough capacity."
-                            if migration_evaluated > 0
-                            else (
-                                f" across {len(hosts)} hosts. "
-                                "No lower-priority workloads available "
-                                "for migration."
-                            )
-                        )
-                    ),
+                    reason=failure_reason,
+                    detail=failure_detail,
                     requested=request,
                     eligible_hosts=0,
                     hosts_checked=len(hosts),

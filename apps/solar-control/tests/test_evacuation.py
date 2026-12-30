@@ -1,20 +1,24 @@
 """Tests for create-then-stop evacuation (S-043 §4.2, S-057)."""
 
+import asyncio
 import copy
 from contextlib import ExitStack
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi import HTTPException
 
-from app.models import Host, HostStatus
+from app.models import DrainState, Host, HostStatus
 from app.models.migration import MigrationResult
 from app.services.migration import (
+    InstanceClaimBusy,
+    InstanceClaimLost,
     delete_instance_on_host,
     execute_evacuation,
     start_instance_on_host,
 )
+from app.services.reconcile_lease import RedisLease
 
 
 @pytest.fixture
@@ -92,8 +96,9 @@ def _evacuation_contexts(source_host, target_host, instance_config):
     mock_intent_db.get_intent_by_alias = AsyncMock(
         return_value=SimpleNamespace(id="intent-1")
     )
-    # settle_intent is a synchronous deadline write (Reconciler method).
-    mock_settle = Mock()
+    # settle_intent is now async (it mirrors the window to Redis), so the
+    # migration path awaits it and tests patch it with an AsyncMock.
+    mock_settle = AsyncMock()
 
     mocks = {
         "mock_db": mock_db,
@@ -139,6 +144,88 @@ async def _run(contexts, coro):
 
 
 @pytest.mark.anyio
+async def test_execute_evacuation_rejects_a_busy_instance_claim():
+    """A direct evacuation must not touch the source while its claim is held."""
+    holder = await RedisLease.acquire("solar:reconcile:instance:inst-1", 30)
+    assert holder is not None
+    try:
+        with pytest.raises(HTTPException) as exc:
+            await execute_evacuation(
+                instance_id="inst-1",
+                source_host_id="host-src",
+                target_host_id="host-tgt",
+            )
+        assert exc.value.status_code == 409
+        assert isinstance(exc.value, InstanceClaimBusy)
+        assert "already has an action in progress" in exc.value.detail
+    finally:
+        await holder.release()
+
+
+@pytest.mark.anyio
+async def test_execute_evacuation_aborts_when_self_acquired_claim_is_lost():
+    """A direct evacuation stops as soon as its own claim is lost."""
+    lost = asyncio.Event()
+    started = asyncio.Event()
+    released = asyncio.Event()
+
+    class FakeLease:
+        async def wait_lost(self):
+            await lost.wait()
+
+        async def release(self):
+            released.set()
+
+    async def slow_impl(**_kwargs):
+        started.set()
+        await asyncio.Event().wait()
+
+    with (
+        patch(
+            "app.services.migration.acquire_instance_claim",
+            new=AsyncMock(return_value=FakeLease()),
+        ),
+        patch(
+            "app.services.migration._execute_evacuation_impl",
+            new=AsyncMock(side_effect=slow_impl),
+        ),
+    ):
+        task = asyncio.create_task(
+            execute_evacuation(
+                instance_id="inst-1",
+                source_host_id="host-src",
+                target_host_id="host-tgt",
+            )
+        )
+        await asyncio.wait_for(started.wait(), timeout=1.0)
+        lost.set()
+        with pytest.raises(HTTPException) as exc:
+            await asyncio.wait_for(task, timeout=1.0)
+
+    assert exc.value.status_code == 409
+    assert isinstance(exc.value, InstanceClaimLost)
+    assert "Lost the instance claim" in exc.value.detail
+    assert released.is_set()
+
+
+@pytest.mark.anyio
+async def test_execute_evacuation_returns_503_when_claim_acquisition_errors():
+    with (
+        patch(
+            "app.services.migration.acquire_instance_claim",
+            new=AsyncMock(side_effect=ConnectionError("redis down")),
+        ),
+        pytest.raises(HTTPException) as exc,
+    ):
+        await execute_evacuation(
+            instance_id="inst-1",
+            source_host_id="host-src",
+            target_host_id="host-tgt",
+        )
+    assert exc.value.status_code == 503
+
+
+@pytest.mark.anyio
 async def test_evacuate_happy_path_create_start_then_stop(
     source_host, target_host, instance_config
 ):
@@ -180,7 +267,7 @@ async def test_evacuate_happy_path_create_start_then_stop(
     assert result.target_host_id == "host-tgt"
     assert result.target_instance_id == "new-inst"
     assert calls == ["create", "start", "stop", "delete"]
-    assert mocks["mock_settle"].call_count == 4
+    assert mocks["mock_settle"].await_count == 4
     assert all(
         call.args[0] == "intent-1" for call in mocks["mock_settle"].call_args_list
     )
@@ -365,6 +452,50 @@ async def test_evacuate_ensure_model_fails(source_host, target_host, instance_co
 
     assert result.status == "failed"
     assert "Ensure model failed" in result.error
+    mocks["mock_create"].assert_not_called()
+    mocks["mock_stop"].assert_not_called()
+    mocks["mock_delete"].assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_evacuate_refuses_a_target_that_starts_draining_during_the_pull(
+    source_host, target_host, instance_config
+):
+    """A target that starts draining mid-pull must not receive the replacement.
+
+    The drain check in validate_target_fitness runs before the (potentially
+    30-minute) model pull, so the target is re-read and re-checked before the
+    replacement is created on it.
+    """
+    contexts, mocks = _evacuation_contexts(source_host, target_host, instance_config)
+    draining_target = target_host.model_copy(
+        update={"drain_state": DrainState.DRAINING}
+    )
+    target_reads = 0
+
+    async def get_host(hid):
+        nonlocal target_reads
+        if hid == "host-src":
+            return source_host
+        target_reads += 1
+        # First read is the pre-evacuation lookup; the re-read after the pull
+        # sees the operator's drain request.
+        return target_host if target_reads == 1 else draining_target
+
+    mocks["mock_db"].get_host = AsyncMock(side_effect=get_host)
+
+    with pytest.raises(HTTPException) as exc:
+        await _run(
+            contexts,
+            execute_evacuation(
+                instance_id="inst-1",
+                source_host_id="host-src",
+                target_host_id="host-tgt",
+            ),
+        )
+
+    assert exc.value.status_code == 422
+    assert "draining" in exc.value.detail
     mocks["mock_create"].assert_not_called()
     mocks["mock_stop"].assert_not_called()
     mocks["mock_delete"].assert_not_called()
