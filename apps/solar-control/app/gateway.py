@@ -7,12 +7,13 @@ import asyncio
 import json
 import logging
 import re
+import socket
 import sys
 import time
 import uuid
 from collections import defaultdict
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, BinaryIO
@@ -31,6 +32,14 @@ from app.services.concurrency_limit import (
     LeaseUnset,
     acquire_lease,
 )
+from app.services.host_resolver import (
+    HostnameResolver,
+    HostResolverBusyError,
+    ResolvedAddress,
+    invalidate_host,
+    probe_lane_capacity,
+    resolve_host,
+)
 from app.services.model_access import filter_aliases_for_patterns
 from app.services.model_list_cache import model_list_cache
 from app.services.virtual_model_cache import virtual_model_cache
@@ -44,6 +53,36 @@ logger = logging.getLogger(__name__)
 # terminal path is covered — including str(e) and Failed to connect ... —
 # while the raised error keeps the full upstream text.
 _MAX_UPSTREAM_ERROR_CHARS = 200
+
+# Registry refreshes poll every disconnected host over HTTP and ask hosts past
+# the disconnect grace period to reconnect; the request path fills missing
+# usage from the instance's last-generation endpoint. Bound all of them: the
+# resolver's HTTP lane (host_resolver._HTTP_EXECUTOR_WORKERS = 32) is sized for
+# this poll bound plus the clamped /v1/models fan-out concurrency plus the
+# reconnect bound plus the last-generation probe bound, so registry polls,
+# model fan-out probes, reconnect posts and usage-fill probes cannot push each
+# other onto the resolver's fail-fast busy path.
+_HOST_POLL_CONCURRENCY = 8
+_HOST_RECONNECT_CONCURRENCY = 8
+_HOST_METRICS_CONCURRENCY = 8
+# Share of the HTTP DNS lane reserved for the /v1/models fan-out. A configured
+# models_fanout_concurrency above it is clamped at use in _fanout_semaphore
+# instead of being rejected at settings validation, so an existing deployment
+# that sets a wider value still starts.
+_MODELS_FANOUT_CONCURRENCY_CAP = 8
+
+
+def _dns_lane_busy(exc: BaseException) -> bool:
+    """True when *exc* is a poll skipped because the HTTP DNS lane was full.
+
+    The resolver fails a lookup fast as busy when its lane is saturated; aiohttp
+    wraps that resolver error in ``ClientConnectorDNSError`` and keeps it on
+    ``os_error``. A skipped lookup says nothing about the host: nothing was
+    resolved and nothing was cached.
+    """
+    return isinstance(exc, aiohttp.ClientConnectorDNSError) and isinstance(
+        exc.os_error, HostResolverBusyError
+    )
 
 
 def _abandon_reason(exc: BaseException | None) -> str:
@@ -77,6 +116,60 @@ class SystemOneAssetConflictError(ValueError):
     Raised when the request mixes ``assets`` with native llama.cpp media
     fields or carries an asset that cannot be converted.
     """
+
+
+def _loop_time() -> float:
+    return asyncio.get_running_loop().time()
+
+
+def _remaining(deadline: float) -> float:
+    return deadline - _loop_time()
+
+
+def _has_ipv6_scope(address: ResolvedAddress) -> bool:
+    return (
+        address.family == socket.AF_INET6
+        and len(address.sockaddr) >= 4
+        and bool(address.sockaddr[3])
+    )
+
+
+async def _connect_scoped_address(address: ResolvedAddress, timeout: float) -> bool:
+    """Connect directly to a scoped IPv6 sockaddr without host re-parsing.
+
+    Passing a ``fe80::1%1`` string to ``asyncio.open_connection`` makes
+    CPython's and uvloop's numeric fast path fall back to loop getaddrinfo,
+    and uvloop's ``loop.sock_connect`` re-resolves only ``address[:2]``
+    through that lookup: the scope id is dropped and, because the numeric
+    fast path needs an explicit socket type, the lookup lands on libuv's
+    shared DNS worker pool. Connecting the nonblocking socket itself keeps
+    the scope id and the probe off that pool; writability is awaited with
+    ``add_writer`` and the outcome read from ``SO_ERROR``.
+    """
+    try:
+        sock = socket.socket(address.family, address.socktype, address.proto)
+    except OSError:
+        return False
+    try:
+        sock.setblocking(False)
+        try:
+            sock.connect(address.sockaddr)
+        except BlockingIOError:
+            pass
+        else:
+            return True
+        loop = asyncio.get_running_loop()
+        writable = asyncio.Event()
+        loop.add_writer(sock.fileno(), writable.set)
+        try:
+            await asyncio.wait_for(writable.wait(), timeout=timeout)
+        finally:
+            loop.remove_writer(sock.fileno())
+        return sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) == 0
+    except (asyncio.TimeoutError, OSError, RuntimeError):
+        return False
+    finally:
+        sock.close()
 
 
 class VirtualModelUnavailableError(ValueError):
@@ -184,6 +277,11 @@ _NEGATIVE_BACKOFF_BASE_S = 4
 # the 5s fetch 404s and the row stays NULL with real data available.
 _CACHED_FILL_WINDOW_S = 120
 
+# Budget for a response-path usage fill: the wait for a semaphore slot and the
+# last-generation request share it, so a burst for distinct instances queued
+# behind the metrics share cannot add unbounded latency to the client request.
+_USAGE_FILL_TIMEOUT_S = 3
+
 # Endpoints whose streaming form accepts ``stream_options.include_usage`` and
 # answers with a terminal usage chunk. Both are relayed by stream_request, and
 # without the option their token counts would fall back to the host's
@@ -195,6 +293,13 @@ class OpenAIGateway:
 
     def __init__(self) -> None:
         self.session: aiohttp.ClientSession | None = None
+        # Host and instance probes (registry polling, /v1/models fan-out,
+        # context-size and last-generation reads) get their own session: its
+        # connector resolves through the isolated probe resolver and its cache.
+        # The data-plane session above keeps aiohttp's default resolver, so a
+        # negative lookup cached for a probe or poll cannot fail routing to
+        # that host for its TTL.
+        self._poll_session: aiohttp.ClientSession | None = None
         # Fingerprint of the last stored registry; the models payload cache is
         # dropped only when the registry actually changed.
         self._registry_fp: frozenset[tuple[Any, ...]] = frozenset()
@@ -202,6 +307,20 @@ class OpenAIGateway:
         # One fan-out semaphore per event loop: it must bound the whole
         # process, not one build, so concurrent scoped builds share it.
         self._fanout_semaphores: dict[int, asyncio.Semaphore] = {}
+        # Same per-loop bound for registry HTTP polls: host-event handlers and
+        # the routing retry can refresh the registry concurrently, and they
+        # must share one semaphore so together they cannot put more polls on
+        # the probe HTTP DNS lane than its share. See _poll_semaphore.
+        self._poll_semaphores: dict[int, asyncio.Semaphore] = {}
+        # Same per-loop bound for reconnect posts: a fleet that disconnects at
+        # once must not put more lookups on the probe HTTP DNS lane than it has
+        # room for. See _reconnect_semaphore.
+        self._reconnect_semaphores: dict[int, asyncio.Semaphore] = {}
+        # Same per-loop bound for last-generation usage-fill probes: a burst
+        # of requests for distinct instance hostnames must not put more
+        # lookups on the probe HTTP DNS lane than the share carved out for it.
+        # See _metrics_semaphore.
+        self._metrics_semaphores: dict[int, asyncio.Semaphore] = {}
         self._bg_tasks: list[asyncio.Task[None]] = []
         self._pending_tasks: set[asyncio.Task] = set()
         self._stop_event: asyncio.Event | None = None
@@ -245,11 +364,30 @@ class OpenAIGateway:
             return
         async with self._session_lock:
             if self.session is None or self.session.closed:
+                # Forwarding traffic keeps aiohttp's default resolver: it
+                # caches successes only, so a lookup that fails once does not
+                # take routing to that host down for a negative-cache TTL.
                 self.session = aiohttp.ClientSession()
+
+    async def _ensure_poll_session(self) -> None:
+        if self._poll_session is not None and not self._poll_session.closed:
+            return
+        async with self._session_lock:
+            if self._poll_session is None or self._poll_session.closed:
+                # use_dns_cache=False delegates positive/negative caching and
+                # TTL handling to the shared host probe resolver.
+                self._poll_session = aiohttp.ClientSession(
+                    connector=aiohttp.TCPConnector(
+                        resolver=HostnameResolver(),
+                        use_dns_cache=False,
+                    )
+                )
 
     async def close(self) -> None:
         if self.session and not self.session.closed:
             await self.session.close()
+        if self._poll_session and not self._poll_session.closed:
+            await self._poll_session.close()
         for t in self._pending_tasks:
             t.cancel()
         self._pending_tasks.clear()
@@ -306,10 +444,26 @@ class OpenAIGateway:
             cached.append(item)
         return cached
 
+    def _poll_semaphore(self) -> asyncio.Semaphore:
+        """One HTTP-poll semaphore per event loop (one loop per process).
+
+        Host-event handlers and the routing retry can run
+        refresh_model_registry() concurrently; a per-refresh semaphore would
+        let each call admit _HOST_POLL_CONCURRENCY polls and together exceed
+        the probe HTTP DNS lane's share. Keyed by loop like the fan-out
+        semaphore for the test suite's loop-per-test.
+        """
+        loop_id = id(asyncio.get_running_loop())
+        semaphore = self._poll_semaphores.get(loop_id)
+        if semaphore is None:
+            semaphore = asyncio.Semaphore(_HOST_POLL_CONCURRENCY)
+            self._poll_semaphores[loop_id] = semaphore
+        return semaphore
+
     async def refresh_model_registry(self) -> None:
         """Refresh the model registry from all hosts and store in Redis."""
-        await self._ensure_session()
-        if not self.session:
+        await self._ensure_poll_session()
+        if not self._poll_session:
             return
 
         from app.socketio_app.host_handlers import (
@@ -385,17 +539,28 @@ class OpenAIGateway:
                             new_model_map[entry.model_alias].append(entry)
 
             if poll_hosts:
+                # One HTTP poll per disconnected host. Bound the fan-out so a
+                # large disconnected fleet cannot occupy more of the shared
+                # HTTP DNS lane than it has room for: the lane is sized above
+                # this bound plus the clamped /v1/models fan-out concurrency
+                # plus the reconnect-post bound plus the last-generation probe
+                # bound. The per-loop semaphore makes the bound process-wide,
+                # shared across concurrent refresh calls.
+                poll_semaphore = self._poll_semaphore()
 
                 async def poll_host(host):
                     result_entries: list[RegistryEntry] = []
                     try:
                         url = f"{host.url}/instances"
                         headers = {"X-API-Key": host.api_key}
-                        async with self.session.get(
-                            url,
-                            headers=headers,
-                            timeout=aiohttp.ClientTimeout(total=5),
-                        ) as response:
+                        async with (
+                            poll_semaphore,
+                            self._poll_session.get(
+                                url,
+                                headers=headers,
+                                timeout=aiohttp.ClientTimeout(total=5),
+                            ) as response,
+                        ):
                             if response.status == 200:
                                 instances = await response.json()
                                 await host_store.set_host_instances(
@@ -411,7 +576,10 @@ class OpenAIGateway:
                                 for instance in instances:
                                     if instance.get("status") == "running":
                                         entry = RegistryEntry.from_http_instance(
-                                            host.id, host.url, host.api_key, instance
+                                            host.id,
+                                            host.url,
+                                            host.api_key,
+                                            instance,
                                         )
                                         if entry:
                                             result_entries.append(entry)
@@ -420,8 +588,15 @@ class OpenAIGateway:
                                 await host_db.update_host_status(
                                     host.id, HostStatus.ERROR
                                 )
-                    except Exception:  # noqa: BLE001
+                    except Exception as exc:  # noqa: BLE001
                         failed_host_ids.add(host.id)
+                        # A busy HTTP DNS lane is a skipped poll, not a DNS
+                        # failure: nothing was resolved or cached, so keep the
+                        # host's last known status instead of marking a
+                        # resolvable host OFFLINE. failed_host_ids still
+                        # carries its registry entries forward until a poll
+                        # succeeds.
+                        skipped = _dns_lane_busy(exc)
                         cached = await get_host_instances(host.id)
                         if cached:
                             for instance in cached:
@@ -431,6 +606,11 @@ class OpenAIGateway:
                                     )
                                     if entry:
                                         result_entries.append(entry)
+                        elif skipped:
+                            logger.debug(
+                                "Skipped HTTP poll for host %s: DNS lane busy",
+                                host.id,
+                            )
                         else:
                             await host_db.update_host_status(
                                 host.id, HostStatus.OFFLINE
@@ -541,18 +721,46 @@ class OpenAIGateway:
         except Exception as e:  # noqa: BLE001
             logger.debug("Failed to notify WebUI of host online: %s", e)
 
+    def _reconnect_semaphore(self) -> asyncio.Semaphore:
+        """One reconnect-post semaphore per event loop (one loop per process).
+
+        A disconnect burst spawns one post per host; this bound keeps the
+        burst from putting more lookups on the probe HTTP DNS lane than the
+        lane has room for. Keyed by loop like the fan-out semaphore for the
+        test suite's loop-per-test.
+        """
+        loop_id = id(asyncio.get_running_loop())
+        semaphore = self._reconnect_semaphores.get(loop_id)
+        if semaphore is None:
+            semaphore = asyncio.Semaphore(_HOST_RECONNECT_CONCURRENCY)
+            self._reconnect_semaphores[loop_id] = semaphore
+        return semaphore
+
     async def _request_host_reconnect(self, host) -> None:
-        """Ask a disconnected host to re-establish its Socket.IO connection."""
-        await self._ensure_session()
-        if not self.session:
+        """Ask a disconnected host to re-establish its Socket.IO connection.
+
+        Posts are bounded to _HOST_RECONNECT_CONCURRENCY at a time so a fleet
+        that disconnects at once cannot fill the probe HTTP DNS lane.
+        """
+        # The host is disconnected and its name may be slow or unresolvable:
+        # post through the poll session so this probe shares the cached,
+        # isolated probe resolver instead of the loop's shared DNS pool.
+        await self._ensure_poll_session()
+        if not self._poll_session:
             return
         try:
+            # Stamp the request time before waiting for a slot: a post queued
+            # behind the semaphore must still suppress a duplicate spawn on the
+            # next registry refresh tick.
             await host_store.set_reconnect_request_time(host.id)
             url = f"{host.url}/reconnect"
             headers = {"X-API-Key": host.api_key}
-            async with self.session.post(
-                url, headers=headers, timeout=aiohttp.ClientTimeout(total=5)
-            ) as resp:
+            async with (
+                self._reconnect_semaphore(),
+                self._poll_session.post(
+                    url, headers=headers, timeout=aiohttp.ClientTimeout(total=5)
+                ) as resp,
+            ):
                 if resp.status == 200:
                     data = await resp.json()
                     logger.info(
@@ -639,7 +847,13 @@ class OpenAIGateway:
             for inst in inst_list:
                 instances.append((inst.host_id, inst.instance_id, inst.url))
 
-        sem = asyncio.Semaphore(20)
+        # The probe-pass semaphore bounds concurrent probe awaits to the
+        # lookups both probe lanes admit together. It does not reserve lane
+        # slots: a wait_for timeout releases the pass slot while the shielded
+        # lookup keeps its lane slot for the full resolver timeout, so a pass
+        # over more than probe_lane_capacity() distinct slow hostnames can
+        # still hit the fail-fast busy path.
+        sem = asyncio.Semaphore(probe_lane_capacity())
 
         async def _probe_one(host_id: str, instance_id: str, url: str) -> None:
             async with sem:
@@ -663,13 +877,56 @@ class OpenAIGateway:
             port = parsed.port
             if not hostname or not port:
                 return False
-            _, writer = await asyncio.wait_for(
-                asyncio.open_connection(hostname, port),
-                timeout=settings.health_check_interval_s / 2,
-            )
-            writer.close()
-            await writer.wait_closed()
-            return True
+
+            deadline = _loop_time() + settings.health_check_interval_s / 2
+            resolve_timeout = _remaining(deadline)
+            if resolve_timeout <= 0:
+                return False
+            try:
+                addresses = await asyncio.wait_for(
+                    resolve_host(hostname, port), timeout=resolve_timeout
+                )
+            except Exception:  # noqa: BLE001 - timeout or resolver failure
+                return False
+            if not addresses:
+                return False
+
+            attempted_all = True
+            for address in addresses:
+                connect_timeout = _remaining(deadline)
+                if connect_timeout <= 0:
+                    attempted_all = False
+                    break
+                try:
+                    if _has_ipv6_scope(address):
+                        if await _connect_scoped_address(address, connect_timeout):
+                            return True
+                        continue
+                    _, writer = await asyncio.wait_for(
+                        asyncio.open_connection(address.connect_host, address.port),
+                        timeout=connect_timeout,
+                    )
+                except (asyncio.TimeoutError, OSError, RuntimeError):
+                    continue
+                writer.close()
+                close_timeout = _remaining(deadline)
+                if close_timeout > 0:
+                    with suppress(Exception):
+                        await asyncio.wait_for(
+                            writer.wait_closed(), timeout=close_timeout
+                        )
+                return True
+            if attempted_all:
+                # Every resolved address failed to connect (refused, timed out
+                # or another connect error): the name may now point at a
+                # different address (container or pod restart), so drop the
+                # cached success instead of dialling the stale one until its
+                # 30 s TTL ends. invalidate_host acts on at most one drop per
+                # success TTL, so a blackholed host or one closed instance
+                # port on a shared hostname keeps its cached address instead
+                # of forcing a fresh lookup on every probe tick.
+                invalidate_host(hostname)
+            return False
         except Exception:  # noqa: BLE001
             return False
 
@@ -828,6 +1085,21 @@ class OpenAIGateway:
                 self._attribution[key]["host_fill_success"] += 1
         return {**host_metrics, **usage_fields}
 
+    def _metrics_semaphore(self) -> asyncio.Semaphore:
+        """One last-generation probe semaphore per event loop.
+
+        Usage-fill probes run per request, so without a bound a burst of
+        requests for distinct instance hostnames would put more lookups on the
+        probe HTTP DNS lane than the share reserved for it. Keyed by loop like
+        the fan-out semaphore for the test suite's loop-per-test.
+        """
+        loop_id = id(asyncio.get_running_loop())
+        semaphore = self._metrics_semaphores.get(loop_id)
+        if semaphore is None:
+            semaphore = asyncio.Semaphore(_HOST_METRICS_CONCURRENCY)
+            self._metrics_semaphores[loop_id] = semaphore
+        return semaphore
+
     async def _fetch_last_generation_metrics(
         self, host_id: str, instance_id: str, within_s: int | None = None
     ) -> dict[str, Any] | None:
@@ -837,10 +1109,15 @@ class OpenAIGateway:
         is distinct from a successful answer that simply lacks a cached split.
         Callers use the distinction: a transient failure must not be taken as
         proof that the backend cannot supply ``cached_tokens``.
+
+        Probes are bounded to _HOST_METRICS_CONCURRENCY at a time so a burst
+        of per-request fills cannot fill the probe HTTP DNS lane.
         """
         try:
-            await self._ensure_session()
-            if not self.session:
+            # Best-effort host probe: use the poll session so an unresolvable
+            # host name resolves on the isolated lane, not the shared pool.
+            await self._ensure_poll_session()
+            if not self._poll_session:
                 return None
             host = await host_db.get_host(host_id)
             if not host:
@@ -849,33 +1126,43 @@ class OpenAIGateway:
             if within_s is not None and within_s >= 0:
                 url += f"?within_s={int(within_s)}"
             headers = {"X-API-Key": host.api_key}
-            timeout = aiohttp.ClientTimeout(total=3)
-            async with self.session.get(url, headers=headers, timeout=timeout) as resp:
-                if resp.status != 200:
-                    return None
-                data = await resp.json()
-                out: dict[str, Any] = {}
-                if isinstance(data.get("prompt_tokens"), (int, float)):
-                    out["prompt_tokens"] = int(data["prompt_tokens"])
-                if isinstance(data.get("generated_tokens"), (int, float)):
-                    out["completion_tokens"] = int(data["generated_tokens"])
-                if isinstance(data.get("cached_tokens"), (int, float)):
-                    out["cached_tokens"] = int(data["cached_tokens"])
-                if isinstance(data.get("prompt_eval_tokens"), (int, float)):
-                    out["prompt_eval_tokens"] = int(data["prompt_eval_tokens"])
-                if isinstance(data.get("total_tokens"), (int, float)):
-                    out["total_tokens"] = int(data["total_tokens"])
-                elif "prompt_tokens" in out and "completion_tokens" in out:
-                    out["total_tokens"] = (
-                        out["prompt_tokens"] + out["completion_tokens"]
-                    )
-                if data.get("source"):
-                    out["source"] = str(data["source"])
-                if isinstance(data.get("decode_tps"), (int, float)):
-                    out["decode_tps"] = float(data["decode_tps"])
-                if isinstance(data.get("decode_ms_per_token"), (int, float)):
-                    out["decode_ms_per_token"] = float(data["decode_ms_per_token"])
-                return out
+            timeout = aiohttp.ClientTimeout(total=_USAGE_FILL_TIMEOUT_S)
+            # Bound the semaphore queue wait and the request together: a burst
+            # of fills for distinct instances queues behind the metrics share,
+            # and that wait must not add unbounded latency to the response
+            # path.
+            async with asyncio.timeout(_USAGE_FILL_TIMEOUT_S):
+                async with (
+                    self._metrics_semaphore(),
+                    self._poll_session.get(
+                        url, headers=headers, timeout=timeout
+                    ) as resp,
+                ):
+                    if resp.status != 200:
+                        return None
+                    data = await resp.json()
+                    out: dict[str, Any] = {}
+                    if isinstance(data.get("prompt_tokens"), (int, float)):
+                        out["prompt_tokens"] = int(data["prompt_tokens"])
+                    if isinstance(data.get("generated_tokens"), (int, float)):
+                        out["completion_tokens"] = int(data["generated_tokens"])
+                    if isinstance(data.get("cached_tokens"), (int, float)):
+                        out["cached_tokens"] = int(data["cached_tokens"])
+                    if isinstance(data.get("prompt_eval_tokens"), (int, float)):
+                        out["prompt_eval_tokens"] = int(data["prompt_eval_tokens"])
+                    if isinstance(data.get("total_tokens"), (int, float)):
+                        out["total_tokens"] = int(data["total_tokens"])
+                    elif "prompt_tokens" in out and "completion_tokens" in out:
+                        out["total_tokens"] = (
+                            out["prompt_tokens"] + out["completion_tokens"]
+                        )
+                    if data.get("source"):
+                        out["source"] = str(data["source"])
+                    if isinstance(data.get("decode_tps"), (int, float)):
+                        out["decode_tps"] = float(data["decode_tps"])
+                    if isinstance(data.get("decode_ms_per_token"), (int, float)):
+                        out["decode_ms_per_token"] = float(data["decode_ms_per_token"])
+                    return out
         except Exception:  # noqa: BLE001
             return None
 
@@ -884,8 +1171,10 @@ class OpenAIGateway:
         if instance.backend_type != "llamacpp":
             return None
         try:
-            await self._ensure_session()
-            if not self.session:
+            # Best-effort host probe: use the poll session so an unresolvable
+            # host name resolves on the isolated lane, not the shared pool.
+            await self._ensure_poll_session()
+            if not self._poll_session:
                 return None
             host = await host_db.get_host(instance.host_id)
             if not host:
@@ -893,7 +1182,9 @@ class OpenAIGateway:
             url = f"{host.url}/instances/{instance.instance_id}"
             headers = {"X-API-Key": host.api_key}
             timeout = aiohttp.ClientTimeout(total=settings.models_fanout_timeout_s)
-            async with self.session.get(url, headers=headers, timeout=timeout) as resp:
+            async with self._poll_session.get(
+                url, headers=headers, timeout=timeout
+            ) as resp:
                 if resp.status != 200:
                     return None
                 data = await resp.json()
@@ -1296,11 +1587,19 @@ class OpenAIGateway:
         A per-build semaphore would let two scoped builds run their probes at
         the same time and multiply the backend load; this one bounds the whole
         process while staying safe for a test suite that runs a loop per test.
+        The configured concurrency is clamped to
+        _MODELS_FANOUT_CONCURRENCY_CAP, the share of the probe HTTP DNS lane
+        reserved for the fan-out.
         """
         loop_id = id(asyncio.get_running_loop())
         semaphore = self._fanout_semaphores.get(loop_id)
         if semaphore is None:
-            semaphore = asyncio.Semaphore(max(1, settings.models_fanout_concurrency))
+            semaphore = asyncio.Semaphore(
+                min(
+                    max(1, settings.models_fanout_concurrency),
+                    _MODELS_FANOUT_CONCURRENCY_CAP,
+                )
+            )
             self._fanout_semaphores[loop_id] = semaphore
         return semaphore
 
@@ -1324,8 +1623,8 @@ class OpenAIGateway:
         timeout: one slow backend cannot stall the list, and a failed alias
         falls back to its alias entry.
         """
-        await self._ensure_session()
-        if not self.session:
+        await self._ensure_poll_session()
+        if not self._poll_session:
             return {"models": [], "data": []}
 
         registry = await registry_store.get_registry()
@@ -1341,7 +1640,7 @@ class OpenAIGateway:
         outcomes = await asyncio.gather(
             *(
                 self._models_for_alias(
-                    self.session, alias, instances, semaphore, timeout
+                    self._poll_session, alias, instances, semaphore, timeout
                 )
                 for alias, instances in registry.items()
             ),

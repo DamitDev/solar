@@ -13,8 +13,8 @@ from app.models import RegistryEntry
 @pytest.mark.anyio
 async def test_fanout_runs_in_parallel():
     gw = OpenAIGateway()
-    gw.session = AsyncMock()
-    gw.session.closed = False
+    gw._poll_session = AsyncMock()
+    gw._poll_session.closed = False
     in_flight = 0
     max_in_flight = 0
 
@@ -42,8 +42,8 @@ async def test_fanout_runs_in_parallel():
 @pytest.mark.anyio
 async def test_fanout_merges_per_alias_payloads():
     gw = OpenAIGateway()
-    gw.session = AsyncMock()
-    gw.session.closed = False
+    gw._poll_session = AsyncMock()
+    gw._poll_session.closed = False
 
     async def fake(_session, alias, _instances, _semaphore, _timeout):
         return alias, {alias: {"id": alias}}, {alias: {"name": alias}}
@@ -64,8 +64,8 @@ async def test_fanout_merges_per_alias_payloads():
 @pytest.mark.anyio
 async def test_fanout_skips_empty_alias_lists():
     gw = OpenAIGateway()
-    gw.session = AsyncMock()
-    gw.session.closed = False
+    gw._poll_session = AsyncMock()
+    gw._poll_session.closed = False
 
     with patch(
         "app.gateway.registry_store.get_registry",

@@ -118,6 +118,15 @@ async def lifespan(app: FastAPI):
     finally:
         await gateway.close()
 
+    # Release the probe/poll DNS executors and their worker threads; atexit
+    # only runs at process exit, after the lifespan teardown.
+    try:
+        from app.services.host_resolver import shutdown_host_resolver
+
+        shutdown_host_resolver()
+    except Exception as e:  # noqa: BLE001
+        logger.error("Error shutting down host resolver: %s", e)
+
     try:
         from app.services.uploads import close_oci_client
 

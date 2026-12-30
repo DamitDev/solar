@@ -84,7 +84,7 @@ async def test_refresh_recovers_connected_host_with_empty_instance_cache(host):
     ]
 
     gateway = OpenAIGateway()
-    gateway.session = _Session(_Response(200, instances))
+    gateway._poll_session = _Session(_Response(200, instances))
 
     with (
         patch("app.gateway.host_db.get_all_hosts", AsyncMock(return_value=[host])),
@@ -148,7 +148,7 @@ async def test_refresh_keeps_previous_registry_when_polling_fails(host):
     }
 
     gateway = OpenAIGateway()
-    gateway.session = _Session(_Response(503))
+    gateway._poll_session = _Session(_Response(503))
 
     with (
         patch("app.gateway.host_db.get_all_hosts", AsyncMock(return_value=[host])),
@@ -218,7 +218,7 @@ async def test_refresh_drops_stale_alias_on_healthy_host_when_another_host_fails
     }
 
     gateway = OpenAIGateway()
-    gateway.session = _URLSession(
+    gateway._poll_session = _URLSession(
         {
             "http://healthy-host:8000/instances": _Response(200, []),
             "http://dead-host:8000/instances": _Response(503),
@@ -283,7 +283,7 @@ async def test_refresh_does_not_duplicate_carried_forward_entry(host):
     }
 
     gateway = OpenAIGateway()
-    gateway.session = _RaisingSession()
+    gateway._poll_session = _RaisingSession()
 
     with (
         patch("app.gateway.host_db.get_all_hosts", AsyncMock(return_value=[host])),
@@ -328,7 +328,7 @@ async def test_http_registry_preserves_llamacpp_context_size(host):
     ]
 
     gateway = OpenAIGateway()
-    gateway.session = _Session(_Response(200, instances))
+    gateway._poll_session = _Session(_Response(200, instances))
 
     with (
         patch("app.gateway.host_db.get_all_hosts", AsyncMock(return_value=[host])),
@@ -381,7 +381,7 @@ async def test_models_response_overrides_llamacpp_context_metadata(host):
     }
 
     gateway = OpenAIGateway()
-    gateway.session = _URLSession(
+    gateway._poll_session = _URLSession(
         {"http://test-host:3500/v1/models": _Response(200, upstream_models)}
     )
 
@@ -423,7 +423,7 @@ async def test_models_response_fetches_missing_context_size(host):
     }
 
     gateway = OpenAIGateway()
-    gateway.session = _URLSession(
+    gateway._poll_session = _URLSession(
         {
             "http://test-host:3500/v1/models": _Response(200, upstream_models),
             "http://test-host:8000/instances/inst-1": _Response(200, instance_details),
@@ -467,7 +467,7 @@ async def test_models_response_stamps_host_capabilities_when_upstream_has_none()
     }
 
     gateway = OpenAIGateway()
-    gateway.session = _URLSession(
+    gateway._poll_session = _URLSession(
         {"http://test-host:3500/v1/models": _Response(200, upstream_models)}
     )
 
@@ -509,7 +509,7 @@ async def test_models_response_prefers_upstream_capabilities_over_host_ones():
     }
 
     gateway = OpenAIGateway()
-    gateway.session = _URLSession(
+    gateway._poll_session = _URLSession(
         {"http://test-host:3500/v1/models": _Response(200, upstream_models)}
     )
 
@@ -562,7 +562,7 @@ async def test_models_response_llama_decision_overrides_upstream_chat_capabiliti
     }
 
     gateway = OpenAIGateway()
-    gateway.session = _URLSession(
+    gateway._poll_session = _URLSession(
         {"http://test-host:3500/v1/models": _Response(200, upstream_models)}
     )
 
@@ -605,7 +605,7 @@ async def test_models_response_llama_without_host_capabilities_keeps_upstream():
     }
 
     gateway = OpenAIGateway()
-    gateway.session = _URLSession(
+    gateway._poll_session = _URLSession(
         {"http://test-host:3500/v1/models": _Response(200, upstream_models)}
     )
 
@@ -636,7 +636,7 @@ async def test_models_response_leaves_capabilities_absent_when_nobody_reports_th
     }
 
     gateway = OpenAIGateway()
-    gateway.session = _URLSession(
+    gateway._poll_session = _URLSession(
         {"http://test-host:3500/v1/models": _Response(200, upstream_models)}
     )
 
@@ -681,7 +681,7 @@ async def test_models_response_hf_decision_keeps_upstream_multimodal_capability(
     }
 
     gateway = OpenAIGateway()
-    gateway.session = _URLSession(
+    gateway._poll_session = _URLSession(
         {"http://test-host:3500/v1/models": _Response(200, upstream_models)}
     )
 
@@ -769,7 +769,7 @@ async def test_models_response_stamps_typesafe_metadata_on_probed_entries():
     }
 
     gateway = OpenAIGateway()
-    gateway.session = _URLSession(
+    gateway._poll_session = _URLSession(
         {"http://test-host:3500/v1/models": _Response(200, upstream_models)}
     )
 
@@ -843,7 +843,7 @@ async def test_models_response_skips_entries_with_malformed_names():
     }
 
     gateway = OpenAIGateway()
-    gateway.session = _URLSession(
+    gateway._poll_session = _URLSession(
         {"http://test-host:3500/v1/models": _Response(200, upstream_models)}
     )
 
@@ -910,7 +910,7 @@ async def test_models_response_stamps_effective_capabilities_when_upstream_omits
     }
 
     gateway = OpenAIGateway()
-    gateway.session = _URLSession(
+    gateway._poll_session = _URLSession(
         {"http://test-host:3500/v1/models": _Response(200, upstream_models)}
     )
 
@@ -958,7 +958,7 @@ async def test_models_response_decision_fallback_uses_the_shared_capabilities_he
     )
 
     gateway = OpenAIGateway()
-    gateway.session = _URLSession(
+    gateway._poll_session = _URLSession(
         {"http://test-host:3500/v1/models": _Response(200, upstream_models)}
     )
 
@@ -1000,7 +1000,7 @@ async def test_models_response_non_decision_fallback_skips_the_capabilities_help
     )
 
     gateway = OpenAIGateway()
-    gateway.session = _URLSession(
+    gateway._poll_session = _URLSession(
         {"http://test-host:3500/v1/models": _Response(200, upstream_models)}
     )
 
@@ -1133,7 +1133,7 @@ async def test_refresh_http_poll_entries_carry_host_api_key(host):
     ]
 
     gateway = OpenAIGateway()
-    gateway.session = _Session(_Response(200, instances))
+    gateway._poll_session = _Session(_Response(200, instances))
 
     with (
         patch("app.gateway.host_db.get_all_hosts", AsyncMock(return_value=[host])),

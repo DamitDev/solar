@@ -37,6 +37,10 @@ def gateway():
     g = OpenAIGateway()
     g._ensure_session = AsyncMock()
     g.session = object()
+    # These tests have no host to ask for usage: stub the last-generation probe
+    # so a routed request cannot open a real poll session and resolve the
+    # stubbed host over live DNS.
+    g._fetch_last_generation_metrics = AsyncMock(return_value=None)
     return g
 
 

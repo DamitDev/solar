@@ -69,7 +69,7 @@ TRUSTED_PROXY_CIDRS=10.42.0.0/16,127.0.0.1/32
 - **ENDPOINT_CACHE_SECRET** - HMAC key for hashing API keys inside the endpoint-cache Redis key names (IT Sec #97). Must be identical on every replica, or hashed lookups miss and fall back to Postgres. Unset falls back to a constant — set a real secret in every environment.
 - **RATE_LIMIT_ENABLED** / **RATE_LIMIT_RPM** - Per-key request rate limit on `/v1` and `/cursor/v1` (fixed 60 s window in Redis). Default 300 requests/minute; the management key is exempt. Fails open when Redis is unavailable.
 - **MODELS_CACHE_TTL_S** - In-process TTL for the aggregated `/v1/models` payload. A short TTL removes the backend fan-out from the hot path; a registry change shows up within the TTL. Default 5 seconds.
-- **MODELS_FANOUT_CONCURRENCY** / **MODELS_FANOUT_TIMEOUT_S** - Bounded parallel fan-out for the models list: at most N backend probes at once, each bounded by the timeout. A failed or slow alias falls back to its alias entry instead of stalling the list.
+- **MODELS_FANOUT_CONCURRENCY** / **MODELS_FANOUT_TIMEOUT_S** - Bounded parallel fan-out for the models list: at most N backend probes at once, each bounded by the timeout. A failed or slow alias falls back to its alias entry instead of stalling the list. A value above 8 is clamped to 8 at use: the probe DNS HTTP lane admits 8 registry polls + 8 fan-out probes + 8 reconnect posts + 8 last-generation probes.
 - **STATUS_RESPONSE_CACHE_TTL_S** - In-process TTL for the full public `/api/status` response; a status-message write invalidates it explicitly. Default 10 seconds.
 - **STATUS_STALE_MAX_AGE_S** - A `/api/status` előző payloadja a `STATUS_RESPONSE_CACHE_TTL_S` lejárta után legfeljebb ennyi másodpercig szolgálható ki friss `generated_at`-tel; efölött a payload már nem számít élőnek, ezért a rebuild hibája (timeout is) 5xx-ként jut el a felületig (a „The status API is unreachable” riasztás), ahelyett hogy egy hosszú kiesés alatt 200-at adna utolsó jó adatokkal. Az ilyen olvasó a rebuildet várja, mint egy hideg olvasó. Alapértelmezés: 300 másodperc.
 - **STATUS_READER_WAIT_S** - A `/api/status` olvasó legfeljebb ennyi másodpercet vár a lejárt válasz megosztott újraépítésére; utána a korábbi payloadot kapja meg friss `generated_at`-tel, miközben a rebuild tovább fut és eredményét a következő olvasó kapja meg. A rebuild közben érkező olvasók is a korábbi payloadot kapják; hideg olvasónak nincs mihez visszaesnie, az a rebuildet várja. Egy `STATUS_STALE_MAX_AGE_S`-nél öregebb payloadot senki sem kap meg, az ilyen olvasó a rebuildet várja. Alapértelmezés: 5 másodperc.
@@ -406,6 +406,10 @@ For example:
 - A `/v1/embeddings` request will only route to HuggingFace Embedding instances
 
 The gateway automatically discovers which endpoints each instance supports when the model registry is refreshed.
+
+## Host DNS resolution
+
+Host health probes and the gateway's host HTTP polling resolve hostnames on a dedicated, bounded resolver instead of the event loop's shared `getaddrinfo` pool. Probe lookups and HTTP polls use separate DNS lanes, and in-flight lookups are deduplicated per lane: concurrent callers in one lane share a single `getaddrinfo` call, so a probe lookup and an HTTP poll for the same name can run two concurrent lookups (an HTTP poll must not queue behind a slow probe lookup). The result cache is shared by both lanes and keyed by hostname and address family, so the per-lane split costs at most one duplicate lookup per name and family per cache TTL.
 
 ## Project Structure
 
